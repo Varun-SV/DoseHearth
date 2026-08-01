@@ -1,0 +1,84 @@
+name: dosehearth
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DOSEHEARTH_POSTGRES_DB:-dosehearth}
+      POSTGRES_USER: ${DOSEHEARTH_POSTGRES_USER:-dosehearth}
+      POSTGRES_PASSWORD: ${DOSEHEARTH_POSTGRES_PASSWORD:?set DOSEHEARTH_POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DOSEHEARTH_POSTGRES_USER:-dosehearth} -d ${DOSEHEARTH_POSTGRES_DB:-dosehearth}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: ./server
+    restart: unless-stopped
+    environment:
+      DOSEHEARTH_ENV: ${DOSEHEARTH_ENV:-production}
+      DOSEHEARTH_DEPLOYMENT_MODE: ${DOSEHEARTH_DEPLOYMENT_MODE:-single_household}
+      DOSEHEARTH_DATABASE_URL: ${DOSEHEARTH_DATABASE_URL}
+      DOSEHEARTH_ALLOWED_ORIGINS: ${DOSEHEARTH_ALLOWED_ORIGINS:-https://localhost}
+      DOSEHEARTH_PUSH_RELAY_ENABLED: ${DOSEHEARTH_PUSH_RELAY_ENABLED:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: ./web
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOSEHEARTH_HOST: ${DOSEHEARTH_HOST:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+      - server
+
+  ai-worker:
+    build:
+      context: ./server
+    profiles: ["ai"]
+    command: ["python", "-m", "dosehearth.worker"]
+    restart: unless-stopped
+    environment:
+      DOSEHEARTH_AI_DEVICE: ${DOSEHEARTH_AI_DEVICE:-cpu}
+      DOSEHEARTH_OCR_MODEL: ${DOSEHEARTH_OCR_MODEL:-paddleocr}
+      DOSEHEARTH_VISION_MODEL: ${DOSEHEARTH_VISION_MODEL:-}
+      DOSEHEARTH_DATABASE_URL: ${DOSEHEARTH_DATABASE_URL}
+    volumes:
+      - ./models:/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  caddy-data:
+  caddy-config:

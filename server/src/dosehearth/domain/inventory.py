@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from uuid import UUID
+
+
+class ConversionError(ValueError):
+    pass
+
+
+class InsufficientStockError(ValueError):
+    def __init__(self, requested: Decimal, available: Decimal, unit: str) -> None:
+        self.requested = requested
+        self.available = available
+        self.unit = unit
+        super().__init__(f"requested {requested} {unit}, only {available} {unit} is available")
+
+
+@dataclass(frozen=True, slots=True)
+class UnitConversion:
+    from_unit: str
+    to_unit: str
+    multiplier: Decimal
+
+    def __post_init__(self) -> None:
+        if not self.from_unit or not self.to_unit:
+            raise ValueError("conversion units cannot be empty")
+        if self.multiplier <= 0:
+            raise ValueError("conversion multiplier must be positive")
+
+
+class ConversionGraph:
+    """Medication-specific packaging and dose-unit conversion graph."""
+
+    def __init__(self, conversions: list[UnitConversion] | None = None) -> None:
+        self._edges: dict[str, list[tuple[str, Decimal]]] = {}
+        for conversion in conversions or []:
+            self.add(conversion)
+
+    def add(self, conversion: UnitConversion) -> None:
+        self._edges.setdefault(conversion.from_unit, []).append(
+            (conversion.to_unit, conversion.multiplier)
+        )
+        self._edges.setdefault(conversion.to_unit, []).append(
+            (conversion.from_unit, Decimal(1) / conversion.multiplier)
+        )
+
+    def factor(self, from_unit: str, to_unit: str) -> Decimal:
+        if from_unit == to_unit:
+            return Decimal(1)
+
+        queue: deque[tuple[str, Decimal]] = deque([(from_unit, Decimal(1))])
+        visited = {from_unit}
+        while queue:
+            unit, factor = queue.popleft()
+            for neighbor, multiplier in self._edges.get(unit, []):
+                if neighbor in visited:
+                    continue
+                next_factor = factor * multiplier
+                if neighbor == to_unit:
+                    return next_factor
+                visited.add(neighbor)
+                queue.append((neighbor, next_factor))
+        raise ConversionError(f"no conversion path from {from_unit!r} to {to_unit!r}")
+
+    def convert(self, amount: Decimal, from_unit: str, to_unit: str) -> Decimal:
+        return amount * self.factor(from_unit, to_unit)
+
+
+@dataclass(frozen=True, slots=True)
+class StockLot:
+    lot_id: UUID
+    quantity: Decimal
+    unit: str
+    expires_on: date | None = None
+    acquired_on: date | None = None
+
+    def __post_init__(self) -> None:
+        if self.quantity < 0:
+            raise ValueError("stock quantity cannot be negative")
+        if not self.unit:
+            raise ValueError("stock unit cannot be empty")
+
+    def is_usable_on(self, on_date: date) -> bool:
+        return self.expires_on is None or self.expires_on >= on_date
+
+
+@dataclass(frozen=True, slots=True)
+class LotConsumption:
+    lot_id: UUID
+    quantity: Decimal
+    unit: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConsumptionResult:
+    lots: tuple[StockLot, ...]
+    consumed: tuple[LotConsumption, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RunoutForecast:
+    usable_quantity: Decimal
+    unit: str
+    projected_daily_use: Decimal
+    days_remaining: Decimal | None
+    projected_runout_at: datetime | None
+    expired_lot_ids: tuple[UUID, ...]
+    expiring_lot_ids: tuple[UUID, ...]
+
+
+def consume_confirmed_dose(
+    lots: list[StockLot],
+    amount: Decimal,
+    unit: str,
+    conversions: ConversionGraph,
+    *,
+    as_of: date,
+) -> ConsumptionResult:
+    """Consume FEFO stock after a dose has been explicitly confirmed."""
+
+    if amount <= 0:
+        raise ValueError("consumption amount must be positive")
+
+    available = sum(
+        (
+            conversions.convert(lot.quantity, lot.unit, unit)
+            for lot in lots
+            if lot.is_usable_on(as_of)
+        ),
+        start=Decimal(0),
+    )
+    if available < amount:
+        raise InsufficientStockError(amount, available, unit)
+
+    remaining = amount
+    updated = {lot.lot_id: lot for lot in lots}
+    consumed: list[LotConsumption] = []
+    usable = sorted(
+        (lot for lot in lots if lot.is_usable_on(as_of) and lot.quantity > 0),
+        key=_fefo_key,
+    )
+
+    for lot in usable:
+        if remaining <= 0:
+            break
+        available_in_requested_unit = conversions.convert(lot.quantity, lot.unit, unit)
+        take_in_requested_unit = min(remaining, available_in_requested_unit)
+        take_in_lot_unit = conversions.convert(take_in_requested_unit, unit, lot.unit)
+        updated[lot.lot_id] = replace(lot, quantity=lot.quantity - take_in_lot_unit)
+        consumed.append(
+            LotConsumption(
+                lot_id=lot.lot_id,
+                quantity=take_in_lot_unit,
+                unit=lot.unit,
+            )
+        )
+        remaining -= take_in_requested_unit
+
+    return ConsumptionResult(
+        lots=tuple(updated[lot.lot_id] for lot in lots),
+        consumed=tuple(consumed),
+    )
+
+
+def forecast_runout(
+    lots: list[StockLot],
+    projected_daily_use: Decimal,
+    unit: str,
+    conversions: ConversionGraph,
+    *,
+    as_of: datetime,
+    expiry_warning_days: int = 30,
+) -> RunoutForecast:
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("as_of must be timezone-aware")
+    if projected_daily_use < 0:
+        raise ValueError("projected_daily_use cannot be negative")
+    if expiry_warning_days < 0:
+        raise ValueError("expiry_warning_days cannot be negative")
+
+    current_date = as_of.date()
+    expired = tuple(lot.lot_id for lot in lots if not lot.is_usable_on(current_date))
+    warning_date = current_date + timedelta(days=expiry_warning_days)
+    expiring = tuple(
+        lot.lot_id
+        for lot in lots
+        if lot.expires_on is not None and current_date <= lot.expires_on <= warning_date
+    )
+    usable_quantity = sum(
+        (
+            conversions.convert(lot.quantity, lot.unit, unit)
+            for lot in lots
+            if lot.is_usable_on(current_date)
+        ),
+        start=Decimal(0),
+    )
+
+    if projected_daily_use == 0:
+        days_remaining = None
+        runout_at = None
+    else:
+        days_remaining = usable_quantity / projected_daily_use
+        runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
+
+    return RunoutForecast(
+        usable_quantity=usable_quantity,
+        unit=unit,
+        projected_daily_use=projected_daily_use,
+        days_remaining=days_remaining,
+        projected_runout_at=runout_at,
+        expired_lot_ids=expired,
+        expiring_lot_ids=expiring,
+    )
+
+
+def _fefo_key(lot: StockLot) -> tuple[date, date, str]:
+    return (
+        lot.expires_on or date.max,
+        lot.acquired_on or date.max,
+        str(lot.lot_id),
+    )
