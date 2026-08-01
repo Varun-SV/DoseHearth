@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -11,38 +16,77 @@ permissions:
 jobs:
   server:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: server/pyproject.toml
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e './server[dev]'
-      - run: cd server && python -m pytest
-      - run: cd server && ruff check src tests
+      - name: Install server development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e './server[dev]'
+      - name: Run server tests
+        run: python -m pytest
+        working-directory: server
+      - name: Lint server
+        run: ruff check src tests
+        working-directory: server
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run test
-      - run: npm run build
+      - name: Install locked web dependencies
+        run: npm ci
+      - name: Typecheck web application
+        run: npm run typecheck
+      - name: Test web application
+        run: npm run test
+      - name: Build web application
+        run: npm run build
+
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Analyze mobile application
+        run: flutter analyze
+      - name: Test mobile application
+        run: flutter test
 
   containers:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DOSEHEARTH_POSTGRES_PASSWORD: ci-only-placeholder
+      DOSEHEARTH_DATABASE_URL: postgresql+psycopg://dosehearth:ci-only-placeholder@postgres:5432/dosehearth
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t dosehearth-server:test server
-      - run: docker build -t dosehearth-web:test web
+      - uses: actions/checkout@v6
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+      - name: Build server image
+        run: docker build -t dosehearth-server:test server
+      - name: Build web image
+        run: docker build -t dosehearth-web:test web

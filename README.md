@@ -24,6 +24,9 @@ DoseHearth is a self-hosted household medication and health-record platform. A h
 | `mobile/` | Flutter Android/iOS client shell |
 | `db/` | Canonical PostgreSQL schema and tenant isolation baseline |
 | `docs/` | Product, architecture, safety, scheduling, data, and delivery specifications |
+| `packaging/` | Portable and OS-native server setup assets |
+
+Public project documentation is built from `docs/` and is intended for `https://varun-sv.github.io/DoseHearth/` after GitHub Pages is enabled for the repository.
 
 ## Quick start
 
@@ -43,6 +46,14 @@ Local development:
 make test
 make web-install
 make web-build
+```
+
+Build the documentation or portable server setup bundles:
+
+```bash
+python -m pip install -r docs/requirements.txt
+mkdocs build --strict
+python scripts/build_setup_bundle.py --all --version 0.1.0-dev
 ```
 
 ## Non-negotiable safety rules

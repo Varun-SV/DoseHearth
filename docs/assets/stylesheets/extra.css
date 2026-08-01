@@ -1,0 +1,43 @@
+:root {
+  --dosehearth-violet: #6d4aff;
+  --dosehearth-violet-dark: #4a2bc7;
+  --dosehearth-orange: #ff8a3d;
+  --dosehearth-ink: #1d1830;
+}
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: var(--dosehearth-violet);
+  --md-primary-fg-color--dark: var(--dosehearth-violet-dark);
+  --md-accent-fg-color: #d85b09;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: var(--dosehearth-violet-dark);
+  --md-accent-fg-color: var(--dosehearth-orange);
+}
+
+.md-header {
+  background: linear-gradient(115deg, var(--dosehearth-violet-dark), var(--dosehearth-violet));
+}
+
+.md-typeset h1 {
+  font-weight: 750;
+  letter-spacing: -0.025em;
+}
+
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid.cards > ol > li {
+  border-radius: 0.9rem;
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid.cards > ol > li:hover {
+  border-color: var(--dosehearth-orange);
+  transform: translateY(-2px);
+}
+
+.md-typeset .admonition.danger,
+.md-typeset details.danger {
+  border-color: var(--dosehearth-orange);
+}

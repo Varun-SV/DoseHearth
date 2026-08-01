@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible DoseHearth software defect using synthetic data.
+title: "[Bug]: "
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        DoseHearth is pre-alpha. Remove health data, credentials, hostnames, tokens, and private URLs before submitting.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Server API or worker
+        - Web administration
+        - Mobile application
+        - Database or migration
+        - Docker or reverse proxy
+        - Installer or setup package
+        - Documentation or workflow
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: 0.1.0-dev or commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, architecture, install route, Docker/Flutter/browser version as relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Use synthetic test data only.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and sanitized logs
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Data-safety confirmation
+      options:
+        - label: I removed personal health data, credentials, private URLs, and identifying information.
+          required: true
+        - label: This is not a vulnerability report or a request for medical advice.
+          required: true

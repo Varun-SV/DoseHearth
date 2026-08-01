@@ -11,3 +11,17 @@ Before opening a change:
 5. Do not include real prescriptions, patient data, tokens, model weights, or production backups in fixtures.
 
 Pull requests should state the safety impact, migration impact, test evidence, and whether the change affects offline synchronization.
+
+## Development checks
+
+Run the checks for each changed surface:
+
+```bash
+cd server && pytest && ruff check src tests
+cd ../web && npm ci && npm run typecheck && npm run test && npm run build
+cd ../mobile && flutter analyze && flutter test
+cd .. && mkdocs build --strict
+python -m unittest discover -s scripts/tests -v
+```
+
+The [development guide](docs/development.md) explains local setup. The [release-engineering guide](docs/release-engineering.md) documents Pages and setup-package workflow boundaries.

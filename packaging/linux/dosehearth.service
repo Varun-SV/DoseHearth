@@ -1,0 +1,18 @@
+[Unit]
+Description=DoseHearth household server
+Documentation=https://varun-sv.github.io/DoseHearth/
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/dosehearth/.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=DOSEHEARTH_HOME=/var/lib/dosehearth
+ExecStart=/usr/bin/dosehearth start
+ExecStop=/usr/bin/dosehearth stop
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

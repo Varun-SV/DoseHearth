@@ -1,0 +1,11 @@
+# Repository-wide ownership. Add component owners as the project grows.
+* @Varun-SV
+
+# Safety-critical policy and medication-domain behavior require owner review.
+/SECURITY.md @Varun-SV
+/docs/safety-model.md @Varun-SV
+/docs/threat-model.md @Varun-SV
+/server/src/dosehearth/domain/ @Varun-SV
+/db/ @Varun-SV
+/.github/workflows/ @Varun-SV
+/packaging/ @Varun-SV

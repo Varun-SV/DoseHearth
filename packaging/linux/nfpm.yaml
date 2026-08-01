@@ -1,0 +1,44 @@
+name: dosehearth-server
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: utils
+priority: optional
+maintainer: Varun S V <Varun-SV@users.noreply.github.com>
+description: |-
+  Pre-alpha DoseHearth household server setup package.
+  Installs a checksummed Docker deployment payload and management command.
+vendor: DoseHearth
+homepage: https://varun-sv.github.io/DoseHearth/
+license: All rights reserved
+mtime: "2026-01-01T00:00:00Z"
+contents:
+  - src: dist/native/dosehearth-payload.tar.gz
+    dst: /usr/share/dosehearth/dosehearth-payload.tar.gz
+    file_info:
+      mode: 0644
+  - src: packaging/posix/dosehearth
+    dst: /usr/bin/dosehearth
+    file_info:
+      mode: 0755
+  - src: packaging/linux/dosehearth.service
+    dst: /usr/lib/systemd/system/dosehearth.service
+    file_info:
+      mode: 0644
+  - src: packaging/README-SETUP.md
+    dst: /usr/share/doc/dosehearth-server/README-SETUP.md
+    file_info:
+      mode: 0644
+  - src: LICENSE.md
+    dst: /usr/share/doc/dosehearth-server/LICENSE.md
+    file_info:
+      mode: 0644
+  - dst: /var/lib/dosehearth
+    type: dir
+    file_info:
+      mode: 0750
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  preremove: packaging/linux/preremove.sh
+  postremove: packaging/linux/postremove.sh
