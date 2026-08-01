@@ -6,7 +6,7 @@ DoseHearth is a self-hosted household medication and health-record platform. A h
 
 ## What makes DoseHearth different
 
-- A Jellyfin-style household server with both single-household and isolated multi-household setup modes.
+- A household-controlled server with both single-household and isolated multi-household setup modes.
 - Independent adults, children, dependent adults, pets, and time-limited caregivers in one permission model.
 - Flexible inventory for tablets, strips, blister packs, bottles, liquids, puffs, patches, sachets, ampoules, and custom units.
 - Stock forecasts derived from active prescriptions; physical stock changes only after a confirmed dose or explicit inventory transaction.
@@ -22,7 +22,7 @@ DoseHearth is a self-hosted household medication and health-record platform. A h
 | `server/` | FastAPI service and deterministic medication-domain engine |
 | `web/` | React/TypeScript household administration shell |
 | `mobile/` | Flutter Android/iOS client shell |
-| `db/` | Canonical PostgreSQL schema and tenant isolation baseline |
+| `db/` | Current PostgreSQL schema and tenant-isolation baseline; the single-household SQLite profile is planned |
 | `docs/` | Product, architecture, safety, scheduling, data, and delivery specifications |
 | `packaging/` | Portable and OS-native server setup assets |
 
@@ -30,7 +30,7 @@ Public project documentation is built from `docs/` and is intended for `https://
 
 ## Quick start
 
-The Docker stack is the supported integration path. Docker is not available in this authoring environment, so CI must remain the source of truth for image builds.
+Docker Compose is the currently implemented integration path. The complete-release target also provides Docker-free native services: embedded SQLite for a single household and PostgreSQL for multi-household or care-organization installations. Docker remains optional in that target architecture.
 
 ```bash
 cp .env.example .env

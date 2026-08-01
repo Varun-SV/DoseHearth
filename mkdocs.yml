@@ -50,6 +50,8 @@ nav:
       - Competitive landscape: competitive-landscape.md
   - Engineering:
       - Architecture: architecture.md
+      - Decisions:
+          - Server storage profiles: decisions/server-storage-profiles.md
       - Data model: data-model.md
       - Scheduling: scheduling.md
       - Local document AI: local-ai.md

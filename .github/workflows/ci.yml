@@ -90,3 +90,30 @@ jobs:
         run: docker build -t dosehearth-server:test server
       - name: Build web image
         run: docker build -t dosehearth-web:test web
+
+  required:
+    name: CI required
+    if: ${{ always() }}
+    needs: [server, web, mobile, containers]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirm all required CI jobs succeeded
+        env:
+          SERVER_RESULT: ${{ needs.server.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+          MOBILE_RESULT: ${{ needs.mobile.result }}
+          CONTAINERS_RESULT: ${{ needs.containers.result }}
+        run: |
+          printf 'server=%s\nweb=%s\nmobile=%s\ncontainers=%s\n' \
+            "$SERVER_RESULT" "$WEB_RESULT" "$MOBILE_RESULT" "$CONTAINERS_RESULT"
+          for result in \
+            "$SERVER_RESULT" \
+            "$WEB_RESULT" \
+            "$MOBILE_RESULT" \
+            "$CONTAINERS_RESULT"; do
+            if [[ "$result" != "success" ]]; then
+              echo "A required CI job did not succeed." >&2
+              exit 1
+            fi
+          done
