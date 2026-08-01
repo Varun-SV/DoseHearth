@@ -1,13 +1,27 @@
 # Installation
 
-## Supported setup artifacts
+## Release availability
 
-The `Server setup packages` workflow creates the following unsigned pre-alpha artifacts:
+DoseHearth has not published an end-user release. The current repository is an engineering foundation and must not be used with production health data.
 
-!!! warning "Current artifacts are Docker-backed"
-    The MSI, DEB, RPM, and PKG files currently wrap the development Compose payload and therefore still require Docker. The accepted release architecture replaces these with a self-contained operating-system service; Docker remains an optional installation route.
+| Route | Current availability | Docker required? |
+| --- | --- | --- |
+| Official Windows, Linux, or macOS installer | Not released | No |
+| Docker Compose developer evaluation | Available from source | Yes |
+| Optional Docker release deployment | Planned release asset | Yes |
 
-| Operating system | Portable bundle | Native package | Runtime prerequisite |
+Official native installers will be assets of a versioned GitHub Release. They will bundle the DoseHearth server runtime and web administration assets, register the appropriate operating-system service, and will not require Docker.
+
+Single-household setup will initialize embedded SQLite. Multi-household and care-organization setup will install a managed PostgreSQL component by default or validate a supported external PostgreSQL service selected by the operator.
+
+## Current engineering artifacts
+
+The `Server setup packages` workflow currently creates unsigned Docker-backed packaging prototypes:
+
+!!! warning "Not end-user installers"
+    The current MSI, DEB, RPM, and PKG files wrap the development Compose payload and therefore require Docker. They exist to exercise packaging mechanics while the native runtime is implemented. They must not be published as DoseHearth releases.
+
+| Operating system | Portable prototype | OS package prototype | Engineering prerequisite |
 | --- | --- | --- | --- |
 | Windows x64 | ZIP | MSI | Docker Desktop with Compose v2 |
 | Linux x64 | TAR.GZ | DEB and RPM | Docker Engine with Compose v2 |
@@ -17,7 +31,7 @@ The `Server setup packages` workflow creates the following unsigned pre-alpha ar
 
 Packages contain checksummed deployment source, Compose configuration, the PostgreSQL schema, Caddy configuration, and platform management scripts. They do not contain real data, credentials, model weights, Docker itself, or a medical-device claim.
 
-## Portable bundle
+## Docker-backed portable prototype
 
 === "Linux or macOS"
 
@@ -37,7 +51,7 @@ Packages contain checksummed deployment source, Compose configuration, the Postg
 
 The setup command checks Docker and Compose, creates `.env` from the template, generates a random PostgreSQL password, validates the Compose model, and starts the stack. Review `.env` before exposing the server outside the host.
 
-## OS package wrapper
+## Docker-backed OS package prototype
 
 === "Windows MSI"
 

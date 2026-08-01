@@ -7,27 +7,33 @@
 | CI | Test server, web, mobile, and container builds | Repeat validation | Not a release mechanism |
 | Documentation | Strict MkDocs build | Build and deploy public Pages site | Manual main-branch redeploy allowed |
 | Dependency security | Audit Python and npm dependencies | Repeat audit | Weekly scheduled audit |
-| Server setup packages | Validate scripts and build every portable archive | No publication | Generate portable bundles and native packages as workflow artifacts |
+| Server setup packages | Validate Docker-backed packaging prototypes | No publication | Generate temporary engineering artifacts only |
+| Release installers | Validate native packaging without publication | No publication | Build, verify, sign, and attach native installers to a qualified draft release |
 
-No workflow creates a public application release. DoseHearth's product policy requires the complete release gates to pass before distribution.
+The release-installer workflow is an accepted target and is not implemented yet. No current workflow creates a public application release. DoseHearth's product policy requires the complete release gates to pass before distribution.
 
-## Generated setup matrix
+## Accepted release flow
 
 ```mermaid
 flowchart TD
-  S["Tracked deployment source"] --> P["Deterministic payload builder"]
-  P --> A["Portable ZIP and TAR.GZ"]
-  P --> N["Native package staging"]
-  N --> W["Windows MSI"]
-  N --> L["Linux DEB and RPM"]
-  N --> M["macOS PKG"]
+  V["Approved version change"] --> D["Draft GitHub Release"]
+  D --> B["Native build matrix"]
+  B --> T["Clean install, upgrade, and recovery tests"]
+  T --> S["Sign, checksum, SBOM, and provenance"]
+  S --> P["Publish release and installers"]
 ```
 
-Every portable archive contains a `SHA256SUMS` manifest. The workflow also writes a checksum beside each native package. Signing and provenance are intentionally separate release gates because unsigned development artifacts must never look production-trusted.
+Official assets include Windows MSI and portable ZIP, Linux x64/ARM64 DEB, RPM, and TAR.GZ, and macOS Intel/Apple-silicon PKG outputs. Docker Compose and container images remain optional, separately labelled release assets.
+
+Pull requests may build short-lived unsigned artifacts for validation. A release stays draft until every required platform passes clean installation, first-run database initialization, service restart, upgrade, rollback, backup/restore, and uninstall-with-data-retention tests. Published assets include checksums, SBOMs, provenance, and the required platform signatures.
+
+## Current packaging prototypes
+
+The current `Server setup packages` workflow packages the Compose deployment source. Its outputs require Docker, expire as Actions artifacts, and are never official installers. This boundary prevents a native-looking file extension from being mistaken for a Docker-free product release.
 
 ## Triggering package generation
 
-Use **Actions → Server setup packages → Run workflow** and supply a semantic version without the leading `v`. A `v*` tag also triggers generation after release policy approval. Pull requests build portable bundles for validation but skip native packaging to control runner cost.
+Use **Actions → Server setup packages → Run workflow** only to test the current engineering prototypes. Its `v*` trigger does not constitute a product release and must be removed or repurposed when the native release workflow is implemented.
 
 ## Pages activation
 
