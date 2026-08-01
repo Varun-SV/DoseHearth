@@ -68,7 +68,7 @@ jobs:
       - name: Build all portable bundles
         run: python scripts/build_setup_bundle.py --all --version "${{ steps.version.outputs.value }}"
       - name: Upload portable setup bundles
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dosehearth-portable-${{ steps.version.outputs.value }}
           path: dist/setup/
@@ -128,7 +128,7 @@ jobs:
           sha256sum dist/native/*.deb dist/native/*.rpm > dist/native/SHA256SUMS
           rm dist/native/dosehearth-payload.tar.gz
       - name: Upload Linux native packages
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dosehearth-linux-${{ matrix.nfpm_arch }}-${{ needs.validate-portable.outputs.version }}
           path: dist/native/
@@ -182,7 +182,7 @@ jobs:
           "$Hash  $($Msi.Name)" | Set-Content dist/native/SHA256SUMS -Encoding ascii
           Remove-Item dist/native/windows -Recurse -Force
       - name: Upload Windows MSI
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dosehearth-windows-x86_64-${{ needs.validate-portable.outputs.version }}
           path: dist/native/
@@ -230,7 +230,7 @@ jobs:
           shasum -a 256 "$pkg" > "${pkg}.sha256"
           rm -rf dist/native/pkgroot
       - name: Upload macOS PKG
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dosehearth-${{ matrix.target }}-${{ needs.validate-portable.outputs.version }}
           path: dist/native/
