@@ -1,6 +1,6 @@
 site_name: DoseHearth
 site_url: https://varun-sv.github.io/DoseHearth/
-site_description: Self-hosted household medication and health-record coordination.
+site_description: Private medication care for everyone under your roof.
 site_author: Varun S V
 copyright: Copyright &copy; 2026 Varun S V. Pre-alpha documentation.
 
@@ -12,8 +12,8 @@ theme:
   name: material
   language: en
   font: false
-  icon:
-    logo: material/heart-pulse
+  logo: assets/images/dosehearth-mark.svg
+  favicon: assets/images/dosehearth-mark.svg
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
