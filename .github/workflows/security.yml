@@ -1,0 +1,68 @@
+name: Dependency security
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/security.yml"
+      - "docs/requirements.txt"
+      - "server/pyproject.toml"
+      - "web/package.json"
+      - "web/package-lock.json"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/security.yml"
+      - "docs/requirements.txt"
+      - "server/pyproject.toml"
+      - "web/package.json"
+      - "web/package-lock.json"
+  schedule:
+    - cron: "37 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: dependency-security-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            docs/requirements.txt
+            server/pyproject.toml
+      - name: Install audit tooling and server dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pip-audit==2.10.1 -e './server[dev]'
+      - name: Audit installed Python dependencies
+        run: pip-audit --cache-dir "${RUNNER_TEMP}/pip-audit" --local --skip-editable
+      - name: Audit documentation requirements
+        run: pip-audit --cache-dir "${RUNNER_TEMP}/pip-audit" --requirement docs/requirements.txt
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+      - name: Audit high-severity production and development dependencies
+        run: npm audit --audit-level=high

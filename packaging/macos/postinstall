@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+printf '%s\n' \
+  'DoseHearth server setup files were installed.' \
+  'Docker Desktop with Compose v2 is required.' \
+  'Open a terminal and run: dosehearth setup'

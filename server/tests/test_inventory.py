@@ -1,0 +1,100 @@
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from unittest import TestCase
+from uuid import UUID
+
+from dosehearth.domain.inventory import (
+    ConversionGraph,
+    InsufficientStockError,
+    StockLot,
+    UnitConversion,
+    consume_confirmed_dose,
+    forecast_runout,
+)
+
+LOT_A = UUID("02fa2356-e95c-43fd-b38d-a3facaf4e7a1")
+LOT_B = UUID("64020f4c-c3d1-472b-aa50-3f90682967cc")
+
+
+class ConversionTests(TestCase):
+    def setUp(self) -> None:
+        self.graph = ConversionGraph(
+            [
+                UnitConversion("box", "strip", Decimal("10")),
+                UnitConversion("strip", "tablet", Decimal("10")),
+            ]
+        )
+
+    def test_nested_packaging_converts_in_both_directions(self) -> None:
+        self.assertEqual(self.graph.convert(Decimal("2"), "box", "tablet"), Decimal("200"))
+        self.assertEqual(self.graph.convert(Decimal("50"), "tablet", "strip"), Decimal("5"))
+
+
+class ConsumptionTests(TestCase):
+    def setUp(self) -> None:
+        self.graph = ConversionGraph(
+            [UnitConversion("strip", "tablet", Decimal("10"))]
+        )
+        self.lots = [
+            StockLot(LOT_A, Decimal("1"), "strip", expires_on=date(2026, 8, 20)),
+            StockLot(LOT_B, Decimal("12"), "tablet", expires_on=date(2027, 1, 1)),
+        ]
+
+    def test_confirmed_dose_consumes_earliest_expiry_first(self) -> None:
+        result = consume_confirmed_dose(
+            self.lots,
+            Decimal("12"),
+            "tablet",
+            self.graph,
+            as_of=date(2026, 8, 1),
+        )
+        self.assertEqual(result.lots[0].quantity, Decimal("0"))
+        self.assertEqual(result.lots[1].quantity, Decimal("10"))
+        self.assertEqual([entry.lot_id for entry in result.consumed], [LOT_A, LOT_B])
+
+    def test_expired_stock_is_not_consumed(self) -> None:
+        with self.assertRaises(InsufficientStockError):
+            consume_confirmed_dose(
+                self.lots,
+                Decimal("13"),
+                "tablet",
+                self.graph,
+                as_of=date(2027, 2, 1),
+            )
+
+    def test_input_lots_are_not_mutated(self) -> None:
+        consume_confirmed_dose(
+            self.lots,
+            Decimal("2"),
+            "tablet",
+            self.graph,
+            as_of=date(2026, 8, 1),
+        )
+        self.assertEqual(self.lots[0].quantity, Decimal("1"))
+
+
+class ForecastTests(TestCase):
+    def test_forecast_uses_regimen_daily_quantity(self) -> None:
+        graph = ConversionGraph([UnitConversion("strip", "tablet", Decimal("10"))])
+        result = forecast_runout(
+            [StockLot(LOT_A, Decimal("1.2"), "strip", expires_on=date(2026, 8, 20))],
+            Decimal("2"),
+            "tablet",
+            graph,
+            as_of=datetime(2026, 8, 1, tzinfo=UTC),
+        )
+        self.assertEqual(result.usable_quantity, Decimal("12.0"))
+        self.assertEqual(result.days_remaining, Decimal("6.0"))
+        self.assertEqual(result.projected_runout_at, datetime(2026, 8, 7, tzinfo=UTC))
+        self.assertEqual(result.expiring_lot_ids, (LOT_A,))
+
+    def test_zero_daily_use_has_no_runout_date(self) -> None:
+        result = forecast_runout(
+            [StockLot(LOT_A, Decimal("100"), "mL")],
+            Decimal("0"),
+            "mL",
+            ConversionGraph(),
+            as_of=datetime(2026, 8, 1, tzinfo=UTC),
+        )
+        self.assertIsNone(result.days_remaining)
+        self.assertIsNone(result.projected_runout_at)

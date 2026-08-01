@@ -1,0 +1,181 @@
+#!/bin/sh
+set -eu
+
+command_name=${1:-help}
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+system_name=$(uname -s 2>/dev/null || printf unknown)
+
+if [ -f "$script_dir/compose.yaml" ]; then
+  default_home=$script_dir
+  payload=
+elif [ "$system_name" = "Darwin" ]; then
+  default_home=${HOME:?}/Library/Application Support/DoseHearth
+  payload=/usr/local/share/dosehearth/dosehearth-payload.tar.gz
+else
+  default_home=/var/lib/dosehearth
+  payload=/usr/share/dosehearth/dosehearth-payload.tar.gz
+fi
+
+app_home=${DOSEHEARTH_HOME:-$default_home}
+
+say() {
+  printf '%s\n' "$*"
+}
+
+fail() {
+  printf 'DoseHearth setup error: %s\n' "$*" >&2
+  exit 1
+}
+
+require_runtime() {
+  command -v docker >/dev/null 2>&1 || fail "Docker is not installed or not on PATH."
+  docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required."
+  docker info >/dev/null 2>&1 || fail "Docker is installed but its daemon is unavailable."
+}
+
+verify_manifest() {
+  directory=$1
+  [ -f "$directory/SHA256SUMS" ] || fail "SHA256SUMS is missing from $directory"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$directory" && sha256sum --check --quiet SHA256SUMS) || fail "payload checksum verification failed"
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "$directory" && shasum -a 256 --check SHA256SUMS >/dev/null) || fail "payload checksum verification failed"
+  else
+    fail "sha256sum or shasum is required to verify the setup payload"
+  fi
+}
+
+extract_payload() {
+  [ -n "$payload" ] || fail "compose.yaml is missing from $app_home"
+  [ -f "$payload" ] || fail "native package payload is missing: $payload"
+  mkdir -p "$app_home"
+  temporary=$(mktemp -d "${TMPDIR:-/tmp}/dosehearth.XXXXXX")
+  trap 'rm -rf "$temporary"' EXIT HUP INT TERM
+  tar -xzf "$payload" -C "$temporary"
+  extracted=$(find "$temporary" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  [ -n "$extracted" ] || fail "the native package payload is empty"
+  verify_manifest "$extracted"
+  cp -R "$extracted"/. "$app_home"/
+  rm -rf "$temporary"
+  trap - EXIT HUP INT TERM
+}
+
+prepare_payload() {
+  if [ -f "$app_home/compose.yaml" ]; then
+    return
+  fi
+  extract_payload
+}
+
+random_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
+  fi
+}
+
+prepare_environment() {
+  if [ -f "$app_home/.env" ]; then
+    return
+  fi
+  [ -f "$app_home/.env.example" ] || fail ".env.example is missing from $app_home"
+  password=$(random_password)
+  umask 077
+  awk -v password="$password" '
+    /^DOSEHEARTH_ENV=/ {
+      print "DOSEHEARTH_ENV=production"
+      next
+    }
+    /^DOSEHEARTH_POSTGRES_PASSWORD=/ {
+      print "DOSEHEARTH_POSTGRES_PASSWORD=" password
+      next
+    }
+    /^DOSEHEARTH_DATABASE_URL=/ {
+      print "DOSEHEARTH_DATABASE_URL=postgresql+psycopg://dosehearth:" password "@postgres:5432/dosehearth"
+      next
+    }
+    { print }
+  ' "$app_home/.env.example" > "$app_home/.env.tmp"
+  mv "$app_home/.env.tmp" "$app_home/.env"
+  chmod 600 "$app_home/.env"
+  say "Created $app_home/.env with a random database password."
+}
+
+compose() {
+  (cd "$app_home" && docker compose "$@")
+}
+
+doctor() {
+  require_runtime
+  [ -d "$app_home" ] || fail "deployment directory does not exist: $app_home"
+  [ -f "$app_home/compose.yaml" ] || fail "compose.yaml is missing from $app_home; run setup first"
+  [ -f "$app_home/.env" ] || fail ".env is missing from $app_home; run setup first"
+  [ -f "$app_home/db/schema.sql" ] || fail "database schema is missing"
+  [ -f "$app_home/deploy/Caddyfile" ] || fail "Caddy configuration is missing"
+  verify_manifest "$app_home"
+  compose config --quiet
+  say "DoseHearth setup checks passed for $app_home"
+}
+
+case "$command_name" in
+  setup)
+    no_start=false
+    if [ "${1:-}" = "--no-start" ]; then
+      no_start=true
+    elif [ "$#" -gt 0 ]; then
+      fail "unknown setup option: $1"
+    fi
+    require_runtime
+    prepare_payload
+    prepare_environment
+    doctor
+    if [ "$no_start" = false ]; then
+      compose up --detach --build
+      say "DoseHearth started. This is a synthetic-data-only pre-alpha deployment."
+    fi
+    ;;
+  doctor)
+    doctor
+    ;;
+  start)
+    doctor
+    compose up --detach
+    ;;
+  stop)
+    doctor
+    compose stop
+    ;;
+  restart)
+    doctor
+    compose restart
+    ;;
+  status)
+    doctor
+    compose ps
+    ;;
+  logs)
+    doctor
+    compose logs --follow --tail=200 "$@"
+    ;;
+  update)
+    doctor
+    if [ -n "$payload" ] && [ -f "$payload" ]; then
+      extract_payload
+      doctor
+    fi
+    compose build --pull
+    compose up --detach
+    ;;
+  help|-h|--help)
+    say "Usage: dosehearth {setup [--no-start]|doctor|start|stop|restart|status|logs|update}"
+    say "Set DOSEHEARTH_HOME to override the deployment directory."
+    ;;
+  *)
+    fail "unknown command: $command_name"
+    ;;
+esac

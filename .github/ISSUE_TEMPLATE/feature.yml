@@ -1,0 +1,43 @@
+name: Feature proposal
+description: Propose a product or engineering improvement.
+title: "[Feature]: "
+labels: [enhancement, triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the user or operator problem without including real health data.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety and privacy impact
+      description: Address human review, authorization, data exposure, uncertainty, and administrative-only boundaries.
+    validations:
+      required: true
+  - type: textarea
+    id: offline
+    attributes:
+      label: Offline and synchronization behavior
+      description: Explain what should work without the server and how conflicts should resolve.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: This proposal does not ask DoseHearth to provide medical advice or automate an unreviewed prescription decision.
+          required: true

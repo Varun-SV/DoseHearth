@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/Varun-SV/DoseHearth/security/advisories/new
+    about: Never disclose vulnerabilities, credentials, or health data in a public issue.
+  - name: Read the documentation
+    url: https://varun-sv.github.io/DoseHearth/
+    about: Check installation, operations, architecture, and safety guidance first.

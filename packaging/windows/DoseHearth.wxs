@@ -1,0 +1,26 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Id="in.varunsv.dosehearth.server"
+    Name="DoseHearth Server Setup"
+    Manufacturer="Varun S V"
+    Version="@@VERSION@@"
+    Scope="perMachine"
+    UpgradeStrategy="majorUpgrade">
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="DoseHearth">
+        <Component Id="DoseHearthSetupFiles" Guid="*">
+          <File Id="DoseHearthPayload" Source="dosehearth-payload.zip" />
+          <File Id="DoseHearthPowerShell" Source="dosehearth.ps1" />
+          <File Id="DoseHearthSetupReadme" Source="README-SETUP.md" />
+          <File Id="DoseHearthLicense" Source="LICENSE.md" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="DoseHearthServer" Title="DoseHearth Server Setup" Level="1">
+      <ComponentRef Id="DoseHearthSetupFiles" />
+    </Feature>
+  </Package>
+</Wix>
