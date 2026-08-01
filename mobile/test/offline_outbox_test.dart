@@ -1,6 +1,6 @@
-import 'package:flutter_test/flutter_test.dart';
 import 'package:dosehearth_mobile/src/domain/dose_event.dart';
 import 'package:dosehearth_mobile/src/sync/offline_outbox.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   DoseEvent event({required String id, required int sequence}) => DoseEvent(
