@@ -4,6 +4,9 @@
 
 The `Server setup packages` workflow creates the following unsigned pre-alpha artifacts:
 
+!!! warning "Current artifacts are Docker-backed"
+    The MSI, DEB, RPM, and PKG files currently wrap the development Compose payload and therefore still require Docker. The accepted release architecture replaces these with a self-contained operating-system service; Docker remains an optional installation route.
+
 | Operating system | Portable bundle | Native package | Runtime prerequisite |
 | --- | --- | --- | --- |
 | Windows x64 | ZIP | MSI | Docker Desktop with Compose v2 |
@@ -34,7 +37,7 @@ Packages contain checksummed deployment source, Compose configuration, the Postg
 
 The setup command checks Docker and Compose, creates `.env` from the template, generates a random PostgreSQL password, validates the Compose model, and starts the stack. Review `.env` before exposing the server outside the host.
 
-## Native package
+## OS package wrapper
 
 === "Windows MSI"
 

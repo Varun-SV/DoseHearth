@@ -75,7 +75,9 @@ Complete-release integrations include Apple Health, Android Health Connect, cale
 
 ## Operations
 
-Installation targets Docker-capable home servers, NAS/home labs, one-click family installers, and professionally managed care environments. Backups include encrypted manual export, encrypted local/NAS snapshots, S3-compatible or WebDAV destinations, scheduled restore tests, and backup-health alerts.
+The release must provide Docker-free native installers for nontechnical families and professionally managed systems, while retaining Docker Compose as an optional route for home servers, NAS systems, and home labs. A single-household setup uses embedded SQLite. Multi-household and care-organization setups use PostgreSQL and database-enforced tenant isolation.
+
+Backups include encrypted manual export, encrypted local/NAS snapshots, S3-compatible or WebDAV destinations, scheduled restore tests, and backup-health alerts. Backup and restore qualification applies independently to both server data profiles.
 
 Live database encryption relies on host full-disk encryption by product decision. The UI must clearly explain that this protects powered-off media, not data from a running compromised host or privileged operator. Audit history detail is configurable per household, with a mandatory security minimum that cannot be disabled.
 

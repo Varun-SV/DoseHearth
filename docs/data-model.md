@@ -25,4 +25,4 @@ erDiagram
 - Dose and inventory changes are append-only events with compensating corrections.
 - Share tokens are stored as hashes and expose only a precomputed scoped projection.
 
-The executable baseline is `db/schema.sql`. Row policies default-deny when no household context is present and are forced for table owners, but production must still use separate migration/runtime database roles. The baseline remains incomplete until migrations, key management, retention, and isolation tests exist.
+The executable baseline is `db/schema.sql` for the PostgreSQL multi-household profile. Row policies default-deny when no household context is present and are forced for table owners, but production must still use separate migration/runtime database roles. The single-household SQLite schema and shared repository conformance suite have not been implemented yet. The baseline remains incomplete until migrations, key management, retention, and isolation tests exist.

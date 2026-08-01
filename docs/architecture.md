@@ -17,7 +17,7 @@ flowchart TB
     A["FastAPI application"]
     J["Schedule and job workers"]
     X["Local OCR / vision worker"]
-    P[("PostgreSQL")]
+    P[("Selected data profile\nSQLite or PostgreSQL")]
     O[("Document storage")]
   end
 
@@ -38,13 +38,30 @@ flowchart TB
 | Mobile | Flutter plus narrow native Android/iOS bridges | One shared product surface while retaining exact-alarm, full-screen intent, notification action, HealthKit, and Health Connect integrations |
 | Web | React + TypeScript + Vite | Mature administration UI ecosystem and static deployment |
 | API | FastAPI + Pydantic | Explicit contracts, strong Python local-AI ecosystem, and generated OpenAPI |
-| Database | PostgreSQL | Transactions, JSONB for evolving document fields, row policies for multi-household defense in depth |
+| Server data | Embedded SQLite for single-household mode; PostgreSQL for multi-household and care-organization mode | Keeps a family installation self-contained while retaining database-enforced tenant isolation where multiple households share a server |
 | Mobile store | Encrypted SQLite | Offline schedules, actions, outbox, and emergency card |
-| Deployment | Docker Compose CPU profile, optional AI/GPU profile | Fits home labs and NAS systems without making a GPU mandatory |
+| Deployment | Native operating-system service as the default release target; Docker Compose remains optional | Supports nontechnical family installation without removing the container route used by home labs and NAS systems |
 | OCR | Adapter interface, PaddleOCR-family first | Offline multilingual baseline; all output passes through review |
 | Vision extraction | Small quantized VLM adapter | Optional second pass for difficult layouts on roughly 6 GB VRAM |
 
 Models are replaceable plugins, never business-rule authorities.
+
+## Server data profiles
+
+The selected design uses two explicitly bounded profiles:
+
+| Setup mode | Data store | Hard boundary |
+| --- | --- | --- |
+| Single household | Embedded SQLite | The installation can contain exactly one household; application authorization still applies between members and profiles |
+| Multiple households or care organization | PostgreSQL | Every household-owned row carries its household identity, with row policies and negative isolation tests providing defense in depth |
+
+Both profiles implement the same application repository contracts and must pass the same scheduling, inventory, sync, backup, and upgrade conformance suites. SQLite is not an allowed shortcut for hosting several households in one process. The verified export/import and migration path between profiles remains a separate decision and must be designed before release.
+
+## Native server packaging
+
+The release target is a self-contained server runtime that bundles the API, workers, built web administration assets, and the required language runtime. Windows Service Manager, `systemd`, and `launchd` supervise it on their respective platforms. OCR and vision model packs remain optional downloads, and CPU-only operation remains supported.
+
+Docker Compose stays available as an optional deployment route. The current pre-alpha setup packages still carry the Docker deployment payload; they are not yet the native runtime described here.
 
 ## Domain boundaries
 
