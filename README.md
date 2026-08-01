@@ -6,7 +6,7 @@ DoseHearth is a self-hosted household medication and health-record platform. A h
 
 ## What makes DoseHearth different
 
-- A Jellyfin-style household server with both single-household and isolated multi-household setup modes.
+- A household-controlled server with both single-household and isolated multi-household setup modes.
 - Independent adults, children, dependent adults, pets, and time-limited caregivers in one permission model.
 - Flexible inventory for tablets, strips, blister packs, bottles, liquids, puffs, patches, sachets, ampoules, and custom units.
 - Stock forecasts derived from active prescriptions; physical stock changes only after a confirmed dose or explicit inventory transaction.

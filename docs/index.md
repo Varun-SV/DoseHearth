@@ -11,7 +11,7 @@ DoseHearth is a self-hosted household medication and health-record platform. It 
 
     ---
 
-    Run a Jellyfin-style server on hardware you control, with direct HTTPS or VPN access.
+    Run a private household server on hardware you control, with direct HTTPS or VPN access.
 
 -   :material-cellphone-clock:{ .lg .middle } **Offline first**
 
