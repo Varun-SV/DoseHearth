@@ -30,7 +30,7 @@ Public project documentation is built from `docs/` and is intended for `https://
 
 ## Quick start
 
-Docker Compose is the currently implemented integration path. The complete-release target also provides Docker-free native services: embedded SQLite for a single household and PostgreSQL for multi-household or care-organization installations. Docker remains optional in that target architecture.
+Docker Compose is the currently implemented developer integration path; no end-user installer has been released. Qualified releases will provide Docker-free native services: embedded SQLite for a single household, and bundled managed PostgreSQL by default or external PostgreSQL for multi-household and care-organization installations. Docker remains optional in that target architecture.
 
 ```bash
 cp .env.example .env

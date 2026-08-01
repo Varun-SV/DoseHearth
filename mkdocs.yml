@@ -52,6 +52,7 @@ nav:
       - Architecture: architecture.md
       - Decisions:
           - Server storage profiles: decisions/server-storage-profiles.md
+          - Release installers: decisions/release-installers.md
       - Data model: data-model.md
       - Scheduling: scheduling.md
       - Local document AI: local-ai.md

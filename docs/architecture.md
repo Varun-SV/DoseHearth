@@ -53,15 +53,15 @@ The selected design uses two explicitly bounded profiles:
 | Setup mode | Data store | Hard boundary |
 | --- | --- | --- |
 | Single household | Embedded SQLite | The installation can contain exactly one household; application authorization still applies between members and profiles |
-| Multiple households or care organization | PostgreSQL | Every household-owned row carries its household identity, with row policies and negative isolation tests providing defense in depth |
+| Multiple households or care organization | Managed PostgreSQL by default, or a supported external PostgreSQL service | Every household-owned row carries its household identity, with row policies and negative isolation tests providing defense in depth |
 
 Both profiles implement the same application repository contracts and must pass the same scheduling, inventory, sync, backup, and upgrade conformance suites. SQLite is not an allowed shortcut for hosting several households in one process. The verified export/import and migration path between profiles remains a separate decision and must be designed before release.
 
 ## Native server packaging
 
-The release target is a self-contained server runtime that bundles the API, workers, built web administration assets, and the required language runtime. Windows Service Manager, `systemd`, and `launchd` supervise it on their respective platforms. OCR and vision model packs remain optional downloads, and CPU-only operation remains supported.
+The release target is a self-contained server runtime that bundles the API, workers, built web administration assets, and the required language runtime. Windows Service Manager, `systemd`, and `launchd` supervise it on their respective platforms. Multi-household installers can add and supervise the managed PostgreSQL component or connect to an external service. OCR and vision model packs remain optional downloads, and CPU-only operation remains supported.
 
-Docker Compose stays available as an optional deployment route. The current pre-alpha setup packages still carry the Docker deployment payload; they are not yet the native runtime described here.
+Official native installers are published only as assets of a qualified DoseHearth release. Docker Compose stays available as an optional deployment route. The current pre-alpha setup packages still carry the Docker deployment payload; they are engineering prototypes, not the native runtime described here.
 
 ## Domain boundaries
 

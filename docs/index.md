@@ -56,6 +56,6 @@ flowchart TB
 ## Where to begin
 
 - Read [Getting started](getting-started.md) for the current project state and evaluation path.
-- Read [Installation](installation.md) for Docker bundles and OS-native setup packages.
+- Read [Installation](installation.md) for release availability, planned Docker-free native installers, and the current developer evaluation route.
 - Read the [Safety model](safety-model.md) before changing medication or reminder logic.
 - Read the [Architecture](architecture.md) and [Development guide](development.md) before contributing code.

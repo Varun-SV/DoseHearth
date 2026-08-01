@@ -75,7 +75,7 @@ Complete-release integrations include Apple Health, Android Health Connect, cale
 
 ## Operations
 
-The release must provide Docker-free native installers for nontechnical families and professionally managed systems, while retaining Docker Compose as an optional route for home servers, NAS systems, and home labs. A single-household setup uses embedded SQLite. Multi-household and care-organization setups use PostgreSQL and database-enforced tenant isolation.
+The release must provide Docker-free native installers for nontechnical families and professionally managed systems, while retaining Docker Compose as an optional route for home servers, NAS systems, and home labs. A single-household setup uses embedded SQLite. Multi-household and care-organization setups use PostgreSQL and database-enforced tenant isolation. Their installers provide a DoseHearth-managed PostgreSQL service by default and an external PostgreSQL connection option for professional operators.
 
 Backups include encrypted manual export, encrypted local/NAS snapshots, S3-compatible or WebDAV destinations, scheduled restore tests, and backup-health alerts. Backup and restore qualification applies independently to both server data profiles.
 

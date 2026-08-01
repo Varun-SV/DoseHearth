@@ -10,7 +10,7 @@ The project remains private until every complete-release gate is met. Milestones
 4. **M3 — Documents:** encrypted storage, phone/server OCR, 6 GB GPU VLM profile, review workstation, language packs, barcode adapters.
 5. **M4 — Records and sharing:** lab/general-record fields, emergency card, reports, expiring links, encrypted exports.
 6. **M5 — Interoperability:** FHIR R4/R5 adapters, HealthKit, Health Connect, calendars, widgets, wearables, Home Assistant, MQTT, webhooks.
-7. **M6 — Operations:** Docker-free native services and one-click installers, optional Docker/NAS packages, SQLite and PostgreSQL backup qualification, scheduled restore tests, upgrade/rollback, multi-household hardening.
+7. **M6 — Operations:** Docker-free native services and one-click installers, managed and external PostgreSQL modes, optional Docker/NAS packages, SQLite and PostgreSQL backup qualification, scheduled restore tests, upgrade/rollback, multi-household hardening.
 8. **M7 — Release qualification:** translations, accessibility, security assessment, safety validation, store review, legal/license review, documentation.
 
 ## Release gates
