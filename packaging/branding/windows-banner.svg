@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="493" height="58" viewBox="0 0 493 58">
+  <rect width="493" height="58" fill="#fffaf2"/>
+  <rect width="493" height="4" y="54" fill="#e77b62"/>
+  <path fill="#51305b" d="M29 8 50 25v20H8V25L29 8Zm0 9L17 27v9h24v-9L29 17Z"/>
+  <path fill="#e77b62" d="M29 39c-6-5-10-9-10-14 0-4 3-7 7-7 2 0 3 1 4 2 1-1 3-2 5-2 4 0 7 3 7 7 0 5-6 10-11 14h-2Z"/>
+  <text x="66" y="27" fill="#3e2447" font-family="Segoe UI,Arial,sans-serif" font-size="19" font-weight="700">DoseHearth Server</text>
+  <text x="67" y="43" fill="#789b81" font-family="Segoe UI,Arial,sans-serif" font-size="10">Private medication care under your roof</text>
+</svg>

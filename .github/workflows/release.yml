@@ -1,0 +1,710 @@
+name: Coordinated product release
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+concurrency:
+  group: dosehearth-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      release_enabled: ${{ steps.version.outputs.release_enabled }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      apple_version: ${{ steps.version.outputs.apple_version }}
+      windows_signing: ${{ steps.credentials.outputs.windows_signing }}
+      mac_signing: ${{ steps.credentials.outputs.mac_signing }}
+      google_play: ${{ steps.credentials.outputs.google_play }}
+      ios_store: ${{ steps.credentials.outputs.ios_store }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Validate and classify VERSION
+        id: version
+        run: |
+          python scripts/release/versioning.py check
+          python scripts/release/versioning.py emit \
+            --build-number "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+      - name: Validate credential groups without exposing them
+        id: credentials
+        env:
+          RELEASE_ENABLED: ${{ steps.version.outputs.release_enabled }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          WINDOWS_SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
+          WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+          APPLE_MAC_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.APPLE_MAC_APPLICATION_CERTIFICATE_BASE64 }}
+          APPLE_MAC_INSTALLER_CERTIFICATE_BASE64: ${{ secrets.APPLE_MAC_INSTALLER_CERTIFICATE_BASE64 }}
+          APPLE_MAC_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_MAC_CERTIFICATE_PASSWORD }}
+          APPLE_APPLICATION_IDENTITY: ${{ secrets.APPLE_APPLICATION_IDENTITY }}
+          APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+          APPLE_IOS_DISTRIBUTION_CERTIFICATE_BASE64: ${{ secrets.APPLE_IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          APPLE_IOS_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_IOS_CERTIFICATE_PASSWORD }}
+          APPLE_IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_IOS_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+
+          groups = {
+              "android": (
+                  "ANDROID_KEYSTORE_BASE64",
+                  "ANDROID_KEYSTORE_PASSWORD",
+                  "ANDROID_KEY_PASSWORD",
+                  "ANDROID_KEY_ALIAS",
+              ),
+              "windows_signing": (
+                  "WINDOWS_SIGNING_CERTIFICATE_BASE64",
+                  "WINDOWS_SIGNING_CERTIFICATE_PASSWORD",
+              ),
+              "google_play": ("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON",),
+              "mac_signing": (
+                  "APPLE_MAC_APPLICATION_CERTIFICATE_BASE64",
+                  "APPLE_MAC_INSTALLER_CERTIFICATE_BASE64",
+                  "APPLE_MAC_CERTIFICATE_PASSWORD",
+                  "APPLE_APPLICATION_IDENTITY",
+                  "APPLE_INSTALLER_IDENTITY",
+                  "APP_STORE_CONNECT_KEY_ID",
+                  "APP_STORE_CONNECT_ISSUER_ID",
+                  "APP_STORE_CONNECT_PRIVATE_KEY_BASE64",
+              ),
+              "ios_store": (
+                  "APPLE_IOS_DISTRIBUTION_CERTIFICATE_BASE64",
+                  "APPLE_IOS_CERTIFICATE_PASSWORD",
+                  "APPLE_IOS_PROVISIONING_PROFILE_BASE64",
+                  "APPLE_TEAM_ID",
+                  "APP_STORE_CONNECT_KEY_ID",
+                  "APP_STORE_CONNECT_ISSUER_ID",
+                  "APP_STORE_CONNECT_PRIVATE_KEY_BASE64",
+              ),
+          }
+          enabled = {}
+          for group, names in groups.items():
+              present = [bool(os.getenv(name)) for name in names]
+              if any(present) and not all(present):
+                  missing = [name for name, exists in zip(names, present) if not exists]
+                  raise SystemExit(f"Incomplete {group} credential group; missing: {', '.join(missing)}")
+              enabled[group] = all(present)
+          if os.getenv("RELEASE_ENABLED") == "true" and not enabled["android"]:
+              raise SystemExit(
+                  "A permanent Android update key is required before the first non-development release."
+              )
+          for group in ("windows_signing", "mac_signing", "google_play", "ios_store"):
+              print(f"{group}={str(enabled[group]).lower()}")
+          PY
+      - name: Create or reuse a private draft release
+        if: steps.version.outputs.release_enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          existing=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ -n "$existing" && "$existing" != "true" ]]; then
+            echo "Release $TAG is already published; refusing to replace it." >&2
+            exit 1
+          fi
+          if [[ -z "$existing" ]]; then
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --draft \
+              --title "DoseHearth $VERSION" \
+              --generate-notes
+          fi
+
+  native-server:
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+            architecture: x64
+          - os: ubuntu-24.04-arm
+            platform: linux
+            architecture: arm64
+          - os: windows-2025
+            platform: windows
+            architecture: x64
+          - os: windows-11-arm
+            platform: windows
+            architecture: arm64
+          - os: macos-15-intel
+            platform: macos
+            architecture: x64
+          - os: macos-15
+            platform: macos
+            architecture: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/pyproject.toml
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Apply coordinated product version
+        run: >-
+          python scripts/release/versioning.py apply
+          --version "${{ needs.prepare.outputs.version }}"
+          --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Build embedded web administration interface
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Install native runtime builder
+        run: python -m pip install -e "./server[native,packaging]"
+      - name: Build Windows native runtime
+        if: matrix.platform == 'windows'
+        run: >-
+          python scripts/release/build_native_runtime.py
+          --output-dir dist/runtime
+          --icon packaging/branding/dosehearth.ico
+      - name: Build POSIX native runtime
+        if: matrix.platform != 'windows'
+        run: python scripts/release/build_native_runtime.py --output-dir dist/runtime
+      - name: Smoke-test packaged executable
+        shell: bash
+        run: |
+          executable=dist/runtime/dosehearth-server
+          if [[ "${{ matrix.platform }}" == "windows" ]]; then
+            executable="$executable.exe"
+          fi
+          python scripts/release/smoke_native_runtime.py "$executable"
+      - uses: actions/setup-go@v7
+        if: matrix.platform == 'linux'
+        with:
+          go-version: "1.25.x"
+      - name: Install pinned Linux package builder
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build Linux and NAS packages
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          chmod 0755 packaging/native/dosehearth packaging/linux/*.sh scripts/release/*.sh
+          scripts/release/build_linux_packages.sh \
+            "$VERSION" "$ARCHITECTURE" dist/runtime dist/release-target
+          python scripts/release/build_nas_package.py \
+            --platform synology --architecture "$ARCHITECTURE" --version "$VERSION" \
+            --runtime-dir dist/runtime --output-dir dist/release-target
+          python scripts/release/build_nas_package.py \
+            --platform qnap --architecture "$ARCHITECTURE" --version "$VERSION" \
+            --runtime-dir dist/runtime --output-dir dist/release-target
+      - name: Test Linux service install, restart, and data-retaining uninstall
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          package=$(find dist/release-target -maxdepth 1 -name '*.deb' -print -quit)
+          sudo dpkg --install "$package"
+          curl --fail --retry 15 --retry-connrefused --retry-delay 2 \
+            http://127.0.0.1:8765/healthz
+          sudo systemctl restart dosehearth.service
+          curl --fail --retry 10 --retry-connrefused --retry-delay 2 \
+            http://127.0.0.1:8765/healthz
+          sudo touch /var/lib/dosehearth/release-lifecycle-probe
+          sudo dpkg --remove dosehearth-server
+          test -f /var/lib/dosehearth/release-lifecycle-probe
+      - name: Import macOS publisher certificates
+        if: matrix.platform == 'macos' && needs.prepare.outputs.mac_signing == 'true'
+        shell: bash
+        env:
+          APPLICATION_CERTIFICATE: ${{ secrets.APPLE_MAC_APPLICATION_CERTIFICATE_BASE64 }}
+          INSTALLER_CERTIFICATE: ${{ secrets.APPLE_MAC_INSTALLER_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/dosehearth-release.keychain-db"
+          keychain_password="dosehearth-ci-$GITHUB_RUN_ID"
+          printf '%s' "$APPLICATION_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/application.p12"
+          printf '%s' "$INSTALLER_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/installer.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/application.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/installer.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+      - name: Build macOS packages
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          APPLE_APPLICATION_IDENTITY: ${{ needs.prepare.outputs.mac_signing == 'true' && secrets.APPLE_APPLICATION_IDENTITY || '' }}
+          APPLE_INSTALLER_IDENTITY: ${{ needs.prepare.outputs.mac_signing == 'true' && secrets.APPLE_INSTALLER_IDENTITY || '' }}
+        run: |
+          chmod 0755 packaging/native/dosehearth packaging/macos/postinstall \
+            scripts/release/build_macos_packages.sh
+          scripts/release/build_macos_packages.sh \
+            "${{ needs.prepare.outputs.version }}" \
+            "${{ matrix.architecture }}" \
+            "${{ needs.prepare.outputs.build_number }}" \
+            dist/runtime dist/release-target
+      - name: Notarize signed macOS assets
+        if: matrix.platform == 'macos' && needs.prepare.outputs.mac_signing == 'true'
+        shell: bash
+        env:
+          CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+          CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          CONNECT_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey_${CONNECT_KEY_ID}.p8"
+          printf '%s' "$CONNECT_KEY" | base64 -D > "$key"
+          for asset in dist/release-target/*.pkg dist/release-target/*.zip; do
+            xcrun notarytool submit "$asset" --key "$key" \
+              --key-id "$CONNECT_KEY_ID" --issuer "$CONNECT_ISSUER" --wait
+          done
+          xcrun stapler staple dist/release-target/*.pkg
+      - name: Test macOS service install, restart, and data-retaining uninstall
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          package=$(find dist/release-target -maxdepth 1 -name '*.pkg' -print -quit)
+          sudo installer -pkg "$package" -target /
+          curl --fail --retry 15 --retry-connrefused --retry-delay 2 \
+            http://127.0.0.1:8765/healthz
+          sudo launchctl kickstart -k system/in.varunsv.dosehearth.server
+          curl --fail --retry 10 --retry-connrefused --retry-delay 2 \
+            http://127.0.0.1:8765/healthz
+          sudo touch '/Library/Application Support/DoseHearth/data/release-lifecycle-probe'
+          sudo launchctl bootout system/in.varunsv.dosehearth.server
+          sudo rm -rf '/Library/Application Support/DoseHearth/runtime'
+          sudo rm -rf '/Applications/DoseHearth Server.app'
+          sudo rm -f /Library/LaunchDaemons/in.varunsv.dosehearth.server.plist
+          sudo rm -f /Library/LaunchAgents/in.varunsv.dosehearth.tray.plist
+          sudo rm -f /usr/local/bin/dosehearth
+          sudo pkgutil --forget in.varunsv.dosehearth.server
+          test -f '/Library/Application Support/DoseHearth/data/release-lifecycle-probe'
+      - name: Build Windows packages
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERTIFICATE_BASE64: ${{ needs.prepare.outputs.windows_signing == 'true' && secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 || '' }}
+          WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ needs.prepare.outputs.windows_signing == 'true' && secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD || '' }}
+        run: |
+          ./scripts/release/build_windows_packages.ps1 `
+            -Version "${{ needs.prepare.outputs.version }}" `
+            -BuildNumber "${{ needs.prepare.outputs.build_number }}" `
+            -Architecture "${{ matrix.architecture }}" `
+            -RuntimeDirectory dist/runtime `
+            -OutputDirectory dist/release-target
+      - name: Test Windows service install, restart, and data-retaining uninstall
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $Msi = Get-ChildItem dist/release-target/*.msi | Select-Object -First 1
+          $Install = Start-Process msiexec.exe -Wait -PassThru `
+            -ArgumentList @('/i', $Msi.FullName, '/qn', '/norestart')
+          if ($Install.ExitCode -ne 0) { throw "MSI install exited $($Install.ExitCode)" }
+          $Healthy = $false
+          for ($Attempt = 0; $Attempt -lt 15; $Attempt++) {
+            try {
+              $Response = Invoke-RestMethod http://127.0.0.1:8765/healthz -TimeoutSec 2
+              if ($Response.status -eq 'ok') { $Healthy = $true; break }
+            } catch { Start-Sleep -Seconds 2 }
+          }
+          if (-not $Healthy) { throw 'Installed Windows service did not become healthy.' }
+          Restart-Service DoseHearth
+          New-Item -ItemType File -Force "$env:ProgramData\DoseHearth\release-lifecycle-probe" | Out-Null
+          $Uninstall = Start-Process msiexec.exe -Wait -PassThru `
+            -ArgumentList @('/x', $Msi.FullName, '/qn', '/norestart')
+          if ($Uninstall.ExitCode -ne 0) { throw "MSI uninstall exited $($Uninstall.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramData\DoseHearth\release-lifecycle-probe")) {
+            throw 'MSI uninstall removed household data.'
+          }
+      - name: Upload platform release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}-${{ matrix.architecture }}
+          path: dist/release-target/*
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.35.4"
+          cache: true
+      - name: Apply product version and generate Android project
+        run: |
+          python scripts/release/versioning.py apply \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --build-number "${{ needs.prepare.outputs.build_number }}"
+          cd mobile
+          flutter create --platforms=android --org in.varunsv \
+            --project-name dosehearth_mobile .
+      - name: Configure permanent Android update signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/dosehearth-release.jks"
+          python scripts/release/configure_flutter_platforms.py \
+            --android --android-keystore "$RUNNER_TEMP/dosehearth-release.jks"
+      - name: Build signed GitHub APK and Play bundle
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build apk --release \
+            --build-name "${{ needs.prepare.outputs.version }}" \
+            --build-number "${{ needs.prepare.outputs.build_number }}"
+          flutter build appbundle --release \
+            --build-name "${{ needs.prepare.outputs.version }}" \
+            --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Verify and stage Android assets
+        shell: bash
+        run: |
+          mkdir -p dist/mobile
+          label=-BOOTSTRAP-SIGNED
+          if [[ "${{ needs.prepare.outputs.google_play }}" == "true" ]]; then
+            label=
+          fi
+          apk="dist/mobile/DoseHearth-${{ needs.prepare.outputs.version }}-android${label}.apk"
+          aab="dist/mobile/DoseHearth-${{ needs.prepare.outputs.version }}-android${label}.aab"
+          cp mobile/build/app/outputs/flutter-apk/app-release.apk "$apk"
+          cp mobile/build/app/outputs/bundle/release/app-release.aab "$aab"
+          jarsigner -verify -strict "$apk"
+          jarsigner -verify -strict "$aab"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-android
+          path: dist/mobile/*
+          if-no-files-found: error
+          retention-days: 7
+
+  google-play:
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: [prepare, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Google Play is not mandatory until configured
+        if: needs.prepare.outputs.google_play != 'true'
+        run: echo 'Google Play credentials are not configured; bootstrap release may continue.'
+      - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.google_play == 'true'
+        with:
+          name: release-android
+          path: dist/mobile
+      - name: Upload AAB and wait for acceptance
+        if: needs.prepare.outputs.google_play == 'true'
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          printf '%s' "$SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-play.json"
+          gem install fastlane --version 2.228.0 --no-document
+          aab=$(find dist/mobile -maxdepth 1 -name '*.aab' -print -quit)
+          fastlane supply \
+            --aab "$aab" \
+            --package_name in.varunsv.dosehearth \
+            --track internal \
+            --release_status draft \
+            --json_key "$RUNNER_TEMP/google-play.json" \
+            --skip_upload_metadata true \
+            --skip_upload_images true \
+            --skip_upload_screenshots true
+
+  ios:
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Record intentionally unavailable iOS distribution
+        if: needs.prepare.outputs.ios_store != 'true'
+        run: |
+          mkdir -p dist/mobile
+          printf '%s\n' \
+            'DoseHearth iOS distribution is intentionally unavailable in this bootstrap release.' \
+            'An Apple Developer membership, signing certificate, provisioning profile, and App Store Connect key are required.' \
+            > "dist/mobile/DoseHearth-${{ needs.prepare.outputs.version }}-ios-NOT-AVAILABLE.txt"
+      - uses: actions/setup-python@v7
+        if: needs.prepare.outputs.ios_store == 'true'
+        with:
+          python-version: "3.12"
+      - uses: subosito/flutter-action@v2
+        if: needs.prepare.outputs.ios_store == 'true'
+        with:
+          flutter-version: "3.35.4"
+          cache: true
+      - name: Install iOS signing material
+        if: needs.prepare.outputs.ios_store == 'true'
+        env:
+          IOS_CERTIFICATE: ${{ secrets.APPLE_IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROFILE: ${{ secrets.APPLE_IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          keychain="$RUNNER_TEMP/dosehearth-ios.keychain-db"
+          keychain_password="dosehearth-ios-$GITHUB_RUN_ID"
+          printf '%s' "$IOS_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/ios-distribution.p12"
+          printf '%s' "$IOS_PROFILE" | base64 -D > "$RUNNER_TEMP/dosehearth.mobileprovision"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/ios-distribution.p12" -k "$keychain" \
+            -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          profile_uuid=$(security cms -D -i "$RUNNER_TEMP/dosehearth.mobileprovision" | \
+            /usr/libexec/PlistBuddy -c 'Print UUID' /dev/stdin)
+          cp "$RUNNER_TEMP/dosehearth.mobileprovision" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/$profile_uuid.mobileprovision"
+          profile_name=$(security cms -D -i "$RUNNER_TEMP/dosehearth.mobileprovision" | \
+            /usr/libexec/PlistBuddy -c 'Print Name' /dev/stdin)
+          echo "IOS_PROFILE_NAME=$profile_name" >> "$GITHUB_ENV"
+      - name: Generate and configure iOS project
+        if: needs.prepare.outputs.ios_store == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          python scripts/release/versioning.py apply \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --build-number "${{ needs.prepare.outputs.build_number }}"
+          cd mobile
+          flutter create --platforms=ios --org in.varunsv \
+            --project-name dosehearth_mobile .
+          cd ..
+          python scripts/release/configure_flutter_platforms.py \
+            --ios --export-options "$RUNNER_TEMP/ExportOptions.plist"
+      - name: Build signed iOS archive
+        if: needs.prepare.outputs.ios_store == 'true'
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build ipa --release \
+            --build-name "${{ needs.prepare.outputs.apple_version }}" \
+            --build-number "${{ needs.prepare.outputs.build_number }}" \
+            --export-options-plist "$RUNNER_TEMP/ExportOptions.plist"
+          mkdir -p ../dist/mobile
+          cp build/ios/ipa/*.ipa \
+            "../dist/mobile/DoseHearth-${{ needs.prepare.outputs.version }}-ios.ipa"
+      - name: Upload iOS build to TestFlight and wait for acceptance
+        if: needs.prepare.outputs.ios_store == 'true'
+        env:
+          CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          CONNECT_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+        run: |
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          payload = {
+              "key_id": os.environ["CONNECT_KEY_ID"],
+              "issuer_id": os.environ["CONNECT_ISSUER"],
+              "key": base64.b64decode(os.environ["CONNECT_KEY"]).decode(),
+              "in_house": False,
+          }
+          Path(os.environ["RUNNER_TEMP"], "app-store-connect.json").write_text(
+              json.dumps(payload), encoding="utf-8"
+          )
+          PY
+          gem install fastlane --version 2.228.0 --no-document
+          fastlane pilot upload \
+            --ipa "dist/mobile/DoseHearth-${{ needs.prepare.outputs.version }}-ios.ipa" \
+            --api_key_path "$RUNNER_TEMP/app-store-connect.json" \
+            --skip_waiting_for_build_processing true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-ios
+          path: dist/mobile/*
+          if-no-files-found: error
+          retention-days: 7
+
+  container-and-truenas:
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Apply coordinated product version
+        run: >-
+          python scripts/release/versioning.py apply
+          --version "${{ needs.prepare.outputs.version }}"
+          --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Build and publish required multi-architecture server image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx create --name dosehearth-release --use
+          tags=(--tag "ghcr.io/varun-sv/dosehearth-server:$TAG")
+          if [[ "$PRERELEASE" != "true" ]]; then
+            tags+=(--tag ghcr.io/varun-sv/dosehearth-server:latest)
+          fi
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file packaging/container/Dockerfile.release \
+            --provenance=mode=max \
+            --sbom=true \
+            --push \
+            "${tags[@]}" .
+          docker buildx imagetools inspect "ghcr.io/varun-sv/dosehearth-server:$TAG"
+      - name: Build TrueNAS custom-app bundle
+        run: |
+          python scripts/release/build_truenas_bundle.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --output-dir dist/truenas
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-truenas
+          path: dist/truenas/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs:
+      - prepare
+      - native-server
+      - android
+      - google-play
+      - ios
+      - container-and-truenas
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist/release
+          merge-multiple: true
+      - name: Add release and store status notices
+        run: |
+          cp packaging/EARLY-RELEASE-NOTICE.md dist/release/
+          cat > dist/release/STORE-STATUS.md <<'EOF'
+          # DoseHearth store-submission status
+
+          - GitHub Android APK: built with the permanent DoseHearth update key.
+          - Google Play upload configured: `${{ needs.prepare.outputs.google_play }}`.
+          - TestFlight/App Store upload configured: `${{ needs.prepare.outputs.ios_store }}`.
+          - Windows publisher signing configured: `${{ needs.prepare.outputs.windows_signing }}`.
+          - Apple Developer ID signing and notarization configured: `${{ needs.prepare.outputs.mac_signing }}`.
+
+          A configured store upload completed and was accepted before this GitHub release was published. Human store review may still be pending.
+          EOF
+      - name: Enforce the complete atomic asset matrix
+        run: |
+          python scripts/release/release_metadata.py generate \
+            --directory dist/release \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --ios-enabled "${{ needs.prepare.outputs.ios_store }}"
+      - name: Attest every release asset when GitHub supports this repository
+        if: github.event.repository.visibility == 'public' || vars.ENABLE_GITHUB_ATTESTATIONS == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/release/*
+      - name: Replace draft assets and verify exact remote set
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          [[ "$draft" == "true" ]] || {
+            echo "Release $TAG is not a draft; refusing to mutate it." >&2
+            exit 1
+          }
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].id' | \
+            while read -r asset_id; do
+              [[ -z "$asset_id" ]] || \
+                gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            done
+          gh release upload "$TAG" dist/release/*
+          find dist/release -maxdepth 1 -type f -printf '%f\n' | sort > "$RUNNER_TEMP/local-assets"
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort \
+            > "$RUNNER_TEMP/remote-assets"
+          diff -u "$RUNNER_TEMP/local-assets" "$RUNNER_TEMP/remote-assets"
+      - name: Publish only after every required target and store gate passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/generated-notes.md"
+          {
+            cat dist/release/STORE-STATUS.md
+            printf '\n---\n\n'
+            cat packaging/EARLY-RELEASE-NOTICE.md
+            printf '\n---\n\n'
+            cat "$RUNNER_TEMP/generated-notes.md"
+          } > "$RUNNER_TEMP/final-notes.md"
+          if [[ "$PRERELEASE" == "true" ]]; then
+            prerelease_flag=--prerelease
+          else
+            prerelease_flag=--prerelease=false
+          fi
+          gh release edit "$TAG" \
+            --draft=false \
+            "$prerelease_flag" \
+            --title "DoseHearth $VERSION" \
+            --notes-file "$RUNNER_TEMP/final-notes.md"

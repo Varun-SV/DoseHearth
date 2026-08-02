@@ -48,11 +48,13 @@ mkdocs build --strict
 ## Setup-package tooling
 
 ```bash
-python scripts/build_setup_bundle.py --all --version 0.1.0-dev
+python scripts/build_setup_bundle.py --all --version 0.1.0-dev.0
 python -m unittest discover -s scripts/tests -v
 ```
 
 The generated archives go to `dist/setup/`, which is ignored by Git. Native MSI, DEB, RPM, and PKG outputs are built on GitHub-hosted runners because their packaging tools are platform-specific.
+
+`VERSION` is the shared product-version source of truth. Check synchronization with `python scripts/release/versioning.py check`. A development version containing the prerelease identifier `dev`, `development`, or `snapshot` cannot trigger a product release.
 
 ## Pull-request expectations
 

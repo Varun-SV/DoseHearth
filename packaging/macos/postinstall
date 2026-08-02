@@ -1,7 +1,18 @@
 #!/bin/sh
 set -eu
 
+data_dir='/Library/Application Support/DoseHearth/data'
+plist='/Library/LaunchDaemons/in.varunsv.dosehearth.server.plist'
+
+install -d -m 0755 "$data_dir/logs"
+chown -R root:wheel '/Library/Application Support/DoseHearth'
+chmod 0755 '/Library/Application Support/DoseHearth/runtime/dosehearth-server'
+chmod 0644 "$plist"
+
+launchctl bootout system/in.varunsv.dosehearth.server >/dev/null 2>&1 || true
+launchctl bootstrap system "$plist"
+launchctl kickstart -k system/in.varunsv.dosehearth.server
+
 printf '%s\n' \
-  'DoseHearth server setup files were installed.' \
-  'Docker Desktop with Compose v2 is required.' \
-  'Open a terminal and run: dosehearth setup'
+  'DoseHearth Server is installed; Docker is not required.' \
+  'Open http://127.0.0.1:8765 or use the DoseHearth tray controller.'

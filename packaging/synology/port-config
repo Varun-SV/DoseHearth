@@ -1,0 +1,7 @@
+{
+  "service": {
+    "title": "DoseHearth Server",
+    "desc": "Local household medication administration",
+    "port_forward": 8765
+  }
+}

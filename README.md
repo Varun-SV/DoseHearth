@@ -53,7 +53,7 @@ Build the documentation or portable server setup bundles:
 ```bash
 python -m pip install -r docs/requirements.txt
 mkdocs build --strict
-python scripts/build_setup_bundle.py --all --version 0.1.0-dev
+python scripts/build_setup_bundle.py --all --version 0.1.0-dev.0
 ```
 
 ## Non-negotiable safety rules

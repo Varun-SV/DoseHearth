@@ -1,0 +1,20 @@
+services:
+  dosehearth:
+    image: ghcr.io/varun-sv/dosehearth-server:@@VERSION@@
+    restart: unless-stopped
+    environment:
+      DOSEHEARTH_DATA_DIR: /data
+      DOSEHEARTH_HOST: 0.0.0.0
+      DOSEHEARTH_PORT: "8765"
+    volumes:
+      - dosehearth-data:/data
+    ports:
+      - "8765:8765"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  dosehearth-data:

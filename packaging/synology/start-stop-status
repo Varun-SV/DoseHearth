@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+package_root=/var/packages/DoseHearth/target
+data_dir=/var/packages/DoseHearth/var
+pid_file="$data_dir/dosehearth.pid"
+server="$package_root/runtime/dosehearth-server"
+
+case "${1:-}" in
+  start)
+    mkdir -p "$data_dir/logs"
+    if [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+      exit 0
+    fi
+    "$server" serve --data-dir "$data_dir" \
+      >>"$data_dir/logs/server.log" 2>>"$data_dir/logs/server-error.log" &
+    printf '%s\n' "$!" > "$pid_file"
+    ;;
+  stop)
+    if [ -f "$pid_file" ]; then
+      kill "$(cat "$pid_file")" 2>/dev/null || true
+      rm -f "$pid_file"
+    fi
+    ;;
+  status)
+    [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null
+    ;;
+  log)
+    printf '%s\n' "$data_dir/logs/server.log"
+    ;;
+  *)
+    printf 'Usage: %s {start|stop|status|log}\n' "$0" >&2
+    exit 2
+    ;;
+esac

@@ -31,9 +31,9 @@ Open `https://localhost`. The local development certificate may require browser 
 | --- | --- | --- |
 | Source checkout | Contributors | Full monorepo and development commands |
 | Portable Docker bundle | Home-server and NAS users | ZIP or TAR.GZ with deployment source, configuration, checksums, and setup command |
-| OS package wrapper | Users evaluating MSI, DEB/RPM, or PKG installation mechanics | Operating-system package containing the Docker deployment payload and management command |
+| Native release pipeline | Maintainers validating release engineering | Short-lived native packages; never an end-user download unless the coordinated draft passes and publishes |
 
-These pre-alpha package wrappers still require Docker. They are internal build-pipeline prototypes, not released end-user installers.
+The source-evaluation archives still require Docker. They are deliberately named developer bundles and never use native installer extensions. Official native packages contain the runtime and do not require Docker.
 
 The complete-release target is a Docker-free native service using embedded SQLite for a single household. Multi-household and care-organization installations use bundled, DoseHearth-managed PostgreSQL by default or connect to an external PostgreSQL service. Docker Compose remains an optional deployment route. See the accepted [server storage profile](decisions/server-storage-profiles.md) and [release installer](decisions/release-installers.md) decisions.
 

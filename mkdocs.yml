@@ -58,6 +58,7 @@ nav:
       - Local document AI: local-ai.md
       - Development: development.md
       - Release engineering: release-engineering.md
+      - Release credentials: release-credentials.md
   - Safety and security:
       - Safety model: safety-model.md
       - Threat model: threat-model.md

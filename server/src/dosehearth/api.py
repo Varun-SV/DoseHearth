@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from datetime import datetime, time
 from decimal import Decimal
 from typing import Literal
@@ -8,6 +9,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from dosehearth import __version__
@@ -73,6 +75,18 @@ class InventoryForecastRequest(BaseModel):
 def _allowed_origins() -> list[str]:
     raw = os.getenv("DOSEHEARTH_ALLOWED_ORIGINS", "https://localhost")
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def _web_root() -> str | None:
+    configured = os.getenv("DOSEHEARTH_WEB_ROOT")
+    if configured and os.path.isdir(configured):
+        return configured
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        candidate = os.path.join(bundle_root, "dosehearth_web")
+        if os.path.isdir(candidate):
+            return candidate
+    return None
 
 
 app = FastAPI(
@@ -191,3 +205,8 @@ def inventory_forecast(request: InventoryForecastRequest) -> dict[str, object]:
             "Forecast from recorded inventory and regimen only; it is not medical advice."
         ),
     }
+
+
+web_root = _web_root()
+if web_root:
+    app.mount("/", StaticFiles(directory=web_root, html=True), name="web-admin")
