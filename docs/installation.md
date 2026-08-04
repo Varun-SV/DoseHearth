@@ -2,107 +2,61 @@
 
 ## Release availability
 
-DoseHearth has not published an end-user release. The current repository is an engineering foundation and must not be used with production health data.
+DoseHearth has not published an end-user release. The build pipeline described here produces Windows, macOS, and Linux packages, but nothing has been released and the project must not be used with production health data.
 
-| Route | Current availability | Docker required? |
+!!! success "Official installers are Docker-free"
+    A published DoseHearth installer contains the server executable, the local web administration interface, and background-service integration. Installing Docker is **not** a prerequisite.
+
+| Release route | Architectures | User installs Docker? |
 | --- | --- | --- |
-| Official Windows, Linux, or macOS installer | Not released | No |
-| Docker Compose developer evaluation | Available from source | Yes |
-| Optional Docker release deployment | Planned release asset | Yes |
+| Windows desktop MSI or portable ZIP | x64, ARM64 | No |
+| Windows Server MSI or portable ZIP | Official Windows Server architecture | No |
+| macOS PKG or portable ZIP | Intel, Apple silicon | No |
+| Linux DEB, RPM, or TAR.GZ | x64, ARM64 | No |
+| Docker Compose | x64, ARM64 | Yes; optional operator route |
 
-Official native installers will be assets of a versioned GitHub Release. They will bundle the DoseHearth server runtime and web administration assets, register the appropriate operating-system service, and will not require Docker.
+Only assets attached to a published, versioned [GitHub Release](https://github.com/Varun-SV/DoseHearth/releases) are official downloads. Expiring Actions artifacts and developer bundles are not installers.
 
-Single-household setup will initialize embedded SQLite. Multi-household and care-organization setup will install a managed PostgreSQL component by default or validate a supported external PostgreSQL service selected by the operator.
+## What the native installer does
 
-## Current engineering artifacts
+- Installs the DoseHearth server runtime and embedded web administration assets.
+- Registers a Windows service, Linux systemd service, or macOS launch daemon as appropriate.
+- Binds the administration service to `127.0.0.1:8765` by default.
+- Keeps the household data directory when the application is uninstalled.
+- Displays a clear early-release warning when the platform publisher certificate is not yet configured.
 
-The `Server setup packages` workflow currently creates unsigned Docker-backed packaging prototypes:
+The native package uses the embedded SQLite profile and creates the database on first start. The first-run wizard then creates the household and its first manager account. Selecting managed or external PostgreSQL for multi-household and care-organization installations is still configured by hand through `DOSEHEARTH_DATABASE_URL`.
 
-!!! warning "Not end-user installers"
-    The current MSI, DEB, RPM, and PKG files wrap the development Compose payload and therefore require Docker. They exist to exercise packaging mechanics while the native runtime is implemented. They must not be published as DoseHearth releases.
+## Current source evaluation
 
-| Operating system | Portable prototype | OS package prototype | Engineering prerequisite |
-| --- | --- | --- | --- |
-| Windows x64 | ZIP | MSI | Docker Desktop with Compose v2 |
-| Linux x64 | TAR.GZ | DEB and RPM | Docker Engine with Compose v2 |
-| Linux ARM64 | TAR.GZ | DEB and RPM | Docker Engine with Compose v2 |
-| macOS Intel | TAR.GZ | PKG | Docker Desktop with Compose v2 |
-| macOS Apple silicon | TAR.GZ | PKG | Docker Desktop with Compose v2 |
+Contributors can currently exercise the incomplete stack from a source checkout with Docker Compose. This is a development route, not a prerequisite inherited by future installers:
 
-Packages contain checksummed deployment source, Compose configuration, the PostgreSQL schema, Caddy configuration, and platform management scripts. They do not contain real data, credentials, model weights, Docker itself, or a medical-device claim.
+```bash
+cp .env.example .env
+# Replace every CHANGE_ME value.
+docker compose config --quiet
+docker compose up --build
+```
 
-## Docker-backed portable prototype
+The `Developer Docker setup bundles` workflow produces short-lived ZIP/TAR.GZ copies of this source route. It never publishes releases and never produces native-looking MSI, DEB, RPM, PKG, SPK, or QPKG files.
 
-=== "Linux or macOS"
+## Connecting securely
 
-    ```bash
-    tar -xzf dosehearth-setup-<version>-<platform>.tar.gz
-    cd dosehearth-setup-<version>-<platform>
-    ./dosehearth setup
-    ```
+The installed service is deliberately local-only. For another device to connect:
 
-=== "Windows PowerShell"
+1. Prefer a household VPN such as WireGuard or Tailscale; or
+2. Configure a trusted reverse proxy, valid certificate, DNS, and direct HTTPS.
 
-    ```powershell
-    Expand-Archive .\dosehearth-setup-<version>-windows-x86_64.zip
-    Set-Location .\dosehearth-setup-<version>-windows-x86_64
-    .\dosehearth.ps1 setup
-    ```
+Do not expose port 8765 directly to the internet. Remote-access and TLS setup must be reviewed before real household use becomes supported.
 
-The setup command checks Docker and Compose, creates `.env` from the template, generates a random PostgreSQL password, validates the Compose model, and starts the stack. Review `.env` before exposing the server outside the host.
+## Verifying a future download
 
-## Docker-backed OS package prototype
+Every coordinated release includes:
 
-=== "Windows MSI"
+- `SHA256SUMS` covering every downloadable asset;
+- a versioned SPDX dependency and artifact manifest;
+- an in-toto/SLSA provenance statement and, where the repository plan supports it, a GitHub cryptographic build attestation;
+- `STORE-STATUS.md`; and
+- `EARLY-RELEASE-NOTICE.md` while any official target still lacks its production publisher signature.
 
-    Install the MSI, then run an elevated PowerShell terminal:
-
-    ```powershell
-    & "$env:ProgramFiles\DoseHearth\dosehearth.ps1" setup
-    ```
-
-=== "Debian or Ubuntu"
-
-    ```bash
-    sudo dpkg -i dosehearth-server_<version>_amd64.deb
-    sudo DOSEHEARTH_HOME=/var/lib/dosehearth dosehearth setup
-    ```
-
-=== "Fedora, RHEL, or compatible"
-
-    ```bash
-    sudo rpm -i dosehearth-server-<version>.x86_64.rpm
-    sudo DOSEHEARTH_HOME=/var/lib/dosehearth dosehearth setup
-    ```
-
-=== "macOS"
-
-    ```bash
-    sudo installer -pkg DoseHearth-Server-<version>.pkg -target /
-    dosehearth setup
-    ```
-
-## Management commands
-
-The POSIX `dosehearth` command and Windows `dosehearth.ps1` expose the same administrative verbs:
-
-| Command | Behavior |
-| --- | --- |
-| `doctor` | Verify the payload, Docker, Compose, configuration, and deployment directory |
-| `setup` | Prepare configuration and start the development stack |
-| `start` | Start the existing deployment |
-| `stop` | Stop containers without deleting volumes |
-| `restart` | Restart the deployment |
-| `status` | Show container state |
-| `logs` | Follow service logs |
-| `update` | Rebuild images from the installed payload and restart |
-
-No command deletes volumes or backups. Uninstallation deliberately leaves household data in place until the operator removes it explicitly.
-
-## Internet exposure
-
-Prefer a household VPN during pre-alpha testing. If using direct HTTPS, set `DOSEHEARTH_HOST` to a real hostname, configure DNS, restrict firewall exposure, and verify Caddy obtains a valid certificate. Never expose the current foundation to production health data.
-
-## Signing status
-
-Generated MSI, DEB, RPM, PKG, ZIP, and TAR.GZ artifacts are unsigned development outputs. Windows signing, Apple Developer ID signing and notarization, Linux repository signing, SBOMs, provenance attestations, and verified upgrade/rollback are release gates—not decorative checkboxes.
+Windows SmartScreen and macOS Gatekeeper warnings are expected for assets whose filenames contain `UNSIGNED`. Do not work around such warnings without first checking the checksum and provenance. Those labels are removed only after the corresponding signing and notarization gates pass.

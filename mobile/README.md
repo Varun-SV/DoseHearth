@@ -4,12 +4,14 @@ This directory contains the shared Flutter domain and UI shell. Native Android/i
 
 ```bash
 cd mobile
-flutter create --platforms=android,ios --org dev.dosehearth .
+flutter create --platforms=android,ios --org in.varunsv --project-name dosehearth_mobile .
 flutter test
 flutter run
 ```
 
 Review generated changes before committing; do not overwrite `lib/`, `test/`, `pubspec.yaml`, or this file.
+
+Release CI generates these platform directories in an isolated checkout, applies the stable `in.varunsv.dosehearth` application identifier, and injects signing material from GitHub secrets. Keystores, provisioning profiles, certificates, and generated `key.properties` files must never be committed.
 
 ## Native bridges still required
 

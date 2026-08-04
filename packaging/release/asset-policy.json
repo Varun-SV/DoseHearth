@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "required": [
+    "DoseHearth-Server-{version}-windows-x64*.msi",
+    "DoseHearth-Server-{version}-windows-x64*.zip",
+    "DoseHearth-Server-{version}-windows-arm64*.msi",
+    "DoseHearth-Server-{version}-windows-arm64*.zip",
+    "DoseHearth-Server-{version}-macos-x64*.pkg",
+    "DoseHearth-Server-{version}-macos-x64*.zip",
+    "DoseHearth-Server-{version}-macos-arm64*.pkg",
+    "DoseHearth-Server-{version}-macos-arm64*.zip",
+    "DoseHearth-Server-{version}-linux-x64-UNSIGNED-*.deb",
+    "DoseHearth-Server-{version}-linux-x64-UNSIGNED-*.rpm",
+    "DoseHearth-Server-{version}-linux-x64-UNSIGNED.tar.gz",
+    "DoseHearth-Server-{version}-linux-arm64-UNSIGNED-*.deb",
+    "DoseHearth-Server-{version}-linux-arm64-UNSIGNED-*.rpm",
+    "DoseHearth-Server-{version}-linux-arm64-UNSIGNED.tar.gz",
+    "EARLY-RELEASE-NOTICE.md"
+  ]
+}

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>DoseHearth Server</title>
+  <organization>in.varunsv.dosehearth</organization>
+  <domains enable_localSystem="true" />
+  <options customize="never" require-scripts="true" rootVolumeOnly="true" />
+  <background file="macos-background.png" alignment="left" scaling="none" />
+  <welcome file="welcome.html" />
+  <license file="license.html" />
+  <choices-outline>
+    <line choice="server" />
+  </choices-outline>
+  <choice id="server" visible="false">
+    <pkg-ref id="in.varunsv.dosehearth.server" />
+  </choice>
+  <pkg-ref id="in.varunsv.dosehearth.server" version="@@VERSION@@" onConclusion="none">DoseHearth-component.pkg</pkg-ref>
+</installer-gui-script>

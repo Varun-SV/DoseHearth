@@ -11,7 +11,7 @@ The project also needs cross-platform release automation similar in shape to Cas
 
 ## Decision
 
-Official Windows, Linux, and macOS installers are created and published only as part of a versioned DoseHearth release. Pull requests may build unsigned, short-lived artifacts for packaging validation, but those artifacts are never presented as downloads for end users.
+Official Windows, Linux, macOS, Synology, QNAP, TrueNAS, Android, and iOS assets are created and published only as part of a coordinated versioned DoseHearth release. Pull requests may validate packaging definitions, but their short-lived artifacts are never presented as downloads for end users.
 
 The release workflow creates or updates a draft release, builds the native matrix, installs each resulting package in a clean environment, and exercises first run, database initialization, service supervision, upgrade, rollback, backup/restore, and uninstall-with-data-retention. The release becomes public only after all mandatory jobs succeed and its assets have the required signatures, checksums, SBOMs, and provenance.
 
@@ -22,6 +22,8 @@ The native installer contains the server runtime and web administration assets a
 3. Multiple households or care organization connected to a supported external PostgreSQL service.
 
 Docker Compose and container images remain optional, clearly labelled release assets for operators who prefer containers.
+
+The release workflow is installed while the repository uses `0.1.0-dev.0`; development-class versions skip release creation completely. A later protected pull request changes the shared product version when the complete product is qualified. Early releases require a permanent Android update key. Other unavailable publisher/store accounts may be bootstrapped with conspicuous warnings or an explicit unavailable notice; as soon as a complete credential group exists, its signing or submission becomes mandatory.
 
 ## Consequences
 

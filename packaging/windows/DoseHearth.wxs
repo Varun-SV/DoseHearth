@@ -1,26 +1,75 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
-    Id="in.varunsv.dosehearth.server"
-    Name="DoseHearth Server Setup"
+    Name="DoseHearth Server"
     Manufacturer="Varun S V"
     Version="@@VERSION@@"
+    Language="1033"
     Scope="perMachine"
-    UpgradeStrategy="majorUpgrade">
+    UpgradeCode="E1AE1E18-32C7-4EA9-BEFA-3748A7E941E0">
+    <SummaryInformation Description="DoseHearth household server" />
+    <MajorUpgrade DowngradeErrorMessage="A newer DoseHearth Server is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="DoseHearth">
-        <Component Id="DoseHearthSetupFiles" Guid="*">
-          <File Id="DoseHearthPayload" Source="dosehearth-payload.zip" />
-          <File Id="DoseHearthPowerShell" Source="dosehearth.ps1" />
-          <File Id="DoseHearthSetupReadme" Source="README-SETUP.md" />
-          <File Id="DoseHearthLicense" Source="LICENSE.md" />
+      <Directory Id="INSTALLFOLDER" Name="DoseHearth Server">
+        <Component Id="DoseHearthService" Guid="*" Bitness="always64">
+          <File
+            Id="DoseHearthServiceHost"
+            Source="runtime\DoseHearth.Service.exe"
+            KeyPath="yes" />
+          <ServiceInstall
+            Id="DoseHearthServiceInstaller"
+            Name="DoseHearth"
+            DisplayName="DoseHearth Server"
+            Description="Private household medication administration server"
+            Type="ownProcess"
+            Start="auto"
+            ErrorControl="normal"
+            Account="LocalSystem" />
+          <ServiceControl
+            Id="DoseHearthServiceControl"
+            Name="DoseHearth"
+            Start="install"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
 
-    <Feature Id="DoseHearthServer" Title="DoseHearth Server Setup" Level="1">
-      <ComponentRef Id="DoseHearthSetupFiles" />
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DoseHearthDataFolder" Name="DoseHearth">
+        <Component Id="DoseHearthDataDirectory" Guid="*" Bitness="always64" Permanent="yes">
+          <CreateFolder />
+          <RegistryValue
+            Root="HKLM"
+            Key="Software\DoseHearth"
+            Name="DataDirectoryCreated"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="DoseHearthServer" Title="DoseHearth Server" Level="1">
+      <ComponentRef Id="DoseHearthService" />
+      <ComponentRef Id="DoseHearthDataDirectory" />
+      <ComponentGroupRef Id="DoseHearthRuntimeFiles" />
     </Feature>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUIBannerBmp" Value="branding\windows-banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="branding\windows-dialog.bmp" />
+    <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />
   </Package>
+
+  <Fragment>
+    <ComponentGroup Id="DoseHearthRuntimeFiles" Directory="INSTALLFOLDER">
+      <Files Include="runtime\**">
+        <Exclude Files="runtime\DoseHearth.Service.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
 </Wix>

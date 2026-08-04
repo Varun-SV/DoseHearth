@@ -7,11 +7,13 @@ does not give medical advice, check interactions, or change a dosage.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from dosehearth import __version__
 from dosehearth.db import create_all
@@ -23,11 +25,30 @@ def _allowed_origins() -> list[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
+def _web_root() -> str | None:
+    """Locate the bundled web UI, if this process is serving it directly.
+
+    Under Compose, nginx serves the UI and this returns None. In the native
+    single-process runtime the built assets travel inside the executable, so
+    the server serves them itself and the household needs no second service.
+    """
+
+    configured = os.getenv("DOSEHEARTH_WEB_ROOT")
+    if configured and os.path.isdir(configured):
+        return configured
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        candidate = os.path.join(bundle_root, "dosehearth_web")
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A household server is expected to look after itself; creating the schema
-    # on first boot is what makes the single-household SQLite profile installable
-    # without a migration step.
+    # on first boot is what makes the single-household SQLite profile
+    # installable without a migration step.
     if os.getenv("DOSEHEARTH_AUTO_CREATE_SCHEMA", "true").lower() != "false":
         create_all()
     yield
@@ -85,3 +106,9 @@ def capabilities() -> dict[str, object]:
             "caregiver_escalation_workflow",
         ],
     }
+
+
+# Mounted last so a catch-all static route cannot shadow an API route.
+_root = _web_root()
+if _root:
+    app.mount("/", StaticFiles(directory=_root, html=True), name="web-admin")

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="418" viewBox="0 0 620 418">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="620" y2="418" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fffaf2"/>
+      <stop offset="1" stop-color="#f8eadc"/>
+    </linearGradient>
+  </defs>
+  <rect width="620" height="418" fill="url(#bg)"/>
+  <path fill="#51305b" d="M0 0h216v418H0z"/>
+  <circle cx="108" cy="143" r="73" fill="#fffaf2" opacity=".12"/>
+  <path fill="#fffaf2" fill-rule="evenodd" d="M108 70 188 136v109c0 17-14 31-31 31H59c-17 0-31-14-31-31V136l80-66Zm0 35-53 44v90c0 5 4 9 9 9h88c5 0 9-4 9-9v-90l-53-44Z"/>
+  <path fill="#e77b62" d="M108 232c-4-4-37-29-37-54 0-14 11-25 25-25 7 0 13 3 18 8 4-5 10-8 17-8 15 0 26 11 26 25 0 25-33 50-37 54a9 9 0 0 1-12 0Z"/>
+  <g transform="rotate(-34 113 190)">
+    <rect width="20" height="52" x="103" y="164" fill="#fffaf2" rx="10"/>
+    <path fill="#e9a34a" d="M103 190h20v16a10 10 0 0 1-20 0v-16Z"/>
+  </g>
+  <text x="108" y="330" fill="#fffaf2" font-family="-apple-system,BlinkMacSystemFont,Arial,sans-serif" font-size="27" font-weight="700" text-anchor="middle">DoseHearth</text>
+  <text x="108" y="354" fill="#f4d8cf" font-family="-apple-system,BlinkMacSystemFont,Arial,sans-serif" font-size="12" text-anchor="middle">Private care, close to home</text>
+</svg>

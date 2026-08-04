@@ -61,7 +61,7 @@ Both profiles implement the same application repository contracts and must pass 
 
 The release target is a self-contained server runtime that bundles the API, workers, built web administration assets, and the required language runtime. Windows Service Manager, `systemd`, and `launchd` supervise it on their respective platforms. Multi-household installers can add and supervise the managed PostgreSQL component or connect to an external service. OCR and vision model packs remain optional downloads, and CPU-only operation remains supported.
 
-Official native installers are published only as assets of a qualified DoseHearth release. Docker Compose stays available as an optional deployment route. The current pre-alpha setup packages still carry the Docker deployment payload; they are engineering prototypes, not the native runtime described here.
+Official native installers are published only as assets of a qualified DoseHearth release. Docker Compose stays available as an optional deployment route. The current pre-alpha developer bundles carry the Docker deployment source and use only ZIP/TAR.GZ formats; they are not native installers.
 
 ## Domain boundaries
 

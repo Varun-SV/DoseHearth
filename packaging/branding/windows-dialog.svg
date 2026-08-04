@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="493" height="312" viewBox="0 0 493 312">
+  <rect width="493" height="312" fill="#fffaf2"/>
+  <path fill="#51305b" d="M0 0h164v312H0z"/>
+  <circle cx="82" cy="112" r="51" fill="#fffaf2" opacity=".12"/>
+  <path fill="#fffaf2" fill-rule="evenodd" d="M82 62 137 107v75c0 12-10 22-22 22H49c-12 0-22-10-22-22v-75l55-45Zm0 24-36 30v62c0 3 2 5 5 5h62c3 0 5-2 5-5v-62L82 86Z"/>
+  <path fill="#e77b62" d="M82 174c-3-3-25-20-25-37 0-10 7-17 17-17 5 0 9 2 12 5 3-3 7-5 12-5 10 0 17 7 17 17 0 17-22 34-25 37a6 6 0 0 1-8 0Z"/>
+  <g transform="rotate(-34 86 145)">
+    <rect width="14" height="36" x="79" y="127" fill="#fffaf2" rx="7"/>
+    <path fill="#e9a34a" d="M79 145h14v11a7 7 0 0 1-14 0v-11Z"/>
+  </g>
+  <text x="82" y="242" fill="#fffaf2" font-family="Segoe UI,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">DoseHearth</text>
+  <text x="82" y="262" fill="#f4d8cf" font-family="Segoe UI,Arial,sans-serif" font-size="10" text-anchor="middle">Server setup</text>
+  <circle cx="27" cy="286" r="4" fill="#e77b62"/>
+  <rect x="38" y="282" width="98" height="8" rx="4" fill="#789b81" opacity=".65"/>
+</svg>

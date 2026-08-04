@@ -1,4 +1,4 @@
-name: Server setup packages
+name: Developer Docker setup bundles
 
 on:
   pull_request:
@@ -9,230 +9,64 @@ on:
       - "db/**"
       - "deploy/**"
       - "LICENSE.md"
-      - "packaging/**"
-      - "README.md"
+      - "packaging/README-SETUP.md"
+      - "packaging/posix/**"
+      - "packaging/windows/dosehearth.ps1"
       - "scripts/build_setup_bundle.py"
-      - "scripts/tests/**"
+      - "scripts/tests/test_build_setup_bundle.py"
       - "server/**"
       - "web/**"
-  push:
-    tags:
-      - "v[0-9]*"
   workflow_dispatch:
     inputs:
       version:
-        description: Semantic package version without a leading v
+        description: Semantic engineering-bundle version without a leading v
         required: true
-        default: "0.1.0-dev"
+        default: "0.1.0-dev.0"
         type: string
 
 concurrency:
-  group: server-packages-${{ github.ref }}
+  group: docker-setup-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  validate-portable:
-    runs-on: ubuntu-latest
+  portable:
+    name: Validate Docker developer bundles
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs:
-      version: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Resolve package version
+      - name: Resolve non-release version
         id: version
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            value="${GITHUB_REF_NAME#v}"
-          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             value="${{ inputs.version }}"
           else
-            value="0.1.0-pr.${{ github.event.pull_request.number }}"
+            value="0.1.0-dev.pr.${{ github.event.pull_request.number }}"
           fi
+          python scripts/release/versioning.py emit --version "$value" --build-number 1
           echo "value=$value" >> "$GITHUB_OUTPUT"
-      - name: Validate POSIX setup scripts
+      - name: Validate setup scripts
         run: |
           bash -n packaging/posix/dosehearth
           bash -n packaging/linux/postinstall.sh
           bash -n packaging/linux/preremove.sh
           bash -n packaging/linux/postremove.sh
           bash -n packaging/macos/postinstall
-      - name: Test setup-bundle builder
-        run: python -m unittest discover -s scripts/tests -v
-      - name: Build all portable bundles
-        run: python scripts/build_setup_bundle.py --all --version "${{ steps.version.outputs.value }}"
-      - name: Upload portable setup bundles
-        uses: actions/upload-artifact@v6
+      - name: Test and build Docker developer bundles
+        run: |
+          python -m unittest discover -s scripts/tests -p 'test_build_setup_bundle.py' -v
+          python scripts/build_setup_bundle.py --all --version "${{ steps.version.outputs.value }}"
+      - name: Upload short-lived engineering artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: dosehearth-portable-${{ steps.version.outputs.value }}
+          name: dosehearth-docker-developer-${{ steps.version.outputs.value }}
           path: dist/setup/
           if-no-files-found: error
-          retention-days: 30
-
-  linux-native:
-    if: github.event_name != 'pull_request'
-    needs: validate-portable
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-x86_64
-            nfpm_arch: amd64
-            deb_arch: amd64
-            rpm_arch: x86_64
-          - target: linux-aarch64
-            nfpm_arch: arm64
-            deb_arch: arm64
-            rpm_arch: aarch64
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Build Linux payload
-        run: |
-          mkdir -p dist/native
-          python scripts/build_setup_bundle.py \
-            --target "${{ matrix.target }}" \
-            --version "${{ needs.validate-portable.outputs.version }}"
-          cp dist/setup/*.tar.gz dist/native/dosehearth-payload.tar.gz
-      - name: Build DEB and RPM packages
-        env:
-          VERSION: ${{ needs.validate-portable.outputs.version }}
-          NFPM_ARCH: ${{ matrix.nfpm_arch }}
-        run: |
-          docker run --rm \
-            -v "$PWD:/work" \
-            -w /work \
-            -e VERSION \
-            -e NFPM_ARCH \
-            ghcr.io/goreleaser/nfpm:v2.47.0 \
-            package --config packaging/linux/nfpm.yaml --packager deb \
-            --target "dist/native/dosehearth-server_${VERSION}_${{ matrix.deb_arch }}.deb"
-          docker run --rm \
-            -v "$PWD:/work" \
-            -w /work \
-            -e VERSION \
-            -e NFPM_ARCH \
-            ghcr.io/goreleaser/nfpm:v2.47.0 \
-            package --config packaging/linux/nfpm.yaml --packager rpm \
-            --target "dist/native/dosehearth-server-${VERSION}.${{ matrix.rpm_arch }}.rpm"
-          sha256sum dist/native/*.deb dist/native/*.rpm > dist/native/SHA256SUMS
-          rm dist/native/dosehearth-payload.tar.gz
-      - name: Upload Linux native packages
-        uses: actions/upload-artifact@v6
-        with:
-          name: dosehearth-linux-${{ matrix.nfpm_arch }}-${{ needs.validate-portable.outputs.version }}
-          path: dist/native/
-          if-no-files-found: error
-          retention-days: 30
-
-  windows-native:
-    if: github.event_name != 'pull_request'
-    needs: validate-portable
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: "8.0.x"
-      - name: Build Windows payload
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist/native/windows | Out-Null
-          python scripts/build_setup_bundle.py `
-            --target windows-x86_64 `
-            --version "${{ needs.validate-portable.outputs.version }}"
-          $Payload = Get-ChildItem dist/setup/*.zip | Select-Object -First 1
-          Copy-Item $Payload.FullName dist/native/windows/dosehearth-payload.zip
-          Copy-Item packaging/windows/dosehearth.ps1 dist/native/windows/dosehearth.ps1
-          Copy-Item packaging/README-SETUP.md dist/native/windows/README-SETUP.md
-          Copy-Item LICENSE.md dist/native/windows/LICENSE.md
-          Copy-Item packaging/windows/DoseHearth.wxs dist/native/windows/DoseHearth.wxs
-      - name: Build unsigned MSI
-        shell: pwsh
-        run: |
-          $Version = "${{ needs.validate-portable.outputs.version }}"
-          $MsiVersion = ($Version -split '[-+]')[0]
-          $Parts = $MsiVersion.Split('.')
-          while ($Parts.Count -lt 3) { $Parts += '0' }
-          $MsiVersion = ($Parts[0..2] -join '.')
-          $WxsPath = "dist/native/windows/DoseHearth.wxs"
-          $Wxs = (Get-Content $WxsPath -Raw).Replace('@@VERSION@@', $MsiVersion)
-          [IO.File]::WriteAllText($WxsPath, $Wxs, [Text.UTF8Encoding]::new($false))
-          dotnet tool install --tool-path .wix wix --version 7.0.0
-          Push-Location dist/native/windows
-          & "$env:GITHUB_WORKSPACE/.wix/wix.exe" build -arch x64 `
-            -out "../DoseHearth-Server-$Version-windows-x86_64.msi" DoseHearth.wxs
-          Pop-Location
-          $Msi = Get-Item "dist/native/DoseHearth-Server-$Version-windows-x86_64.msi"
-          $Hash = (Get-FileHash $Msi.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $($Msi.Name)" | Set-Content dist/native/SHA256SUMS -Encoding ascii
-          Remove-Item dist/native/windows -Recurse -Force
-      - name: Upload Windows MSI
-        uses: actions/upload-artifact@v6
-        with:
-          name: dosehearth-windows-x86_64-${{ needs.validate-portable.outputs.version }}
-          path: dist/native/
-          if-no-files-found: error
-          retention-days: 30
-
-  macos-native:
-    if: github.event_name != 'pull_request'
-    needs: validate-portable
-    runs-on: macos-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [macos-x86_64, macos-arm64]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Build macOS payload
-        run: |
-          mkdir -p dist/native/pkgroot/usr/local/share/dosehearth
-          mkdir -p dist/native/pkgroot/usr/local/bin
-          python scripts/build_setup_bundle.py \
-            --target "${{ matrix.target }}" \
-            --version "${{ needs.validate-portable.outputs.version }}"
-          cp dist/setup/*.tar.gz \
-            dist/native/pkgroot/usr/local/share/dosehearth/dosehearth-payload.tar.gz
-          cp packaging/posix/dosehearth dist/native/pkgroot/usr/local/bin/dosehearth
-          chmod 0755 dist/native/pkgroot/usr/local/bin/dosehearth
-      - name: Build unsigned PKG
-        run: |
-          version="${{ needs.validate-portable.outputs.version }}"
-          package_version="${version%%[-+]*}"
-          pkg="dist/native/DoseHearth-Server-${version}-${{ matrix.target }}.pkg"
-          chmod 0755 packaging/macos/postinstall
-          pkgbuild \
-            --root dist/native/pkgroot \
-            --scripts packaging/macos \
-            --identifier in.varunsv.dosehearth.server \
-            --version "$package_version" \
-            --install-location / \
-            "$pkg"
-          shasum -a 256 "$pkg" > "${pkg}.sha256"
-          rm -rf dist/native/pkgroot
-      - name: Upload macOS PKG
-        uses: actions/upload-artifact@v6
-        with:
-          name: dosehearth-${{ matrix.target }}-${{ needs.validate-portable.outputs.version }}
-          path: dist/native/
-          if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
