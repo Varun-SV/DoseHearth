@@ -8,14 +8,49 @@ The format follows the principles of Keep a Changelog, and future release versio
 
 ### Added
 
-- Initial server, web, mobile, database, deployment, safety, and product foundation.
-- Documentation site and GitHub Pages deployment workflow.
-- Cross-platform portable setup bundles and OS-native packaging workflows.
-- Repository contribution, support, ownership, issue, and pull-request standards.
+- Persistent storage for the household server, sharing one set of model definitions across the
+  single-household SQLite profile and the multi-household PostgreSQL profile.
+- Account authentication with scrypt password hashing, opaque bearer sessions stored only as
+  hashes, and a single-use first-run setup that cannot be replayed against a configured server.
+- Household roles — manager, member, caregiver, guest — enforced per endpoint, with time-limited
+  caregiver grants that lapse immediately rather than at token expiry.
+- Household API for profiles, medications, regimens, stock lots, dose logging, and forecasts.
+- Schedule projection over stored regimens covering fixed-time, interval, and as-needed rules,
+  reporting per-occurrence status.
+- As-needed dose limits enforced from the prescriber-entered maximum, rolling window, and minimum
+  interval.
+- Web setup wizard, sign-in, and a dashboard driven entirely by server data, including dose
+  logging and dialogs for profiles, medicines, stock, and regimens.
+
+### Changed
+
+- The server defines and creates its own schema, replacing the separately maintained
+  `db/schema.sql` that had drifted from the application and would have half-applied under Compose.
+- Inventory forecasts derive projected daily use from the household's own active regimens instead
+  of accepting a caller-supplied figure.
+- Documentation and the capability endpoint now state which features exist and which do not.
+
+### Removed
+
+- The AI worker service, which logged a warning and then slept indefinitely; document capture and
+  extraction are not implemented and the placeholder implied otherwise.
+- Mock dashboard content — example medicines, invented profiles, and a hardcoded dose count.
+- Web navigation entries pointing at features that do not exist.
+
+### Fixed
+
+- Dose logging is idempotent per device and sequence, so an offline outbox replay records once
+  rather than decrementing stock twice.
+- A confirmed dose with insufficient recorded stock is still logged, and reported as not applied to
+  inventory, instead of failing and losing the fact that the medicine was taken.
+- A dose taken before its scheduled time counts toward the day's progress.
 
 ### Security
 
-- Local-only AI boundary, human review gates, forced PostgreSQL row-policy baseline, and documented threat model.
+- Local-only AI boundary, human review gates, and documented threat model.
+- Household scoping enforced on every query and covered by tests. The PostgreSQL row policies move
+  to `db/postgres-rls.sql` as documented, deliberately unapplied defence in depth; they require
+  per-transaction household context that the server does not yet set.
 
 ## Release status
 

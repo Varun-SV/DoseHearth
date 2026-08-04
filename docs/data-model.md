@@ -25,4 +25,8 @@ erDiagram
 - Dose and inventory changes are append-only events with compensating corrections.
 - Share tokens are stored as hashes and expose only a precomputed scoped projection.
 
-The executable baseline is `db/schema.sql` for the PostgreSQL multi-household profile. Row policies default-deny when no household context is present and are forced for table owners, but production must still use separate migration/runtime database roles. The single-household SQLite schema and shared repository conformance suite have not been implemented yet. The baseline remains incomplete until migrations, key management, retention, and isolation tests exist.
+The executable schema is defined once, by the SQLAlchemy models in `server/src/dosehearth/models.py`, and is created by the server on first boot. The same definitions serve both storage profiles: SQLite for a single household and PostgreSQL for multi-household installations. Two column types bridge the gap between them — timestamps stay timezone-aware, and quantities stay exact decimals rather than floats.
+
+Household isolation is currently enforced in the application layer: every query filters on `household_id`, and the behaviour is covered by tests. `db/postgres-rls.sql` holds the database-level row policies as defence in depth, but it is **not applied**; it requires the server to set `app.household_id` per transaction, which is not yet implemented. Its header records what has to be true before it is switched on.
+
+Documents, extracted fields, and share grants are described above as the target model but are not implemented; those tables are absent until the capture and review feature exists. Migrations, key management, and retention remain open.

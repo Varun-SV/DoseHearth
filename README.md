@@ -2,7 +2,7 @@
 
 DoseHearth is a self-hosted household medication and health-record platform. A household-controlled server coordinates offline-capable Android and iOS clients, prescription review, flexible medicine inventory, reminders, caregiver escalation, and local-only document extraction.
 
-> **Project status:** private foundation / pre-alpha. DoseHearth is not ready for real medication decisions or production health data. No scan may activate a regimen without human review.
+> **Project status:** pre-alpha. The medication loop works end to end — household setup, sign-in, profiles, medicines, regimens, scheduling, dose logging, and inventory — but DoseHearth has not been through a security assessment, has no backup or upgrade story, and is not ready for real medication decisions or production health data. Use synthetic data only.
 
 ## What makes DoseHearth different
 
@@ -22,7 +22,7 @@ DoseHearth is a self-hosted household medication and health-record platform. A h
 | `server/` | FastAPI service and deterministic medication-domain engine |
 | `web/` | React/TypeScript household administration shell |
 | `mobile/` | Flutter Android/iOS client shell |
-| `db/` | Current PostgreSQL schema and tenant-isolation baseline; the single-household SQLite profile is planned |
+| `db/` | Optional PostgreSQL row-policy hardening; the schema itself is defined by the server models |
 | `docs/` | Product, architecture, safety, scheduling, data, and delivery specifications |
 | `packaging/` | Portable and OS-native server setup assets |
 
@@ -30,7 +30,7 @@ Public project documentation is built from `docs/` and is intended for `https://
 
 ## Quick start
 
-Docker Compose is the currently implemented developer integration path; no end-user installer has been released. Qualified releases will provide Docker-free native services: embedded SQLite for a single household, and bundled managed PostgreSQL by default or external PostgreSQL for multi-household and care-organization installations. Docker remains optional in that target architecture.
+Docker Compose is the currently implemented developer integration path; no end-user installer has been released. The server creates its own schema on first boot, so there is no migration step to run. Qualified releases will provide Docker-free native services: embedded SQLite for a single household, and bundled managed PostgreSQL by default or external PostgreSQL for multi-household and care-organization installations. Docker remains optional in that target architecture.
 
 ```bash
 cp .env.example .env

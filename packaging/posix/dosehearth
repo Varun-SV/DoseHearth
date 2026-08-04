@@ -115,7 +115,6 @@ doctor() {
   [ -d "$app_home" ] || fail "deployment directory does not exist: $app_home"
   [ -f "$app_home/compose.yaml" ] || fail "compose.yaml is missing from $app_home; run setup first"
   [ -f "$app_home/.env" ] || fail ".env is missing from $app_home; run setup first"
-  [ -f "$app_home/db/schema.sql" ] || fail "database schema is missing"
   [ -f "$app_home/deploy/Caddyfile" ] || fail "Caddy configuration is missing"
   verify_manifest "$app_home"
   compose config --quiet
