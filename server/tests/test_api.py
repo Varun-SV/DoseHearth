@@ -1,14 +1,14 @@
-from datetime import UTC, datetime
+"""System endpoints and the schedule preview."""
+
+from __future__ import annotations
+
+from typing import Any
 from uuid import UUID
 
 from fastapi.testclient import TestClient
 
-from dosehearth.api import app
 
-client = TestClient(app)
-
-
-def test_health_and_capability_boundary() -> None:
+def test_health_and_capability_boundary(client: TestClient) -> None:
     health = client.get("/healthz")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
@@ -19,19 +19,34 @@ def test_health_and_capability_boundary() -> None:
     assert body["medical_capability"] == "administrative_only"
     assert body["cloud_ai"] is False
     assert body["push_relay_enabled_by_default"] is False
+    # The capability report must keep naming what is absent, so an operator is
+    # never led to believe document extraction is running.
+    assert "document_capture_and_ocr_extraction" in body["not_implemented"]
 
 
-def test_schedule_preview_is_deterministic() -> None:
-    payload = {
-        "regimen_version_id": "ed81a7ec-bd13-4a71-a77d-3bc1b0063bde",
-        "rule_id": "f35d1ad8-a474-44c2-95d7-954643f84228",
-        "local_times": ["08:00", "20:00"],
+def test_setup_status_flips_once_configured(client: TestClient) -> None:
+    assert client.get("/api/v1/setup/status").json() == {"configured": False}
+    client.post(
+        "/api/v1/setup",
+        json={
+            "household_name": "House",
+            "manager_login_name": "manager",
+            "manager_display_name": "Manager",
+            "manager_password": "correct-horse-battery",
+        },
+    )
+    assert client.get("/api/v1/setup/status").json() == {"configured": True}
+
+
+def test_schedule_preview_is_deterministic(client: TestClient, manager: dict[str, str]) -> None:
+    payload: dict[str, Any] = {
+        "schedule_rule": {"kind": "fixed", "local_times": ["08:00", "20:00"]},
         "home_timezone": "Asia/Kolkata",
         "window_start": "2026-08-01T00:00:00Z",
         "window_end": "2026-08-02T00:00:00Z",
     }
-    first = client.post("/api/v1/schedules/preview", json=payload)
-    second = client.post("/api/v1/schedules/preview", json=payload)
+    first = client.post("/api/v1/schedule/preview", headers=manager, json=payload)
+    second = client.post("/api/v1/schedule/preview", headers=manager, json=payload)
 
     assert first.status_code == 200
     assert first.json() == second.json()
@@ -40,39 +55,14 @@ def test_schedule_preview_is_deterministic() -> None:
     UUID(first.json()[0]["occurrence_id"])
 
 
-def test_inventory_forecast_handles_nested_packaging() -> None:
-    payload = {
-        "lots": [
-            {
-                "lot_id": "02fa2356-e95c-43fd-b38d-a3facaf4e7a1",
-                "quantity": "1.2",
-                "unit": "strip",
-                "expires_on": "2026-08-20T00:00:00Z",
-            }
-        ],
-        "conversions": [
-            {"from_unit": "strip", "to_unit": "tablet", "multiplier": "10"}
-        ],
-        "projected_daily_use": "2",
-        "unit": "tablet",
-        "as_of": datetime(2026, 8, 1, tzinfo=UTC).isoformat(),
-        "expiry_warning_days": 30,
-    }
-    response = client.post("/api/v1/inventory/forecast", json=payload)
-
-    assert response.status_code == 200
-    assert response.json()["usable_quantity"] == "12.0"
-    assert response.json()["days_remaining"] == "6.0"
-    assert response.json()["projected_runout_at"] == "2026-08-07T00:00:00Z"
-
-
-def test_schedule_preview_rejects_unknown_timezone() -> None:
+def test_schedule_preview_rejects_unknown_timezone(
+    client: TestClient, manager: dict[str, str]
+) -> None:
     response = client.post(
-        "/api/v1/schedules/preview",
+        "/api/v1/schedule/preview",
+        headers=manager,
         json={
-            "regimen_version_id": "ed81a7ec-bd13-4a71-a77d-3bc1b0063bde",
-            "rule_id": "f35d1ad8-a474-44c2-95d7-954643f84228",
-            "local_times": ["08:00"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
             "home_timezone": "Mars/Olympus_Mons",
             "window_start": "2026-08-01T00:00:00Z",
             "window_end": "2026-08-02T00:00:00Z",
@@ -80,3 +70,40 @@ def test_schedule_preview_rejects_unknown_timezone() -> None:
     )
     assert response.status_code == 422
     assert "unknown IANA timezone" in response.json()["detail"]
+
+
+def test_schedule_preview_of_prn_rule_has_no_occurrences(
+    client: TestClient, manager: dict[str, str]
+) -> None:
+    response = client.post(
+        "/api/v1/schedule/preview",
+        headers=manager,
+        json={
+            "schedule_rule": {
+                "kind": "prn",
+                "max_doses": 4,
+                "rolling_window_hours": "24",
+            },
+            "home_timezone": "Asia/Kolkata",
+            "window_start": "2026-08-01T00:00:00Z",
+            "window_end": "2026-08-08T00:00:00Z",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_schedule_preview_rejects_an_excessive_window(
+    client: TestClient, manager: dict[str, str]
+) -> None:
+    response = client.post(
+        "/api/v1/schedule/preview",
+        headers=manager,
+        json={
+            "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+            "home_timezone": "UTC",
+            "window_start": "2026-01-01T00:00:00Z",
+            "window_end": "2027-01-01T00:00:00Z",
+        },
+    )
+    assert response.status_code == 422

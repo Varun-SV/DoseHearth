@@ -10,10 +10,16 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi==0.141.1",
   "pydantic==2.13.4",
+  "sqlalchemy==2.0.44",
   "uvicorn[standard]==0.52.0",
 ]
 
 [project.optional-dependencies]
+# The multi-household profile stores data in PostgreSQL. The single-household
+# profile uses the SQLite driver bundled with Python and needs nothing extra.
+postgres = [
+  "psycopg[binary]==3.2.10",
+]
 dev = [
   "httpx==0.28.1",
   "pytest==9.1.1",
@@ -33,3 +39,7 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+# B008 flags function calls in argument defaults. Declaring dependencies as
+# `x = Depends(...)` and `x: int = Query(...)` is FastAPI's documented calling
+# convention, so the rule only produces false positives in the routers.
+ignore = ["B008"]

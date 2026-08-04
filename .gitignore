@@ -40,3 +40,4 @@ backups/
 models/
 *.db
 *.sqlite
+.venv/

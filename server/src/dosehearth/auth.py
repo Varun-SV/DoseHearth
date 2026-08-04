@@ -1,0 +1,176 @@
+"""Request authentication, household scoping, and role enforcement."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, Header, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from dosehearth.db import get_db
+from dosehearth.models import Account, AuthSession, Household, Membership
+from dosehearth.security import generate_session_token, hash_session_token, verify_password
+
+# Roles ordered from most to least privileged. Every mutation states the
+# minimum role it needs; read endpoints accept any current membership.
+ROLE_RANK = {"manager": 3, "member": 2, "caregiver": 1, "guest": 0}
+
+_INVALID_CREDENTIALS = HTTPException(
+    status_code=status.HTTP_401_UNAUTHORIZED,
+    detail="invalid login name or password",
+    headers={"WWW-Authenticate": "Bearer"},
+)
+_NOT_AUTHENTICATED = HTTPException(
+    status_code=status.HTTP_401_UNAUTHORIZED,
+    detail="authentication required",
+    headers={"WWW-Authenticate": "Bearer"},
+)
+
+
+def session_lifetime() -> timedelta:
+    hours = int(os.getenv("DOSEHEARTH_SESSION_HOURS", "12"))
+    if hours <= 0:
+        raise ValueError("DOSEHEARTH_SESSION_HOURS must be positive")
+    return timedelta(hours=hours)
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    """The authenticated caller, already scoped to a single household."""
+
+    account: Account
+    household_id: UUID
+    role: str
+    session_id: UUID
+
+    @property
+    def account_id(self) -> UUID:
+        return self.account.id
+
+    def has_role(self, minimum: str) -> bool:
+        return ROLE_RANK.get(self.role, -1) >= ROLE_RANK[minimum]
+
+
+def authenticate(session: Session, login_name: str, password: str) -> tuple[Account, Membership]:
+    account = session.scalar(select(Account).where(Account.login_name == login_name))
+    if account is None:
+        # Run a verification against a dummy digest anyway so that a missing
+        # account and a wrong password take comparable time.
+        verify_password(password, "scrypt$32768$8$1$00$00")
+        raise _INVALID_CREDENTIALS
+    if not verify_password(password, account.password_hash):
+        raise _INVALID_CREDENTIALS
+    if not account.is_active:
+        raise _INVALID_CREDENTIALS
+
+    membership = next(
+        (item for item in account.memberships if item.is_current()),
+        None,
+    )
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="account has no current household membership",
+        )
+    return account, membership
+
+
+def issue_session(
+    session: Session, account: Account, membership: Membership
+) -> tuple[str, AuthSession]:
+    token = generate_session_token()
+    record = AuthSession(
+        account_id=account.id,
+        household_id=membership.household_id,
+        token_hash=hash_session_token(token),
+        expires_at=datetime.now(UTC) + session_lifetime(),
+    )
+    session.add(record)
+    session.flush()
+    return token, record
+
+
+def revoke_session(session: Session, session_id: UUID) -> None:
+    record = session.get(AuthSession, session_id)
+    if record is not None and record.revoked_at is None:
+        record.revoked_at = datetime.now(UTC)
+
+
+def _bearer_token(authorization: str | None) -> str:
+    if not authorization:
+        raise _NOT_AUTHENTICATED
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise _NOT_AUTHENTICATED
+    return token.strip()
+
+
+def get_principal(
+    authorization: Annotated[str | None, Header()] = None,
+    session: Session = Depends(get_db),
+) -> Principal:
+    token = _bearer_token(authorization)
+    record = session.scalar(
+        select(AuthSession).where(AuthSession.token_hash == hash_session_token(token))
+    )
+    if record is None or not record.is_usable():
+        raise _NOT_AUTHENTICATED
+
+    account = session.get(Account, record.account_id)
+    if account is None or not account.is_active:
+        raise _NOT_AUTHENTICATED
+
+    membership = session.scalar(
+        select(Membership).where(
+            Membership.account_id == account.id,
+            Membership.household_id == record.household_id,
+        )
+    )
+    if membership is None or not membership.is_current():
+        # A caregiver grant that lapsed mid-session loses access immediately
+        # rather than at token expiry.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="household membership is no longer current",
+        )
+
+    return Principal(
+        account=account,
+        household_id=record.household_id,
+        role=membership.role,
+        session_id=record.id,
+    )
+
+
+CurrentPrincipal = Annotated[Principal, Depends(get_principal)]
+
+
+def require_role(minimum: str):
+    """Dependency factory enforcing a minimum role within the household."""
+
+    if minimum not in ROLE_RANK:
+        raise ValueError(f"unknown role: {minimum}")
+
+    def dependency(principal: CurrentPrincipal) -> Principal:
+        if not principal.has_role(minimum):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"this action requires the {minimum} role",
+            )
+        return principal
+
+    return dependency
+
+
+RequireManager = Annotated[Principal, Depends(require_role("manager"))]
+RequireMember = Annotated[Principal, Depends(require_role("member"))]
+RequireCaregiver = Annotated[Principal, Depends(require_role("caregiver"))]
+
+
+def household_exists(session: Session) -> bool:
+    return session.scalar(select(Household.id).limit(1)) is not None
