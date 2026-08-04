@@ -1,0 +1,290 @@
+/**
+ * Typed client for the DoseHearth household server.
+ *
+ * Every call goes through `request`, which attaches the bearer token and turns
+ * a non-2xx response into an ApiError carrying the server's own message. The
+ * server's detail strings are written for people, so they are shown as-is.
+ */
+
+const TOKEN_KEY = "dosehearth.session";
+const DEVICE_KEY = "dosehearth.device";
+const SEQUENCE_KEY = "dosehearth.sequence";
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = "ApiError";
+  }
+}
+
+export type Session = {
+  access_token: string;
+  expires_at: string;
+  household_id: string;
+  role: string;
+  display_name: string;
+};
+
+export type Principal = {
+  account_id: string;
+  login_name: string;
+  display_name: string;
+  household_id: string;
+  role: string;
+};
+
+export type Profile = {
+  id: string;
+  display_name: string;
+  profile_type: "adult" | "child" | "dependent_adult" | "pet";
+  timezone: string | null;
+  locale: string | null;
+  archived_at: string | null;
+};
+
+export type Medication = {
+  id: string;
+  exact_wording: string;
+  active_ingredient: string | null;
+  strength_value: string | null;
+  strength_unit: string | null;
+  dose_form: string | null;
+  canonical_unit: string;
+  unit_conversions: { from_unit: string; to_unit: string; multiplier: string }[];
+};
+
+export type DoseStatus =
+  | "upcoming"
+  | "due"
+  | "overdue"
+  | "taken"
+  | "skipped"
+  | "refused"
+  | "missed";
+
+export type ScheduledDose = {
+  occurrence_id: string;
+  regimen_id: string;
+  profile_id: string;
+  profile_name: string;
+  medication_id: string;
+  medication_wording: string;
+  scheduled_at: string;
+  nominal_local: string | null;
+  timezone: string | null;
+  dose_quantity: string;
+  dose_unit: string;
+  status: DoseStatus;
+  recorded_action: string | null;
+  recorded_at: string | null;
+};
+
+export type StockLot = {
+  id: string;
+  medication_id: string;
+  quantity: string;
+  canonical_unit: string;
+  batch_number: string | null;
+  expires_on: string | null;
+  acquired_on: string | null;
+  location: string | null;
+};
+
+export type Forecast = {
+  medication_id: string;
+  usable_quantity: string;
+  unit: string;
+  projected_daily_use: string;
+  days_remaining: string | null;
+  projected_runout_at: string | null;
+  expired_lot_ids: string[];
+  expiring_lot_ids: string[];
+  disclaimer: string;
+};
+
+export type Regimen = {
+  id: string;
+  profile_id: string;
+  medication_id: string;
+  medication_wording: string;
+  status: string;
+  schedule_rule: Record<string, unknown>;
+  dose_quantity: string;
+  dose_unit: string;
+  home_timezone: string;
+  timezone_behavior: string;
+  instructions_as_written: string | null;
+  start_at: string;
+  end_at: string | null;
+  stopped_at: string | null;
+};
+
+export function storedToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function storeToken(token: string): void {
+  localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearToken(): void {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+/**
+ * A stable per-browser device id and a monotonic sequence.
+ *
+ * The server treats (device_id, device_sequence) as the idempotency key for a
+ * dose, so a retried or double-clicked submission records once rather than
+ * decrementing stock twice.
+ */
+function deviceId(): string {
+  let existing = localStorage.getItem(DEVICE_KEY);
+  if (!existing) {
+    existing = crypto.randomUUID();
+    localStorage.setItem(DEVICE_KEY, existing);
+  }
+  return existing;
+}
+
+function nextSequence(): number {
+  const current = Number.parseInt(localStorage.getItem(SEQUENCE_KEY) ?? "0", 10) + 1;
+  localStorage.setItem(SEQUENCE_KEY, String(current));
+  return current;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Content-Type", "application/json");
+  const token = storedToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  const response = await fetch(path, { ...init, headers });
+
+  if (response.status === 204) return undefined as T;
+
+  const text = await response.text();
+  const body = text ? JSON.parse(text) : null;
+
+  if (!response.ok) {
+    if (response.status === 401) clearToken();
+    throw new ApiError(response.status, detailOf(body) ?? `Request failed (${response.status})`);
+  }
+  return body as T;
+}
+
+/** FastAPI reports validation errors as a list; flatten either shape to text. */
+function detailOf(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const detail = (body as { detail?: unknown }).detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (item && typeof item === "object" && "msg" in item) {
+          const location = Array.isArray((item as { loc?: unknown[] }).loc)
+            ? (item as { loc: unknown[] }).loc.slice(1).join(".")
+            : "";
+          return location ? `${location}: ${(item as { msg: string }).msg}` : String((item as { msg: string }).msg);
+        }
+        return String(item);
+      })
+      .join("; ");
+  }
+  return null;
+}
+
+export const api = {
+  setupStatus: () => request<{ configured: boolean }>("/api/v1/setup/status"),
+
+  runSetup: (payload: {
+    household_name: string;
+    default_timezone: string;
+    manager_login_name: string;
+    manager_display_name: string;
+    manager_password: string;
+  }) => request<Session>("/api/v1/setup", { method: "POST", body: JSON.stringify(payload) }),
+
+  login: (login_name: string, password: string) =>
+    request<Session>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ login_name, password }),
+    }),
+
+  logout: () => request<void>("/api/v1/auth/logout", { method: "POST" }),
+
+  me: () => request<Principal>("/api/v1/auth/me"),
+
+  profiles: () => request<Profile[]>("/api/v1/profiles"),
+
+  createProfile: (payload: {
+    display_name: string;
+    profile_type: string;
+    timezone?: string | null;
+  }) => request<Profile>("/api/v1/profiles", { method: "POST", body: JSON.stringify(payload) }),
+
+  medications: () => request<Medication[]>("/api/v1/medications"),
+
+  createMedication: (payload: {
+    exact_wording: string;
+    canonical_unit: string;
+    dose_form?: string | null;
+    unit_conversions?: { from_unit: string; to_unit: string; multiplier: string }[];
+  }) =>
+    request<Medication>("/api/v1/medications", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  regimens: () => request<Regimen[]>("/api/v1/regimens"),
+
+  createRegimen: (payload: {
+    profile_id: string;
+    medication_id: string;
+    schedule_rule: Record<string, unknown>;
+    dose_quantity: string;
+    dose_unit: string;
+    home_timezone: string;
+    timezone_behavior: string;
+    start_at: string;
+    supersedes_regimen_id?: string | null;
+    acknowledge_concurrent?: boolean;
+  }) => request<Regimen>("/api/v1/regimens", { method: "POST", body: JSON.stringify(payload) }),
+
+  stopRegimen: (regimenId: string, reason: string | null) =>
+    request<Regimen>(`/api/v1/regimens/${regimenId}/stop`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  today: () => request<ScheduledDose[]>("/api/v1/schedule/today"),
+
+  lots: () => request<StockLot[]>("/api/v1/inventory/lots"),
+
+  createLot: (payload: { medication_id: string; quantity: string; canonical_unit: string }) =>
+    request<StockLot>("/api/v1/inventory/lots", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  forecast: (medicationId: string) =>
+    request<Forecast>(`/api/v1/inventory/forecast/${medicationId}`),
+
+  logDose: (dose: ScheduledDose, action: "taken" | "skipped") =>
+    request<{ id: string; duplicate: boolean; inventory_applied: boolean }>("/api/v1/doses", {
+      method: "POST",
+      body: JSON.stringify({
+        regimen_id: dose.regimen_id,
+        occurrence_id: dose.occurrence_id,
+        action,
+        occurred_at: new Date().toISOString(),
+        device_id: deviceId(),
+        device_sequence: nextSequence(),
+      }),
+    }),
+
+  health: () => request<{ status: string; version: string }>("/healthz"),
+};
