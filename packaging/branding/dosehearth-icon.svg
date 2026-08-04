@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="128" y1="96" x2="896" y2="928" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6d4676"/>
+      <stop offset="1" stop-color="#3e2447"/>
+    </linearGradient>
+    <linearGradient id="heart" x1="350" y1="390" x2="700" y2="760" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ef8a70"/>
+      <stop offset="1" stop-color="#d96750"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="#fffaf2"/>
+  <path fill="url(#background)" fill-rule="evenodd" d="M512 105 902 427v367c0 77-63 140-140 140H262c-77 0-140-63-140-140V427l390-322Zm0 159L250 481v300c0 18 15 33 33 33h458c18 0 33-15 33-33V481L512 264Z"/>
+  <path fill="url(#heart)" d="M512 756c-17-15-158-123-158-228 0-62 47-108 108-108 29 0 56 12 75 33 20-21 47-33 77-33 61 0 108 46 108 108 0 105-143 213-159 228a39 39 0 0 1-51 0Z"/>
+  <g transform="rotate(-34 538 579)">
+    <rect width="108" height="263" x="484" y="447" fill="#fffaf2" rx="54"/>
+    <path fill="#e9a34a" d="M484 578h108v78a54 54 0 0 1-108 0v-78Z"/>
+    <path stroke="#3e2447" stroke-opacity=".2" stroke-width="6" d="M489 578h98"/>
+  </g>
+</svg>

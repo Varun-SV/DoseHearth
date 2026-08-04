@@ -1,0 +1,196 @@
+"""Regimen lifecycle.
+
+A regimen is the link between a profile, a medication, and a schedule. The
+lifecycle here enforces the project's second safety rule: a new prescription
+never silently stops or replaces an active regimen.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from dosehearth.auth import CurrentPrincipal, RequireManager
+from dosehearth.db import get_db
+from dosehearth.models import Regimen
+from dosehearth.routers.household import _get_profile, get_medication
+from dosehearth.schemas import RegimenCreate, RegimenResponse, RegimenStop
+from dosehearth.services import ServiceError, record_audit
+
+router = APIRouter(prefix="/api/v1/regimens", tags=["regimens"])
+
+
+def _to_response(regimen: Regimen) -> RegimenResponse:
+    return RegimenResponse(
+        id=regimen.id,
+        profile_id=regimen.profile_id,
+        medication_id=regimen.medication_id,
+        medication_wording=regimen.medication.exact_wording,
+        status=regimen.status,
+        schedule_rule=regimen.schedule_rule,
+        dose_quantity=regimen.dose_quantity,
+        dose_unit=regimen.dose_unit,
+        home_timezone=regimen.home_timezone,
+        timezone_behavior=regimen.timezone_behavior,
+        instructions_as_written=regimen.instructions_as_written,
+        start_at=regimen.start_at,
+        end_at=regimen.end_at,
+        stopped_at=regimen.stopped_at,
+    )
+
+
+@router.get("", response_model=list[RegimenResponse])
+def list_regimens(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    include_stopped: bool = False,
+    session: Session = Depends(get_db),
+) -> list[RegimenResponse]:
+    statement = select(Regimen).where(Regimen.household_id == principal.household_id)
+    if profile_id is not None:
+        statement = statement.where(Regimen.profile_id == profile_id)
+    if not include_stopped:
+        statement = statement.where(Regimen.status == "active")
+    return [_to_response(item) for item in session.scalars(statement.order_by(Regimen.start_at))]
+
+
+@router.post("", response_model=RegimenResponse, status_code=status.HTTP_201_CREATED)
+def create_regimen(
+    payload: RegimenCreate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> RegimenResponse:
+    profile = _get_profile(session, principal.household_id, payload.profile_id)
+    medication = get_medication(session, principal.household_id, payload.medication_id)
+
+    if payload.end_at is not None and payload.end_at <= payload.start_at:
+        raise HTTPException(status_code=422, detail="end_at must be after start_at")
+
+    conflicting = list(
+        session.scalars(
+            select(Regimen).where(
+                Regimen.household_id == principal.household_id,
+                Regimen.profile_id == profile.id,
+                Regimen.medication_id == medication.id,
+                Regimen.status == "active",
+            )
+        )
+    )
+    superseded = _resolve_supersession(payload, conflicting)
+
+    regimen = Regimen(
+        household_id=principal.household_id,
+        profile_id=profile.id,
+        medication_id=medication.id,
+        schedule_rule=payload.schedule_rule.model_dump(mode="json"),
+        dose_quantity=payload.dose_quantity,
+        dose_unit=payload.dose_unit,
+        home_timezone=payload.home_timezone,
+        timezone_behavior=payload.timezone_behavior,
+        instructions_as_written=payload.instructions_as_written,
+        start_at=payload.start_at,
+        end_at=payload.end_at,
+    )
+    session.add(regimen)
+    session.flush()
+
+    if superseded is not None:
+        _stop(session, superseded, principal.account_id, reason=f"superseded by {regimen.id}")
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "regimen.superseded",
+            "regimen",
+            superseded.id,
+            {"replaced_by": str(regimen.id)},
+        )
+
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "regimen.created",
+        "regimen",
+        regimen.id,
+        {"profile_id": str(profile.id), "medication_id": str(medication.id)},
+    )
+    return _to_response(regimen)
+
+
+def _resolve_supersession(
+    payload: RegimenCreate, conflicting: list[Regimen]
+) -> Regimen | None:
+    if not conflicting:
+        return None
+
+    if payload.supersedes_regimen_id is not None:
+        target = next(
+            (item for item in conflicting if item.id == payload.supersedes_regimen_id), None
+        )
+        if target is None:
+            raise HTTPException(
+                status_code=422,
+                detail="supersedes_regimen_id does not name an active regimen "
+                "for this profile and medication",
+            )
+        return target
+
+    if payload.acknowledge_concurrent:
+        return None
+
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            "an active regimen already exists for this profile and medication. "
+            "Set supersedes_regimen_id to replace it, or acknowledge_concurrent "
+            "to run both. DoseHearth will not replace a regimen silently."
+        ),
+    )
+
+
+@router.post("/{regimen_id}/stop", response_model=RegimenResponse)
+def stop_regimen(
+    regimen_id: UUID,
+    payload: RegimenStop,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> RegimenResponse:
+    regimen = get_regimen(session, principal.household_id, regimen_id)
+    if regimen.status != "active":
+        raise HTTPException(status_code=409, detail="regimen is already stopped")
+    _stop(session, regimen, principal.account_id, reason=payload.reason)
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "regimen.stopped",
+        "regimen",
+        regimen.id,
+        {"reason": payload.reason},
+    )
+    return _to_response(regimen)
+
+
+def _stop(session: Session, regimen: Regimen, account_id: UUID, reason: str | None) -> None:
+    regimen.status = "stopped"
+    regimen.stopped_at = datetime.now(UTC)
+    regimen.stopped_by = account_id
+    session.flush()
+
+
+def get_regimen(session: Session, household_id: UUID, regimen_id: UUID) -> Regimen:
+    regimen = session.scalar(
+        select(Regimen).where(Regimen.id == regimen_id, Regimen.household_id == household_id)
+    )
+    if regimen is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="regimen not found")
+    return regimen
+
+
+def service_error(error: ServiceError) -> HTTPException:
+    return HTTPException(status_code=error.status_code, detail=str(error))

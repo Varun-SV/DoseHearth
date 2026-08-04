@@ -34,7 +34,7 @@ The default native distribution bundles the server runtime and web assets and re
 - External PostgreSQL failures must be diagnosed without DoseHearth attempting to reconfigure or replace operator-managed infrastructure.
 - Schema evolution and data-access code must support two engines and pass a shared conformance suite.
 - SQLite mode cannot be enabled for multiple households, even if the host is powerful enough.
-- The present Docker-backed package wrappers remain development artifacts until the native service, upgrade, backup, TLS, and recovery paths are implemented and qualified.
+- The present Docker-backed developer bundles remain source-evaluation artifacts until the native service, upgrade, backup, TLS, and recovery paths are implemented and qualified.
 
 ## Deferred decisions
 

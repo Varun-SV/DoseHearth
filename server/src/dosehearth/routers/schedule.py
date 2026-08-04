@@ -1,0 +1,152 @@
+"""Schedule projection over stored regimens."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from dosehearth.auth import CurrentPrincipal
+from dosehearth.db import get_db
+from dosehearth.domain.scheduling import (
+    generate_fixed_occurrences,
+    generate_interval_occurrences,
+)
+from dosehearth.schemas import (
+    FixedScheduleRule,
+    IntervalScheduleRule,
+    OccurrenceResponse,
+    PrnScheduleRule,
+    ScheduledDoseResponse,
+    SchedulePreviewRequest,
+)
+from dosehearth.services import ScheduledDose, ServiceError, build_schedule
+
+router = APIRouter(prefix="/api/v1/schedule", tags=["scheduling"])
+
+MAX_WINDOW = timedelta(days=62)
+
+# A preview is a pure function of the rule and window, so it stands in for the
+# not-yet-existing regimen id with a fixed value. Identical input then yields
+# identical occurrence ids, which lets a client diff two candidate schedules.
+PREVIEW_REGIMEN_ID = UUID("00000000-0000-0000-0000-000000000001")
+
+
+def _to_response(item: ScheduledDose) -> ScheduledDoseResponse:
+    return ScheduledDoseResponse(
+        occurrence_id=item.occurrence.occurrence_id,
+        regimen_id=item.regimen.id,
+        profile_id=item.profile.id,
+        profile_name=item.profile.display_name,
+        medication_id=item.medication.id,
+        medication_wording=item.medication.exact_wording,
+        scheduled_at=item.occurrence.scheduled_at,
+        nominal_local=item.occurrence.nominal_local,
+        timezone=item.occurrence.timezone,
+        dose_quantity=item.regimen.dose_quantity,
+        dose_unit=item.regimen.dose_unit,
+        status=item.status,  # type: ignore[arg-type]
+        recorded_action=item.recorded_action,
+        recorded_at=item.recorded_at,
+    )
+
+
+@router.get("", response_model=list[ScheduledDoseResponse])
+def get_schedule(
+    principal: CurrentPrincipal,
+    window_start: datetime = Query(...),
+    window_end: datetime = Query(...),
+    profile_id: UUID | None = None,
+    session: Session = Depends(get_db),
+) -> list[ScheduledDoseResponse]:
+    if window_end <= window_start:
+        raise HTTPException(status_code=422, detail="window_end must be after window_start")
+    if window_end - window_start > MAX_WINDOW:
+        raise HTTPException(
+            status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days"
+        )
+    try:
+        scheduled = build_schedule(
+            session,
+            principal.household_id,
+            window_start,
+            window_end,
+            profile_id=profile_id,
+        )
+    except ServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    return [_to_response(item) for item in scheduled]
+
+
+@router.post("/preview", response_model=list[OccurrenceResponse])
+def preview(
+    payload: SchedulePreviewRequest,
+    principal: CurrentPrincipal,
+) -> list[OccurrenceResponse]:
+    """Expand a candidate rule without saving anything."""
+
+    if payload.window_end <= payload.window_start:
+        raise HTTPException(status_code=422, detail="window_end must be after window_start")
+    if payload.window_end - payload.window_start > MAX_WINDOW:
+        raise HTTPException(
+            status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days"
+        )
+
+    rule = payload.schedule_rule
+    if isinstance(rule, PrnScheduleRule):
+        # As-needed rules have no scheduled instants to preview.
+        return []
+
+    preview_id = PREVIEW_REGIMEN_ID
+    try:
+        if isinstance(rule, FixedScheduleRule):
+            occurrences = generate_fixed_occurrences(
+                preview_id,
+                rule.to_domain(preview_id, payload.home_timezone, payload.timezone_behavior),
+                payload.window_start,
+                payload.window_end,
+                travel_timezone=payload.travel_timezone,
+            )
+        else:
+            assert isinstance(rule, IntervalScheduleRule)
+            occurrences = generate_interval_occurrences(
+                preview_id, rule.to_domain(preview_id), payload.window_start, payload.window_end
+            )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    return [
+        OccurrenceResponse(
+            occurrence_id=item.occurrence_id,
+            scheduled_at=item.scheduled_at,
+            nominal_local=item.nominal_local,
+            timezone=item.timezone,
+        )
+        for item in occurrences
+    ]
+
+
+@router.get("/today", response_model=list[ScheduledDoseResponse])
+def get_today(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    session: Session = Depends(get_db),
+) -> list[ScheduledDoseResponse]:
+    """The rolling day used by the dashboard: recent history plus what is still
+    ahead, so an overdue dose from this morning stays visible."""
+
+    now = datetime.now(UTC)
+    try:
+        scheduled = build_schedule(
+            session,
+            principal.household_id,
+            now - timedelta(hours=12),
+            now + timedelta(hours=24),
+            profile_id=profile_id,
+            now=now,
+        )
+    except ServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    return [_to_response(item) for item in scheduled]

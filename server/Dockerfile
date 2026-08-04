@@ -9,7 +9,8 @@ RUN addgroup --system dosehearth && adduser --system --ingroup dosehearth dosehe
 WORKDIR /app
 COPY pyproject.toml ./
 COPY src ./src
-RUN python -m pip install --upgrade pip && python -m pip install .
+# The compose profile targets PostgreSQL, so the driver ships in the image.
+RUN python -m pip install --upgrade pip && python -m pip install ".[postgres]"
 
 USER dosehearth
 EXPOSE 8080

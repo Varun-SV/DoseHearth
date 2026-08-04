@@ -139,6 +139,51 @@ td small { color: #9698a4; font-size: 8px; margin-top: 3px; }
 .status-pill.unknown { color: #6d7080; background: #eeeef2; }
 .empty-state { margin: 0; padding: 25px; text-align: center; color: var(--muted); font-size: 11px; }
 
+/* --- Boot, welcome, and setup ------------------------------------------- */
+.boot { min-height: 100vh; display: grid; place-content: center; gap: 14px; justify-items: center; color: var(--muted); font-size: 13px; }
+.welcome { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(circle at 20% 15%, #eeeafd, #f4f4f7 55%); }
+.welcome-panel { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 28px; box-shadow: 0 18px 50px rgba(32, 33, 43, .08); }
+.welcome-brand { padding: 0 0 22px; color: var(--ink); }
+.welcome-brand small { color: var(--muted); }
+.welcome-form { display: flex; flex-direction: column; }
+.welcome-form h1 { font-size: 20px; margin-bottom: 6px; }
+.welcome-lead { color: var(--muted); font-size: 12px; margin: 0 0 18px; line-height: 1.5; }
+.welcome-footnote { color: #8b8e9c; font-size: 10px; line-height: 1.5; margin: 20px 0 0; border-top: 1px solid var(--line); padding-top: 14px; }
+
+label { font-size: 11px; font-weight: 600; color: var(--ink); margin-bottom: 6px; }
+input, select { font: inherit; font-size: 13px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; background: white; color: var(--ink); margin-bottom: 14px; width: 100%; }
+input:focus-visible, select:focus-visible { outline: 3px solid rgba(105, 83, 216, .35); outline-offset: 1px; border-color: var(--violet); }
+.field-hint { display: block; color: var(--muted); font-size: 10px; margin: -10px 0 14px; line-height: 1.5; }
+.form-error { color: #bd3e45; background: #fde9ea; border-radius: 8px; padding: 9px 11px; font-size: 11px; margin: 0 0 14px; }
+.field-row { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.field-row input { margin-bottom: 0; }
+.field-row span { font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+/* --- Dialogs ------------------------------------------------------------ */
+.dialog-backdrop { position: fixed; inset: 0; background: rgba(23, 24, 32, .45); display: grid; place-items: center; padding: 20px; z-index: 20; backdrop-filter: blur(3px); }
+.dialog { width: min(460px, 100%); max-height: 88vh; overflow-y: auto; background: var(--panel); border-radius: 16px; padding: 22px; box-shadow: 0 24px 60px rgba(0, 0, 0, .25); }
+.dialog-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.dialog-form { display: flex; flex-direction: column; }
+.dialog-fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 0 0 14px; }
+.dialog-fieldset legend { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); padding: 0 6px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 6px; }
+.dialog-actions button { border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 8px; padding: 8px 13px; font-size: 12px; cursor: pointer; }
+.checkbox-row { display: flex; gap: 9px; align-items: flex-start; font-weight: 400; font-size: 11px; color: var(--muted); line-height: 1.5; margin-bottom: 14px; }
+.checkbox-row input { width: auto; margin: 2px 0 0; }
+
+/* --- Dashboard additions ------------------------------------------------ */
+.role-chip { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .7px; color: var(--violet); background: var(--violet-soft); border-radius: 6px; padding: 5px 8px; }
+.notice { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; background: var(--orange-soft); color: #8a4f1d; border-radius: 10px; padding: 11px 14px; font-size: 11px; line-height: 1.5; margin-bottom: 16px; }
+.notice button { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 12px; padding: 0 2px; }
+.row-actions { display: flex; gap: 6px; align-items: center; }
+.row-actions button { border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 7px; padding: 5px 9px; font-size: 10px; cursor: pointer; white-space: nowrap; }
+.primary-button.small { padding: 5px 9px !important; font-size: 10px !important; }
+.panel-actions { display: flex; gap: 8px; align-items: center; }
+.panel-actions button { border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 8px; padding: 7px 11px; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.disclaimer { color: #9698a4; font-size: 10px; line-height: 1.5; margin: 0; padding: 12px 18px 16px; border-top: 1px solid var(--line); }
+.empty-state button { margin-top: 12px; border: 0; cursor: pointer; }
+.attention-card button { cursor: pointer; }
+
 @media (max-width: 1120px) {
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dashboard-grid { grid-template-columns: 1fr; }

@@ -1,3 +1,5 @@
+import type { DoseStatus, ScheduledDose } from "./api";
+
 export type InventoryState = "healthy" | "low" | "critical" | "unknown";
 
 export function inventoryState(daysRemaining: number | null): InventoryState {
@@ -9,4 +11,96 @@ export function inventoryState(daysRemaining: number | null): InventoryState {
 
 export function pluralize(value: number, singular: string, plural = `${singular}s`): string {
   return `${value} ${value === 1 ? singular : plural}`;
+}
+
+/** Initials for an avatar, from one or two words of a display name. */
+export function initialsOf(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "?";
+  if (words.length === 1) return words[0]!.slice(0, 2).toUpperCase();
+  return (words[0]![0]! + words[words.length - 1]![0]!).toUpperCase();
+}
+
+const TONES = ["violet", "orange", "mint", "blue"] as const;
+export type Tone = (typeof TONES)[number];
+
+/** Stable colour for a profile, derived from its id so it survives reordering. */
+export function toneFor(id: string): Tone {
+  let hash = 0;
+  for (let index = 0; index < id.length; index += 1) {
+    hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
+  }
+  return TONES[hash % TONES.length]!;
+}
+
+export function doseStatusLabel(status: DoseStatus): string {
+  switch (status) {
+    case "taken":
+      return "Taken";
+    case "skipped":
+      return "Skipped";
+    case "refused":
+      return "Refused";
+    case "missed":
+      return "Missed";
+    case "due":
+      return "Due now";
+    case "overdue":
+      return "Overdue";
+    default:
+      return "Upcoming";
+  }
+}
+
+/** True once a dose has an outcome, so the log buttons can be hidden. */
+export function isResolved(status: DoseStatus): boolean {
+  return status === "taken" || status === "skipped" || status === "refused" || status === "missed";
+}
+
+/** Days remaining, without rounding a real shortfall down to a bare "0 days". */
+export function formatDaysRemaining(days: number | null): string {
+  if (days === null || !Number.isFinite(days)) return "No active dosing";
+  if (days < 1) return "Under a day";
+  return pluralize(Math.floor(days), "day");
+}
+
+export function formatTime(iso: string, timezone?: string | null): string {
+  return new Date(iso).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: timezone ?? undefined,
+  });
+}
+
+export function formatDay(iso: string): string {
+  return new Date(iso).toLocaleDateString(undefined, {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+}
+
+/** Doses still needing a decision, most urgent first. */
+export function needsAttention(doses: ScheduledDose[]): ScheduledDose[] {
+  return doses
+    .filter((dose) => dose.status === "overdue" || dose.status === "due")
+    .sort((left, right) => left.scheduled_at.localeCompare(right.scheduled_at));
+}
+
+/**
+ * Progress counts doses whose time has passed, plus any already recorded.
+ *
+ * Someone can take a dose early, so a recorded outcome has to count even when
+ * its scheduled instant is still ahead; otherwise logging a dose would leave
+ * the tally unchanged.
+ */
+export function countResolvedToday(doses: ScheduledDose[]): { resolved: number; total: number } {
+  const now = Date.now();
+  const counted = doses.filter(
+    (dose) => new Date(dose.scheduled_at).getTime() <= now || isResolved(dose.status),
+  );
+  return {
+    resolved: counted.filter((dose) => isResolved(dose.status)).length,
+    total: counted.length,
+  };
 }

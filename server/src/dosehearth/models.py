@@ -1,0 +1,330 @@
+"""ORM models for the DoseHearth household server.
+
+These mirror ``db/schema.sql``, which remains the PostgreSQL reference for the
+row-level-security policies that enforce household isolation at the database
+layer. The tables backing document capture and AI extraction
+(``documents``, ``extracted_fields``, ``share_grants``) are intentionally not
+mapped here: that feature is not implemented, and mapping unused tables would
+reintroduce the scaffolding this MVP removes.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import JSON as SaJSON
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Date,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from dosehearth.db import Base, ExactDecimal, UtcDateTime
+
+PROFILE_TYPES = ("adult", "child", "dependent_adult", "pet")
+ROLES = ("manager", "member", "caregiver", "guest")
+REGIMEN_STATUSES = ("active", "stopped")
+DOSE_ACTIONS = ("taken", "skipped", "refused", "missed")
+TRANSACTION_TYPES = ("purchase", "consume", "adjust", "discard", "expire", "correction")
+
+
+def _uuid() -> uuid.UUID:
+    return uuid.uuid4()
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class Household(Base):
+    __tablename__ = "households"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    default_locale: Mapped[str] = mapped_column(Text, nullable=False, default="en")
+    default_timezone: Mapped[str] = mapped_column(Text, nullable=False, default="UTC")
+    push_relay_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    profiles: Mapped[list[Profile]] = relationship(
+        back_populates="household", cascade="all, delete-orphan"
+    )
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    login_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[str] = mapped_column(Text, nullable=False)
+    disabled_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    memberships: Mapped[list[Membership]] = relationship(
+        back_populates="account", cascade="all, delete-orphan"
+    )
+
+    @property
+    def is_active(self) -> bool:
+        return self.disabled_at is None
+
+
+class Membership(Base):
+    __tablename__ = "memberships"
+    __table_args__ = (
+        UniqueConstraint("household_id", "account_id", name="memberships_household_account_key"),
+        CheckConstraint(
+            "role IN ('manager', 'member', 'caregiver', 'guest')", name="memberships_role_check"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    account: Mapped[Account] = relationship(back_populates="memberships")
+
+    def is_current(self, at: datetime | None = None) -> bool:
+        """Caregiver access is time-limited by design; an expired grant is
+        treated as no access at all."""
+
+        moment = at or _now()
+        return self.expires_at is None or self.expires_at > moment
+
+
+class AuthSession(Base):
+    """An opaque bearer session.
+
+    Only the SHA-256 of the token is stored, so a database copy cannot be
+    replayed against a running server.
+    """
+
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    def is_usable(self, at: datetime | None = None) -> bool:
+        moment = at or _now()
+        return self.revoked_at is None and self.expires_at > moment
+
+
+class Profile(Base):
+    __tablename__ = "profiles"
+    __table_args__ = (
+        CheckConstraint(
+            "profile_type IN ('adult', 'child', 'dependent_adult', 'pet')",
+            name="profiles_type_check",
+        ),
+        Index("profiles_household_idx", "household_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    display_name: Mapped[str] = mapped_column(Text, nullable=False)
+    timezone: Mapped[str | None] = mapped_column(Text)
+    locale: Mapped[str | None] = mapped_column(Text)
+    archived_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    household: Mapped[Household] = relationship(back_populates="profiles")
+
+
+class Medication(Base):
+    __tablename__ = "medications"
+    __table_args__ = (Index("medications_household_idx", "household_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    # Recorded exactly as written on the prescription or package. DoseHearth
+    # never normalizes this into a clinical identity.
+    exact_wording: Mapped[str] = mapped_column(Text, nullable=False)
+    active_ingredient: Mapped[str | None] = mapped_column(Text)
+    strength_value: Mapped[Decimal | None] = mapped_column(ExactDecimal)
+    strength_unit: Mapped[str | None] = mapped_column(Text)
+    dose_form: Mapped[str | None] = mapped_column(Text)
+    canonical_unit: Mapped[str] = mapped_column(Text, nullable=False, default="unit")
+    # Packaging conversions, e.g. 1 strip -> 10 tablets. Consumed by
+    # dosehearth.domain.inventory.ConversionGraph.
+    unit_conversions: Mapped[list[dict[str, Any]]] = mapped_column(
+        SaJSON, nullable=False, default=list
+    )
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class Regimen(Base):
+    """An active medication schedule for one profile.
+
+    ``schedule_rule`` holds the serialized rule consumed by
+    ``dosehearth.domain.scheduling``. A regimen is never silently replaced: a
+    new one supersedes an old one only through an explicit stop, which records
+    ``stopped_at`` and leaves the history intact.
+    """
+
+    __tablename__ = "regimens"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'stopped')", name="regimens_status_check"),
+        CheckConstraint(
+            "timezone_behavior IN ('home', 'travel_local', 'elapsed')",
+            name="regimens_tz_behavior_check",
+        ),
+        Index("regimens_household_profile_idx", "household_id", "profile_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id"), nullable=False)
+    medication_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("medications.id"), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    instructions_as_written: Mapped[str | None] = mapped_column(Text)
+    schedule_rule: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False)
+    home_timezone: Mapped[str] = mapped_column(Text, nullable=False)
+    timezone_behavior: Mapped[str] = mapped_column(String(32), nullable=False, default="home")
+    dose_quantity: Mapped[Decimal] = mapped_column(ExactDecimal, nullable=False)
+    dose_unit: Mapped[str] = mapped_column(Text, nullable=False)
+    start_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    end_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    stopped_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    stopped_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    profile: Mapped[Profile] = relationship()
+    medication: Mapped[Medication] = relationship()
+
+    def is_active_at(self, moment: datetime) -> bool:
+        if self.status != "active" or self.stopped_at is not None:
+            return False
+        if moment < self.start_at:
+            return False
+        return self.end_at is None or moment < self.end_at
+
+
+class StockLot(Base):
+    __tablename__ = "stock_lots"
+    __table_args__ = (
+        CheckConstraint("quantity >= 0", name="stock_lots_quantity_check"),
+        Index("stock_lots_household_medication_idx", "household_id", "medication_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    medication_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("medications.id"), nullable=False)
+    canonical_unit: Mapped[str] = mapped_column(Text, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(ExactDecimal, nullable=False)
+    batch_number: Mapped[str | None] = mapped_column(Text)
+    expires_on: Mapped[date | None] = mapped_column(Date)
+    acquired_on: Mapped[date | None] = mapped_column(Date)
+    location: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class DoseEvent(Base):
+    """A recorded dose action.
+
+    ``(household_id, device_id, device_sequence)`` is unique so that an offline
+    client replaying its outbox cannot double-log a dose, and therefore cannot
+    double-decrement stock.
+    """
+
+    __tablename__ = "dose_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "household_id", "device_id", "device_sequence", name="dose_events_device_seq_key"
+        ),
+        CheckConstraint(
+            "action IN ('taken', 'skipped', 'refused', 'missed')", name="dose_events_action_check"
+        ),
+        Index("dose_events_household_occurrence_idx", "household_id", "occurrence_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id"), nullable=False)
+    regimen_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("regimens.id"), nullable=False)
+    occurrence_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    recorded_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    device_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    device_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str | None] = mapped_column(Text)
+
+
+class InventoryTransaction(Base):
+    __tablename__ = "inventory_transactions"
+    __table_args__ = (
+        CheckConstraint(
+            "transaction_type IN "
+            "('purchase', 'consume', 'adjust', 'discard', 'expire', 'correction')",
+            name="inventory_transactions_type_check",
+        ),
+        Index("inventory_transactions_household_idx", "household_id", "stock_lot_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    stock_lot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stock_lots.id"), nullable=False)
+    dose_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("dose_events.id"))
+    transaction_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    quantity_delta: Mapped[Decimal] = mapped_column(ExactDecimal, nullable=False)
+    canonical_unit: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+    __table_args__ = (Index("audit_events_household_time_idx", "household_id", "occurred_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    actor_account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    event_type: Mapped[str] = mapped_column(Text, nullable=False)
+    target_type: Mapped[str | None] = mapped_column(Text)
+    target_id: Mapped[uuid.UUID | None] = mapped_column()
+    security_mandatory: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    details: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
+    occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)

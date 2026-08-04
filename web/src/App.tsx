@@ -1,61 +1,55 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { inventoryState } from "./domain";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  ApiError,
+  api,
+  clearToken,
+  storedToken,
+  type Forecast,
+  type Medication,
+  type Profile,
+  type ScheduledDose,
+  type Session,
+  type StockLot,
+} from "./api";
+import {
+  countResolvedToday,
+  doseStatusLabel,
+  formatDay,
+  formatDaysRemaining,
+  formatTime,
+  initialsOf,
+  inventoryState,
+  isResolved,
+  needsAttention,
+  pluralize,
+  toneFor,
+} from "./domain";
+import {
+  AddMedicationDialog,
+  AddProfileDialog,
+  AddRegimenDialog,
+  AddStockDialog,
+} from "./forms";
+import { Welcome } from "./Welcome";
 
-type ServerState = "checking" | "online" | "offline";
+type Boot = "checking" | "unconfigured" | "signed-out" | "ready" | "unreachable";
+type DialogName = "profile" | "medication" | "stock" | "regimen" | null;
 
-type Profile = {
-  initials: string;
-  name: string;
-  role: string;
-  tone: "violet" | "orange" | "mint" | "blue";
+type HouseholdData = {
+  profiles: Profile[];
+  medications: Medication[];
+  schedule: ScheduledDose[];
+  lots: StockLot[];
+  forecasts: Record<string, Forecast>;
 };
 
-type MedicationRow = {
-  name: string;
-  detail: string;
-  profile: string;
-  schedule: string;
-  remaining: string;
-  daysRemaining: number;
-  next: string;
+const EMPTY: HouseholdData = {
+  profiles: [],
+  medications: [],
+  schedule: [],
+  lots: [],
+  forecasts: {},
 };
-
-const profiles: Profile[] = [
-  { initials: "VS", name: "Varun", role: "Manager", tone: "violet" },
-  { initials: "AM", name: "Amma", role: "Adult", tone: "orange" },
-  { initials: "AC", name: "Achan", role: "Adult", tone: "mint" },
-  { initials: "MI", name: "Milo", role: "Pet", tone: "blue" },
-];
-
-const medicines: MedicationRow[] = [
-  {
-    name: "Example tablet",
-    detail: "10 mg · tablet",
-    profile: "Amma",
-    schedule: "08:00 · 20:00",
-    remaining: "12 tablets",
-    daysRemaining: 6,
-    next: "Today, 20:00",
-  },
-  {
-    name: "Example liquid",
-    detail: "100 mg / 5 mL · oral liquid",
-    profile: "Achan",
-    schedule: "After breakfast",
-    remaining: "84 mL",
-    daysRemaining: 14,
-    next: "Tomorrow, meal-relative",
-  },
-  {
-    name: "Example inhaler",
-    detail: "Metered dose · inhalation",
-    profile: "Varun",
-    schedule: "As needed · configured limit",
-    remaining: "42 puffs",
-    daysRemaining: 28,
-    next: "No scheduled dose",
-  },
-];
 
 function Icon({ children }: { children: ReactNode }) {
   return (
@@ -65,44 +59,198 @@ function Icon({ children }: { children: ReactNode }) {
   );
 }
 
-function NavItem({ icon, label, active = false, count }: { icon: string; label: string; active?: boolean; count?: number }) {
+function NavItem({
+  icon,
+  label,
+  active = false,
+  count,
+  onClick,
+}: {
+  icon: string;
+  label: string;
+  active?: boolean;
+  count?: number;
+  onClick?: () => void;
+}) {
   return (
-    <button className={`nav-item ${active ? "active" : ""}`} type="button">
+    <button className={`nav-item ${active ? "active" : ""}`} type="button" onClick={onClick}>
       <Icon>{icon}</Icon>
       <span>{label}</span>
-      {count !== undefined && <span className="nav-count">{count}</span>}
+      {count !== undefined && count > 0 && <span className="nav-count">{count}</span>}
     </button>
   );
 }
 
-function ProfileAvatar({ profile, small = false }: { profile: Profile; small?: boolean }) {
+function Avatar({ name, id, small = false }: { name: string; id: string; small?: boolean }) {
   return (
-    <span className={`avatar ${profile.tone} ${small ? "small" : ""}`} aria-label={profile.name}>
-      {profile.initials}
+    <span className={`avatar ${toneFor(id)} ${small ? "small" : ""}`} aria-label={name}>
+      {initialsOf(name)}
     </span>
   );
 }
 
-function StatusPill({ days }: { days: number }) {
-  const state = inventoryState(days);
-  return <span className={`status-pill ${state}`}>{days} days</span>;
+function StatusPill({ days }: { days: number | null }) {
+  return <span className={`status-pill ${inventoryState(days)}`}>{formatDaysRemaining(days)}</span>;
 }
 
 export function App() {
-  const [selectedProfile, setSelectedProfile] = useState("Everyone");
-  const [serverState, setServerState] = useState<ServerState>("checking");
+  const [boot, setBoot] = useState<Boot>("checking");
+  const [session, setSession] = useState<Session | null>(null);
+  const [role, setRole] = useState<string>("guest");
+  const [data, setData] = useState<HouseholdData>(EMPTY);
+  const [selectedProfile, setSelectedProfile] = useState<string>("everyone");
+  const [dialog, setDialog] = useState<DialogName>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch("/healthz", { signal: controller.signal })
-      .then((response) => setServerState(response.ok ? "online" : "offline"))
-      .catch(() => setServerState("offline"));
-    return () => controller.abort();
+  const load = useCallback(async () => {
+    try {
+      const [profiles, medications, schedule, lots] = await Promise.all([
+        api.profiles(),
+        api.medications(),
+        api.today(),
+        api.lots(),
+      ]);
+      // Forecasts are per medication; a failure on one must not blank the page.
+      const entries = await Promise.all(
+        medications.map(async (medication) => {
+          try {
+            return [medication.id, await api.forecast(medication.id)] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const forecasts: Record<string, Forecast> = {};
+      for (const entry of entries) if (entry) forecasts[entry[0]] = entry[1];
+
+      setData({ profiles, medications, schedule, lots, forecasts });
+      setLoadError(null);
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        setSession(null);
+        setBoot("signed-out");
+        return;
+      }
+      setLoadError(caught instanceof ApiError ? caught.message : "Could not reach the server.");
+    }
   }, []);
 
-  const visibleMedicines = medicines.filter(
-    (medicine) => selectedProfile === "Everyone" || medicine.profile === selectedProfile,
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const status = await api.setupStatus();
+        if (cancelled) return;
+        if (!status.configured) {
+          setBoot("unconfigured");
+          return;
+        }
+        if (!storedToken()) {
+          setBoot("signed-out");
+          return;
+        }
+        const me = await api.me();
+        if (cancelled) return;
+        setRole(me.role);
+        await load();
+        if (!cancelled) setBoot("ready");
+      } catch (caught) {
+        if (cancelled) return;
+        setBoot(caught instanceof ApiError && caught.status === 401 ? "signed-out" : "unreachable");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [load]);
+
+  async function onAuthenticated(next: Session) {
+    setSession(next);
+    setRole(next.role);
+    await load();
+    setBoot("ready");
+  }
+
+  async function signOut() {
+    try {
+      await api.logout();
+    } catch {
+      // A failed logout still clears the local session.
+    }
+    clearToken();
+    setSession(null);
+    setData(EMPTY);
+    setBoot("signed-out");
+  }
+
+  async function logDose(dose: ScheduledDose, action: "taken" | "skipped") {
+    try {
+      const result = await api.logDose(dose, action);
+      setNotice(
+        action === "taken" && !result.inventory_applied
+          ? "Dose recorded. Stock was not decremented because there is not enough recorded stock — check your inventory."
+          : null,
+      );
+      await load();
+    } catch (caught) {
+      setNotice(caught instanceof ApiError ? caught.message : "Could not record the dose.");
+    }
+  }
+
+  const visibleSchedule = useMemo(
+    () =>
+      selectedProfile === "everyone"
+        ? data.schedule
+        : data.schedule.filter((dose) => dose.profile_id === selectedProfile),
+    [data.schedule, selectedProfile],
   );
+
+  const attention = useMemo(() => needsAttention(visibleSchedule), [visibleSchedule]);
+  const progress = useMemo(() => countResolvedToday(visibleSchedule), [visibleSchedule]);
+
+  const stockByMedication = useMemo(() => {
+    const totals = new Map<string, { quantity: number; unit: string }>();
+    for (const lot of data.lots) {
+      const current = totals.get(lot.medication_id);
+      const quantity = Number.parseFloat(lot.quantity);
+      if (current) current.quantity += quantity;
+      else totals.set(lot.medication_id, { quantity, unit: lot.canonical_unit });
+    }
+    return totals;
+  }, [data.lots]);
+
+  const lowCount = useMemo(
+    () =>
+      Object.values(data.forecasts).filter((forecast) => {
+        const days = forecast.days_remaining ? Number.parseFloat(forecast.days_remaining) : null;
+        const state = inventoryState(days);
+        return state === "low" || state === "critical";
+      }).length,
+    [data.forecasts],
+  );
+
+  if (boot === "checking") {
+    return <div className="boot">Connecting to the household server…</div>;
+  }
+
+  if (boot === "unreachable") {
+    return (
+      <div className="boot">
+        <p>The household server is not responding.</p>
+        <button className="primary-button" type="button" onClick={() => window.location.reload()}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+
+  if (boot === "unconfigured" || boot === "signed-out") {
+    return <Welcome configured={boot === "signed-out"} onAuthenticated={onAuthenticated} />;
+  }
+
+  const canManage = role === "manager";
+  const displayName = session?.display_name ?? "You";
 
   return (
     <div className="app-shell">
@@ -121,168 +269,412 @@ export function App() {
         <nav aria-label="Primary navigation">
           <p className="nav-heading">Household</p>
           <NavItem icon="⌂" label="Overview" active />
-          <NavItem icon="◎" label="Profiles" />
-          <NavItem icon="✚" label="Medications" />
-          <NavItem icon="▤" label="Prescriptions" count={2} />
-          <NavItem icon="◫" label="Inventory" />
-          <p className="nav-heading">Records</p>
-          <NavItem icon="▧" label="Documents" count={3} />
-          <NavItem icon="⌁" label="Reports & sharing" />
-          <NavItem icon="◌" label="Activity" />
+          <NavItem
+            icon="◎"
+            label="Profiles"
+            count={data.profiles.length}
+            onClick={() => canManage && setDialog("profile")}
+          />
+          <NavItem
+            icon="✚"
+            label="Medications"
+            count={data.medications.length}
+            onClick={() => canManage && setDialog("medication")}
+          />
+          <NavItem
+            icon="◫"
+            label="Inventory"
+            count={data.lots.length}
+            onClick={() => setDialog("stock")}
+          />
         </nav>
 
         <div className="sidebar-bottom">
-          <button className="server-card" type="button">
-            <span className={`server-dot ${serverState}`} />
+          <div className="server-card">
+            <span className="server-dot online" />
             <span>
-              <strong>{serverState === "online" ? "Server online" : serverState === "checking" ? "Checking server" : "Server unavailable"}</strong>
+              <strong>Server online</strong>
               <small>Local household connection</small>
             </span>
-          </button>
-          <NavItem icon="⚙" label="Settings" />
+          </div>
+          <NavItem icon="⏻" label="Sign out" onClick={signOut} />
         </div>
       </aside>
 
       <main>
         <header className="topbar">
           <div>
-            <p className="eyebrow">Saturday, 1 August</p>
+            <p className="eyebrow">{formatDay(new Date().toISOString())}</p>
             <h1>Household overview</h1>
           </div>
           <div className="topbar-actions">
-            <button className="icon-button" aria-label="Notifications" type="button">♢</button>
-            <ProfileAvatar profile={profiles[0]} small />
+            <span className="role-chip">{role}</span>
+            <Avatar name={displayName} id={session?.household_id ?? displayName} small />
           </div>
         </header>
 
         <section className="content">
           <div className="prealpha-banner" role="status">
-            <span>Private pre-alpha</span>
-            Synthetic demo records only. Scanned instructions never activate without review.
+            <span>Pre-alpha</span>
+            DoseHearth keeps records and reminders. It does not give medical advice or check
+            interactions.
           </div>
+
+          {loadError && (
+            <p className="form-error" role="alert">
+              {loadError}
+            </p>
+          )}
+
+          {notice && (
+            <div className="notice" role="status">
+              <span>{notice}</span>
+              <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">
+                ✕
+              </button>
+            </div>
+          )}
 
           <section className="profile-strip" aria-label="Filter by profile">
             <button
-              className={`profile-filter everyone ${selectedProfile === "Everyone" ? "selected" : ""}`}
-              onClick={() => setSelectedProfile("Everyone")}
+              className={`profile-filter everyone ${
+                selectedProfile === "everyone" ? "selected" : ""
+              }`}
+              onClick={() => setSelectedProfile("everyone")}
               type="button"
             >
               <span className="stacked-avatars" aria-hidden="true">
-                {profiles.slice(0, 3).map((profile) => <ProfileAvatar profile={profile} small key={profile.name} />)}
+                {data.profiles.slice(0, 3).map((profile) => (
+                  <Avatar key={profile.id} name={profile.display_name} id={profile.id} small />
+                ))}
               </span>
-              <span><strong>Everyone</strong><small>Household</small></span>
+              <span>
+                <strong>Everyone</strong>
+                <small>Household</small>
+              </span>
             </button>
-            {profiles.map((profile) => (
+            {data.profiles.map((profile) => (
               <button
-                className={`profile-filter ${selectedProfile === profile.name ? "selected" : ""}`}
-                key={profile.name}
-                onClick={() => setSelectedProfile(profile.name)}
+                className={`profile-filter ${selectedProfile === profile.id ? "selected" : ""}`}
+                key={profile.id}
+                onClick={() => setSelectedProfile(profile.id)}
                 type="button"
               >
-                <ProfileAvatar profile={profile} />
-                <span><strong>{profile.name}</strong><small>{profile.role}</small></span>
+                <Avatar name={profile.display_name} id={profile.id} />
+                <span>
+                  <strong>{profile.display_name}</strong>
+                  <small>{profile.profile_type.replace("_", " ")}</small>
+                </span>
               </button>
             ))}
-            <button className="add-profile" type="button" aria-label="Add profile">＋</button>
+            {canManage && (
+              <button
+                className="add-profile"
+                type="button"
+                aria-label="Add profile"
+                onClick={() => setDialog("profile")}
+              >
+                ＋
+              </button>
+            )}
           </section>
 
           <section className="metric-grid" aria-label="Household status">
             <article className="metric-card">
               <div className="metric-icon violet">✓</div>
-              <div><span>Today</span><strong>5 of 7</strong><small>doses recorded</small></div>
-              <div className="metric-progress"><i className="progress-71" /></div>
+              <div>
+                <span>Today so far</span>
+                <strong>
+                  {progress.resolved} of {progress.total}
+                </strong>
+                <small>doses recorded</small>
+              </div>
             </article>
             <article className="metric-card">
               <div className="metric-icon orange">!</div>
-              <div><span>Needs attention</span><strong>2</strong><small>unresolved items</small></div>
-              <button type="button">Review</button>
+              <div>
+                <span>Needs attention</span>
+                <strong>{attention.length}</strong>
+                <small>{pluralize(attention.length, "unresolved dose")}</small>
+              </div>
             </article>
             <article className="metric-card">
               <div className="metric-icon mint">▣</div>
-              <div><span>Inventory</span><strong>1 low</strong><small>next run-out in 6 days</small></div>
-              <button type="button">View stock</button>
+              <div>
+                <span>Inventory</span>
+                <strong>{lowCount === 0 ? "OK" : `${lowCount} low`}</strong>
+                <small>{pluralize(data.medications.length, "medication")} tracked</small>
+              </div>
+              <button type="button" onClick={() => setDialog("stock")}>
+                Add stock
+              </button>
             </article>
             <article className="metric-card">
               <div className="metric-icon blue">▤</div>
-              <div><span>Review queue</span><strong>3 fields</strong><small>across 2 documents</small></div>
-              <button type="button">Open review</button>
+              <div>
+                <span>Scheduled</span>
+                <strong>{data.schedule.length}</strong>
+                <small>doses in the next day</small>
+              </div>
+              {canManage && (
+                <button type="button" onClick={() => setDialog("regimen")}>
+                  New regimen
+                </button>
+              )}
             </article>
           </section>
 
           <div className="dashboard-grid">
             <section className="panel schedule-panel">
               <div className="panel-heading">
-                <div><p className="eyebrow">Next 24 hours</p><h2>Upcoming schedule</h2></div>
-                <button type="button">View all</button>
+                <div>
+                  <p className="eyebrow">Next 24 hours</p>
+                  <h2>Schedule</h2>
+                </div>
+                {canManage && data.medications.length > 0 && data.profiles.length > 0 && (
+                  <button type="button" onClick={() => setDialog("regimen")}>
+                    New regimen
+                  </button>
+                )}
               </div>
-              <div className="timeline">
-                <div className="timeline-row done">
-                  <time>08:00</time><span className="timeline-dot">✓</span>
-                  <div><strong>Example tablet</strong><small>Amma · 1 tablet · recorded at 08:03</small></div>
-                  <span className="row-state">Taken</span>
+
+              {visibleSchedule.length === 0 ? (
+                <EmptySchedule
+                  canManage={canManage}
+                  hasMedications={data.medications.length > 0}
+                  onAddMedication={() => setDialog("medication")}
+                  onAddRegimen={() => setDialog("regimen")}
+                />
+              ) : (
+                <div className="timeline">
+                  {visibleSchedule.map((dose) => (
+                    <div
+                      key={dose.occurrence_id}
+                      className={`timeline-row ${dose.status === "taken" ? "done" : ""} ${
+                        dose.status === "due" || dose.status === "overdue" ? "active" : ""
+                      }`}
+                    >
+                      <time dateTime={dose.scheduled_at}>
+                        {formatTime(dose.scheduled_at, dose.timezone)}
+                      </time>
+                      <span className="timeline-dot">{dose.status === "taken" ? "✓" : ""}</span>
+                      <div>
+                        <strong>{dose.medication_wording}</strong>
+                        <small>
+                          {dose.profile_name} · {dose.dose_quantity} {dose.dose_unit}
+                          {dose.recorded_at
+                            ? ` · recorded ${formatTime(dose.recorded_at, dose.timezone)}`
+                            : ""}
+                        </small>
+                      </div>
+                      {isResolved(dose.status) ? (
+                        <span className="row-state">{doseStatusLabel(dose.status)}</span>
+                      ) : (
+                        <span className="row-actions">
+                          <button
+                            className="primary-button small"
+                            type="button"
+                            onClick={() => void logDose(dose, "taken")}
+                          >
+                            Taken
+                          </button>
+                          <button type="button" onClick={() => void logDose(dose, "skipped")}>
+                            Skip
+                          </button>
+                        </span>
+                      )}
+                    </div>
+                  ))}
                 </div>
-                <div className="timeline-row active">
-                  <time>20:00</time><span className="timeline-dot" />
-                  <div><strong>Example tablet</strong><small>Amma · 1 tablet</small></div>
-                  <span className="row-state">In 2h</span>
-                </div>
-                <div className="timeline-row">
-                  <time>21:30</time><span className="timeline-dot" />
-                  <div><strong>Example supplement</strong><small>Varun · 1 capsule</small></div>
-                  <span className="row-state">In 3h 30m</span>
-                </div>
-                <div className="timeline-row">
-                  <time>Meal</time><span className="timeline-dot" />
-                  <div><strong>Example liquid</strong><small>Achan · 5 mL · after breakfast</small></div>
-                  <span className="row-state">Tomorrow</span>
-                </div>
-              </div>
+              )}
             </section>
 
             <section className="panel attention-panel">
               <div className="panel-heading">
-                <div><p className="eyebrow">Action required</p><h2>Attention</h2></div>
-                <span className="attention-count">2</span>
+                <div>
+                  <p className="eyebrow">Action required</p>
+                  <h2>Attention</h2>
+                </div>
+                {attention.length > 0 && (
+                  <span className="attention-count">{attention.length}</span>
+                )}
               </div>
-              <article className="attention-card urgent">
-                <div className="attention-symbol">!</div>
-                <div><strong>Dose still unresolved</strong><p>Amma · Example tablet · due 45 minutes ago</p><small>The member was re-alerted. Manager escalation is pending.</small></div>
-                <button type="button">Resolve</button>
-              </article>
-              <article className="attention-card">
-                <div className="attention-symbol">▤</div>
-                <div><strong>Prescription needs review</strong><p>3 uncertain fields in a scanned document</p><small>Nothing has been added to the active schedule.</small></div>
-                <button type="button">Review fields</button>
-              </article>
+
+              {attention.length === 0 ? (
+                <p className="empty-state">Nothing is waiting on a decision.</p>
+              ) : (
+                attention.map((dose) => (
+                  <article
+                    key={dose.occurrence_id}
+                    className={`attention-card ${dose.status === "overdue" ? "urgent" : ""}`}
+                  >
+                    <div className="attention-symbol">!</div>
+                    <div>
+                      <strong>{dose.status === "overdue" ? "Dose overdue" : "Dose due now"}</strong>
+                      <p>
+                        {dose.profile_name} · {dose.medication_wording}
+                      </p>
+                      <small>Scheduled for {formatTime(dose.scheduled_at, dose.timezone)}.</small>
+                    </div>
+                    <button type="button" onClick={() => void logDose(dose, "taken")}>
+                      Taken
+                    </button>
+                  </article>
+                ))
+              )}
             </section>
           </div>
 
           <section className="panel medication-panel">
             <div className="panel-heading">
-              <div><p className="eyebrow">Recorded stock</p><h2>Medication inventory</h2></div>
-              <button className="primary-button" type="button">＋ Add stock</button>
+              <div>
+                <p className="eyebrow">Recorded stock</p>
+                <h2>Medication inventory</h2>
+              </div>
+              <div className="panel-actions">
+                {canManage && (
+                  <button type="button" onClick={() => setDialog("medication")}>
+                    ＋ Medication
+                  </button>
+                )}
+                {data.medications.length > 0 && (
+                  <button
+                    className="primary-button"
+                    type="button"
+                    onClick={() => setDialog("stock")}
+                  >
+                    ＋ Add stock
+                  </button>
+                )}
+              </div>
             </div>
+
             <div className="table-wrap">
-              <table>
-                <thead><tr><th>Medication</th><th>Profile</th><th>Schedule</th><th>Remaining</th><th>Forecast</th><th>Next</th></tr></thead>
-                <tbody>
-                  {visibleMedicines.map((medicine) => (
-                    <tr key={medicine.name}>
-                      <td><strong>{medicine.name}</strong><small>{medicine.detail}</small></td>
-                      <td>{medicine.profile}</td>
-                      <td>{medicine.schedule}</td>
-                      <td>{medicine.remaining}</td>
-                      <td><StatusPill days={medicine.daysRemaining} /></td>
-                      <td>{medicine.next}</td>
+              {data.medications.length === 0 ? (
+                <p className="empty-state">
+                  No medications recorded yet.
+                  {canManage && " Add one to start tracking stock and schedules."}
+                </p>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Medication</th>
+                      <th>In stock</th>
+                      <th>Daily use</th>
+                      <th>Forecast</th>
+                      <th>Run-out</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-              {visibleMedicines.length === 0 && <p className="empty-state">No demo medicines for this profile.</p>}
+                  </thead>
+                  <tbody>
+                    {data.medications.map((medication) => {
+                      const forecast = data.forecasts[medication.id];
+                      const stock = stockByMedication.get(medication.id);
+                      const days = forecast?.days_remaining
+                        ? Number.parseFloat(forecast.days_remaining)
+                        : null;
+                      return (
+                        <tr key={medication.id}>
+                          <td>
+                            <strong>{medication.exact_wording}</strong>
+                            {medication.dose_form && <small>{medication.dose_form}</small>}
+                          </td>
+                          <td>{stock ? `${stock.quantity} ${stock.unit}` : "None recorded"}</td>
+                          <td>
+                            {forecast ? `${forecast.projected_daily_use} ${forecast.unit}` : "—"}
+                          </td>
+                          <td>
+                            <StatusPill days={days} />
+                          </td>
+                          <td>
+                            {forecast?.projected_runout_at
+                              ? new Date(forecast.projected_runout_at).toLocaleDateString()
+                              : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </div>
+            <p className="disclaimer">
+              Forecasts come from recorded stock and the schedules entered here. They are not
+              medical advice.
+            </p>
           </section>
         </section>
       </main>
+
+      {dialog === "profile" && (
+        <AddProfileDialog
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            void load();
+          }}
+        />
+      )}
+      {dialog === "medication" && (
+        <AddMedicationDialog
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            void load();
+          }}
+        />
+      )}
+      {dialog === "stock" && (
+        <AddStockDialog
+          medications={data.medications}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            void load();
+          }}
+        />
+      )}
+      {dialog === "regimen" && (
+        <AddRegimenDialog
+          profiles={data.profiles}
+          medications={data.medications}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            void load();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function EmptySchedule({
+  canManage,
+  hasMedications,
+  onAddMedication,
+  onAddRegimen,
+}: {
+  canManage: boolean;
+  hasMedications: boolean;
+  onAddMedication: () => void;
+  onAddRegimen: () => void;
+}) {
+  if (!canManage) {
+    return <p className="empty-state">Nothing scheduled in the next 24 hours.</p>;
+  }
+  return (
+    <div className="empty-state">
+      <p>Nothing scheduled in the next 24 hours.</p>
+      {hasMedications ? (
+        <button className="primary-button" type="button" onClick={onAddRegimen}>
+          Create a regimen
+        </button>
+      ) : (
+        <button className="primary-button" type="button" onClick={onAddMedication}>
+          Add your first medication
+        </button>
+      )}
     </div>
   );
 }

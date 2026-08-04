@@ -2,6 +2,13 @@
 .env
 *.pem
 *.key
+*.jks
+*.keystore
+*.p12
+*.p8
+*.pfx
+*.mobileprovision
+**/key.properties
 
 # Python
 __pycache__/
@@ -40,3 +47,4 @@ backups/
 models/
 *.db
 *.sqlite
+.venv/

@@ -128,7 +128,7 @@ function Initialize-Environment {
 
 function Invoke-Doctor {
     Assert-Runtime
-    foreach ($RelativePath in @("compose.yaml", ".env", "db\schema.sql", "deploy\Caddyfile")) {
+    foreach ($RelativePath in @("compose.yaml", ".env", "deploy\Caddyfile")) {
         if (-not (Test-Path (Join-Path $HomePath $RelativePath))) {
             Fail "$RelativePath is missing from $HomePath; run setup first"
         }
