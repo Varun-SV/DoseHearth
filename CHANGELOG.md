@@ -26,8 +26,20 @@ The format follows the principles of Keep a Changelog, and future release versio
 - The portable Docker Compose bundles are now published as release assets instead of expiring
   after fourteen days as pull-request artifacts.
 
+- Household membership: invite people with a role, optionally time-limited, and list, disable, or
+  re-enable them. The household's last active manager cannot be disabled.
+- Password lifecycle: change your own, and a manager can reset someone else's. A password set by
+  someone else grants a sign-in and nothing else until its holder replaces it.
+- Session management: list active sessions, revoke one, or revoke every other.
+- A read surface for the audit log, restricted to managers and scoped to their household.
+- Sign-in throttling per login name and per client address, counted in the database so a restart
+  cannot reset an attacker's budget.
+
 ### Changed
 
+- The server migrates its own schema with Alembic on boot instead of calling `create_all`, so an
+  existing installation can be upgraded without losing its medication history.
+- Changing or resetting a password revokes every other session for that account.
 - Publishing a release rebuilds and redeploys the documentation site, so the Downloads page
   follows a version upgrade without anyone editing a file.
 - The server defines and creates its own schema, replacing the separately maintained
