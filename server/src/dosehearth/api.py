@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from dosehearth import __version__
-from dosehearth.db import create_all
+from dosehearth.migrate import ensure_current
 from dosehearth.routers import auth, doses, household, inventory, regimens, schedule
 
 
@@ -46,11 +46,11 @@ def _web_root() -> str | None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    # A household server is expected to look after itself; creating the schema
-    # on first boot is what makes the single-household SQLite profile
-    # installable without a migration step.
-    if os.getenv("DOSEHEARTH_AUTO_CREATE_SCHEMA", "true").lower() != "false":
-        create_all()
+    # A household server has no database administrator, so it migrates itself
+    # on boot. Set DOSEHEARTH_AUTO_MIGRATE=false where an operator runs
+    # `alembic upgrade head` as a separate, supervised deployment step.
+    if os.getenv("DOSEHEARTH_AUTO_MIGRATE", "true").lower() != "false":
+        ensure_current()
     yield
 
 

@@ -8,6 +8,7 @@ version = "0.1.0-dev.0"
 description = "Self-hosted DoseHearth API and deterministic medication domain engine"
 requires-python = ">=3.12"
 dependencies = [
+  "alembic==1.19.0",
   "fastapi==0.141.1",
   "pydantic==2.13.4",
   "sqlalchemy==2.0.44",
@@ -34,6 +35,11 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# Migrations are data files, not modules, so they need naming explicitly or the
+# wheel and the container image ship a server that cannot create its schema.
+dosehearth = ["migrations/env.py", "migrations/script.py.mako", "migrations/versions/*.py"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

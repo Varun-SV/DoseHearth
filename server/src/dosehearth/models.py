@@ -69,6 +69,12 @@ class Account(Base):
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     display_name: Mapped[str] = mapped_column(Text, nullable=False)
     disabled_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    # Set when a manager creates or resets an account. The holder can sign in
+    # but may do nothing else until they choose their own password, so a
+    # manager-chosen secret is never a lasting credential.
+    password_reset_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
     memberships: Mapped[list[Membership]] = relationship(
@@ -129,11 +135,37 @@ class AuthSession(Base):
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    # Shown when listing sessions, so someone can recognise which device to
+    # revoke. Client-supplied and untrusted; treated as a display label only.
+    client_label: Mapped[str | None] = mapped_column(String(120))
+    last_used_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
     def is_usable(self, at: datetime | None = None) -> bool:
         moment = at or _now()
         return self.revoked_at is None and self.expires_at > moment
+
+
+class LoginAttempt(Base):
+    """A durable record of sign-in attempts, used to throttle brute force.
+
+    Kept in the database rather than in process memory so that a restart, or a
+    second worker, cannot reset an attacker's budget.
+    """
+
+    __tablename__ = "login_attempts"
+    __table_args__ = (
+        Index("login_attempts_login_name_idx", "login_name", "occurred_at"),
+        Index("login_attempts_client_ip_idx", "client_ip", "occurred_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    # Stored lowercased so casing cannot be used to sidestep the limit. This is
+    # the name as submitted, which may not correspond to a real account.
+    login_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    client_ip: Mapped[str | None] = mapped_column(String(64))
+    successful: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
 
 class Profile(Base):

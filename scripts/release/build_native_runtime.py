@@ -46,6 +46,7 @@ def pyinstaller_command(
         str(REPO_ROOT / "server" / "src"),
     ]
     if web_dist is not None:
+        migrations = REPO_ROOT / "server" / "src" / "dosehearth" / "migrations"
         command.extend(
             [
                 "--collect-all",
@@ -54,6 +55,11 @@ def pyinstaller_command(
                 "dosehearth.api",
                 "--add-data",
                 _data_argument(web_dist, "dosehearth_web"),
+                # Migration scripts are loaded from disk by Alembic rather than
+                # imported, so PyInstaller cannot discover them and the packaged
+                # server would start with no way to create its schema.
+                "--add-data",
+                _data_argument(migrations, "dosehearth/migrations"),
             ]
         )
     if icon is not None and icon.is_file():
