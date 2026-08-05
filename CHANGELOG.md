@@ -21,9 +21,15 @@ The format follows the principles of Keep a Changelog, and future release versio
   interval.
 - Web setup wizard, sign-in, and a dashboard driven entirely by server data, including dose
   logging and dialogs for profiles, medicines, stock, and regimens.
+- A Downloads page on the documentation site, generated from the latest published release and
+  grouped by platform, with checksum verification instructions.
+- The portable Docker Compose bundles are now published as release assets instead of expiring
+  after fourteen days as pull-request artifacts.
 
 ### Changed
 
+- Publishing a release rebuilds and redeploys the documentation site, so the Downloads page
+  follows a version upgrade without anyone editing a file.
 - The server defines and creates its own schema, replacing the separately maintained
   `db/schema.sql` that had drifted from the application and would have half-applied under Compose.
 - Inventory forecasts derive projected daily use from the household's own active regimens instead

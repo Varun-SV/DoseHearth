@@ -15,6 +15,11 @@
     "DoseHearth-Server-{version}-linux-arm64-UNSIGNED-*.deb",
     "DoseHearth-Server-{version}-linux-arm64-UNSIGNED-*.rpm",
     "DoseHearth-Server-{version}-linux-arm64-UNSIGNED.tar.gz",
+    "dosehearth-setup-{version}-linux-x86_64.tar.gz",
+    "dosehearth-setup-{version}-linux-aarch64.tar.gz",
+    "dosehearth-setup-{version}-macos-x86_64.tar.gz",
+    "dosehearth-setup-{version}-macos-arm64.tar.gz",
+    "dosehearth-setup-{version}-windows-x86_64.zip",
     "EARLY-RELEASE-NOTICE.md"
   ]
 }

@@ -40,6 +40,7 @@ theme:
 
 nav:
   - Home: index.md
+  - Downloads: downloads.md
   - Start here:
       - Getting started: getting-started.md
       - Installation: installation.md

@@ -6,7 +6,7 @@
     <h1 id="dh-hero-title">Medication care for everyone <em>under your roof.</em></h1>
     <p class="dh-hero__lead">DoseHearth is being built as one calm, household-controlled place for prescriptions, reminders, medicine stock, records, and the people who help care happen.</p>
     <div class="dh-hero__actions">
-      <a class="dh-button dh-button--primary" href="#care-circle">Meet DoseHearth</a>
+      <a class="dh-button dh-button--primary" href="downloads/">Download DoseHearth</a>
       <a class="dh-button dh-button--quiet" href="getting-started/">See the project status</a>
     </div>
     <ul class="dh-proof-list" aria-label="Product principles">
