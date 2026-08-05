@@ -322,11 +322,43 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  docker-bundles:
+    name: Docker Compose bundles
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Apply coordinated product version
+        run: >-
+          python scripts/release/versioning.py apply
+          --version "${{ needs.prepare.outputs.version }}"
+          --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Build the portable Docker Compose bundles
+        run: >-
+          python scripts/build_setup_bundle.py --all
+          --version "${{ needs.prepare.outputs.version }}"
+      - name: Drop the per-file checksum sidecars
+        # The release carries one SHA256SUMS covering every asset, so the
+        # per-bundle .sha256 files would only duplicate it on the download page.
+        run: rm -f dist/setup/*.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-docker-bundles
+          path: dist/setup/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: needs.prepare.outputs.release_enabled == 'true'
     needs:
       - prepare
       - native-server
+      - docker-bundles
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

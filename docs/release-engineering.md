@@ -54,6 +54,53 @@ Windows and Apple credential groups are optional only while they are wholly abse
   means a secret was renamed or dropped rather than deliberately omitted.
 - Once a group is fully configured, its signing becomes mandatory.
 
+## Cutting a release
+
+The release is driven entirely by the `VERSION` file. Nothing else needs to be
+touched, and no tag is created by hand.
+
+1. Open a pull request that changes `VERSION` to the version you intend to ship,
+   for example `0.1.0-alpha.1`.
+2. Merge it. Pushing `VERSION` to `main` starts the `Coordinated product release`
+   workflow.
+3. The workflow validates the version, creates a private draft release, builds
+   every required asset, verifies the complete asset matrix, and only then
+   publishes the release.
+4. Publishing triggers a documentation rebuild, which regenerates
+   [Downloads](downloads.md) from the new release and redeploys the site.
+
+A development version — any prerelease identifier containing `dev`, such as the
+current `0.1.0-dev.0` — classifies as `release_enabled=false`. The workflow runs
+its checks and stops without creating a tag, release, or asset. That is what
+keeps day-to-day merges from publishing anything.
+
+### What a release contains
+
+| Group | Assets |
+| --- | --- |
+| Windows | MSI and portable ZIP, x64 and ARM64 |
+| macOS | PKG and portable ZIP, Intel and Apple silicon |
+| Linux | DEB, RPM, and TAR.GZ, x64 and ARM64 |
+| Docker Compose | Portable source bundles for Linux, macOS, and Windows |
+| Verification | `SHA256SUMS`, an SPDX SBOM, and an in-toto provenance statement |
+
+`packaging/release/asset-policy.json` is the executable definition of that list.
+The publish job refuses to release unless every pattern matches exactly one
+non-empty asset, so a platform that silently failed to build blocks the release
+rather than shipping a partial one.
+
+### The Downloads page
+
+`scripts/release/build_downloads_page.py` regenerates `docs/downloads.md` from
+the latest published release each time the documentation is built. A committed
+placeholder keeps `mkdocs build --strict` working before the first release, and
+an unreachable API falls back to that placeholder rather than failing the build.
+
+While the repository is private, GitHub serves release assets only to signed-in
+accounts with access, and the generated page says so. The note disappears on its
+own when the repository becomes public, because the script reads the
+repository's visibility rather than a hardcoded setting.
+
 ## Lifecycle evidence
 
 Each native runner first executes the packaged server's `doctor` command and health endpoint. Release jobs then install the native service package, verify health, restart the service, uninstall it, and assert that the data probe remains. Windows and macOS tests execute on their matching native CPU runners; Linux runs on native x64 and ARM64 runners.

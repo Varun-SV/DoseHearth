@@ -15,7 +15,7 @@ DoseHearth has not published an end-user release. The build pipeline described h
 | Linux DEB, RPM, or TAR.GZ | x64, ARM64 | No |
 | Docker Compose | x64, ARM64 | Yes; optional operator route |
 
-Only assets attached to a published, versioned [GitHub Release](https://github.com/Varun-SV/DoseHearth/releases) are official downloads. Expiring Actions artifacts and developer bundles are not installers.
+The [Downloads](downloads.md) page lists the assets from the most recent published release, grouped by platform, and is regenerated whenever a release is published. Only assets attached to a published, versioned [GitHub Release](https://github.com/Varun-SV/DoseHearth/releases) are official downloads. Expiring Actions artifacts and developer bundles are not installers.
 
 ## What the native installer does
 
