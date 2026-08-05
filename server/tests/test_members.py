@@ -1,0 +1,383 @@
+"""Household membership, the password lifecycle, sessions, and the audit log."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from dosehearth import db
+from dosehearth.models import Account, AuthSession, Membership
+
+STRONG = "a-sufficiently-long-password"
+ANOTHER = "another-sufficiently-long-one"
+
+
+def _invite(
+    client: TestClient,
+    manager: dict[str, str],
+    login_name: str = "amma",
+    role: str = "member",
+    **extra: object,
+):
+    body: dict[str, object] = {
+        "login_name": login_name,
+        "display_name": login_name.title(),
+        "role": role,
+        "initial_password": STRONG,
+    }
+    body.update(extra)
+    return client.post("/api/v1/members", headers=manager, json=body)
+
+
+def _sign_in(client: TestClient, login_name: str, password: str):
+    return client.post(
+        "/api/v1/auth/login", json={"login_name": login_name, "password": password}
+    )
+
+
+def _headers(response) -> dict[str, str]:
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+class TestInviting:
+    def test_a_manager_can_add_a_member(self, client: TestClient, manager: dict[str, str]) -> None:
+        response = _invite(client, manager)
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["role"] == "member"
+        assert body["password_reset_required"] is True
+
+    def test_the_new_member_can_sign_in(self, client: TestClient, manager: dict[str, str]) -> None:
+        _invite(client, manager)
+        assert _sign_in(client, "amma", STRONG).status_code == 200
+
+    def test_a_duplicate_login_name_is_refused(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        assert _invite(client, manager).status_code == 409
+
+    def test_a_non_manager_cannot_invite(self, client: TestClient, manager: dict[str, str]) -> None:
+        _invite(client, manager)
+        session = _sign_in(client, "amma", STRONG)
+        member = _headers(session)
+        client.post(
+            "/api/v1/auth/password",
+            headers=member,
+            json={"current_password": STRONG, "new_password": ANOTHER},
+        )
+        member = _headers(_sign_in(client, "amma", ANOTHER))
+        assert _invite(client, member, login_name="someone").status_code == 403
+
+    def test_a_lapsed_expiry_is_refused(self, client: TestClient, manager: dict[str, str]) -> None:
+        past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        assert _invite(client, manager, role="caregiver", expires_at=past).status_code == 422
+
+    def test_a_caregiver_grant_can_be_time_limited(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        future = (datetime.now(UTC) + timedelta(days=7)).isoformat()
+        response = _invite(client, manager, role="caregiver", expires_at=future)
+        assert response.status_code == 201
+        assert response.json()["expires_at"] is not None
+
+    def test_members_are_listed(self, client: TestClient, manager: dict[str, str]) -> None:
+        _invite(client, manager)
+        listed = client.get("/api/v1/members", headers=manager).json()
+        assert {item["login_name"] for item in listed} == {"manager", "amma"}
+
+
+class TestHandoverPassword:
+    """A password a manager chose is a handover secret, not a credential."""
+
+    def test_it_cannot_reach_household_data(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        member = _headers(_sign_in(client, "amma", STRONG))
+
+        blocked = client.get("/api/v1/profiles", headers=member)
+        assert blocked.status_code == 403
+        assert blocked.headers.get("X-DoseHearth-Password-Reset-Required") == "true"
+
+    def test_the_holder_can_still_see_who_they_are(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        member = _headers(_sign_in(client, "amma", STRONG))
+        me = client.get("/api/v1/auth/me", headers=member)
+        assert me.status_code == 200
+        assert me.json()["password_reset_required"] is True
+
+    def test_replacing_it_restores_access(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        member = _headers(_sign_in(client, "amma", STRONG))
+
+        changed = client.post(
+            "/api/v1/auth/password",
+            headers=member,
+            json={"current_password": STRONG, "new_password": ANOTHER},
+        )
+        assert changed.status_code == 204
+        assert client.get("/api/v1/profiles", headers=member).status_code == 200
+
+    def test_the_old_password_stops_working(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        member = _headers(_sign_in(client, "amma", STRONG))
+        client.post(
+            "/api/v1/auth/password",
+            headers=member,
+            json={"current_password": STRONG, "new_password": ANOTHER},
+        )
+        assert _sign_in(client, "amma", STRONG).status_code == 401
+        assert _sign_in(client, "amma", ANOTHER).status_code == 200
+
+
+class TestPasswordChange:
+    def test_the_current_password_must_be_correct(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        response = client.post(
+            "/api/v1/auth/password",
+            headers=manager,
+            json={"current_password": "not-it-at-all", "new_password": ANOTHER},
+        )
+        assert response.status_code == 403
+
+    def test_the_new_password_must_differ(
+        self, client: TestClient, manager: dict[str, str], manager_password: str
+    ) -> None:
+        response = client.post(
+            "/api/v1/auth/password",
+            headers=manager,
+            json={"current_password": manager_password, "new_password": manager_password},
+        )
+        assert response.status_code == 422
+
+    def test_a_short_password_is_refused(
+        self, client: TestClient, manager: dict[str, str], manager_password: str
+    ) -> None:
+        response = client.post(
+            "/api/v1/auth/password",
+            headers=manager,
+            json={"current_password": manager_password, "new_password": "short"},
+        )
+        assert response.status_code == 422
+
+    def test_changing_it_ends_other_sessions(
+        self, client: TestClient, manager: dict[str, str], manager_password: str
+    ) -> None:
+        """A token taken earlier must not outlive the password it came from."""
+
+        other = _headers(_sign_in(client, "manager", manager_password))
+        assert client.get("/api/v1/auth/me", headers=other).status_code == 200
+
+        client.post(
+            "/api/v1/auth/password",
+            headers=manager,
+            json={"current_password": manager_password, "new_password": ANOTHER},
+        )
+        assert client.get("/api/v1/auth/me", headers=other).status_code == 401
+        # The session that made the change keeps working.
+        assert client.get("/api/v1/auth/me", headers=manager).status_code == 200
+
+
+class TestManagerRecovery:
+    def test_a_manager_can_reset_a_locked_out_member(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        account_id = _invite(client, manager).json()["account_id"]
+        member = _headers(_sign_in(client, "amma", STRONG))
+        client.post(
+            "/api/v1/auth/password",
+            headers=member,
+            json={"current_password": STRONG, "new_password": ANOTHER},
+        )
+
+        reset = client.post(
+            f"/api/v1/members/{account_id}/reset-password",
+            headers=manager,
+            json={"new_password": "a-brand-new-temporary-one"},
+        )
+        assert reset.status_code == 200
+        assert reset.json()["password_reset_required"] is True
+
+        # The reset password signs in but reaches nothing until replaced.
+        recovered = _headers(_sign_in(client, "amma", "a-brand-new-temporary-one"))
+        assert client.get("/api/v1/profiles", headers=recovered).status_code == 403
+
+    def test_a_reset_ends_the_member_existing_sessions(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        account_id = _invite(client, manager).json()["account_id"]
+        member = _headers(_sign_in(client, "amma", STRONG))
+        client.post(
+            f"/api/v1/members/{account_id}/reset-password",
+            headers=manager,
+            json={"new_password": "a-brand-new-temporary-one"},
+        )
+        assert client.get("/api/v1/auth/me", headers=member).status_code == 401
+
+
+class TestDisabling:
+    def test_disabling_ends_access_immediately(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        account_id = _invite(client, manager).json()["account_id"]
+        member = _headers(_sign_in(client, "amma", STRONG))
+
+        assert client.post(
+            f"/api/v1/members/{account_id}/disable", headers=manager
+        ).status_code == 200
+        assert client.get("/api/v1/auth/me", headers=member).status_code == 401
+        assert _sign_in(client, "amma", STRONG).status_code == 401
+
+    def test_a_disabled_member_can_be_restored(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        account_id = _invite(client, manager).json()["account_id"]
+        client.post(f"/api/v1/members/{account_id}/disable", headers=manager)
+        assert client.post(
+            f"/api/v1/members/{account_id}/enable", headers=manager
+        ).status_code == 200
+        assert _sign_in(client, "amma", STRONG).status_code == 200
+
+    def test_the_only_manager_cannot_disable_themselves(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """Otherwise a household can be locked out of its own records for good."""
+
+        with db.session_scope() as session:
+            account_id = session.scalars(select(Account.id)).one()
+
+        response = client.post(f"/api/v1/members/{account_id}/disable", headers=manager)
+        assert response.status_code == 409
+        assert "only active manager" in response.json()["detail"]
+
+    def test_a_manager_can_step_down_once_another_exists(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager, login_name="deputy", role="manager")
+        with db.session_scope() as session:
+            first = session.scalars(
+                select(Account.id).where(Account.login_name == "manager")
+            ).one()
+
+        assert client.post(f"/api/v1/members/{first}/disable", headers=manager).status_code == 200
+
+
+class TestSessions:
+    def test_sessions_are_listed_with_the_current_one_marked(
+        self, client: TestClient, manager: dict[str, str], manager_password: str
+    ) -> None:
+        client.post(
+            "/api/v1/auth/login",
+            json={
+                "login_name": "manager",
+                "password": manager_password,
+                "client_label": "Kitchen tablet",
+            },
+        )
+        listed = client.get("/api/v1/auth/sessions", headers=manager).json()
+        assert len(listed) == 2
+        assert sum(1 for item in listed if item["current"]) == 1
+        assert "Kitchen tablet" in {item["client_label"] for item in listed}
+
+    def test_revoking_others_leaves_only_this_one(
+        self, client: TestClient, manager: dict[str, str], manager_password: str
+    ) -> None:
+        other = _headers(_sign_in(client, "manager", manager_password))
+        result = client.post("/api/v1/auth/sessions/revoke-others", headers=manager)
+        assert result.json()["revoked"] == 1
+        assert client.get("/api/v1/auth/me", headers=other).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=manager).status_code == 200
+
+    def test_a_specific_session_can_be_revoked(
+        self, client: TestClient, manager: dict[str, str], manager_password: str
+    ) -> None:
+        other = _headers(_sign_in(client, "manager", manager_password))
+        listed = client.get("/api/v1/auth/sessions", headers=manager).json()
+        target = next(item["id"] for item in listed if not item["current"])
+
+        assert client.delete(
+            f"/api/v1/auth/sessions/{target}", headers=manager
+        ).status_code == 204
+        assert client.get("/api/v1/auth/me", headers=other).status_code == 401
+
+    def test_one_member_cannot_revoke_another_session(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        member = _headers(_sign_in(client, "amma", STRONG))
+        client.post(
+            "/api/v1/auth/password",
+            headers=member,
+            json={"current_password": STRONG, "new_password": ANOTHER},
+        )
+        member = _headers(_sign_in(client, "amma", ANOTHER))
+
+        with db.session_scope() as session:
+            manager_account = session.scalars(
+                select(Account.id).where(Account.login_name == "manager")
+            ).one()
+            manager_session = session.scalars(
+                select(AuthSession.id).where(AuthSession.account_id == manager_account)
+            ).first()
+
+        assert client.delete(
+            f"/api/v1/auth/sessions/{manager_session}", headers=member
+        ).status_code == 404
+
+
+class TestAuditLog:
+    def test_security_events_are_readable_by_a_manager(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        events = client.get(
+            "/api/v1/audit", headers=manager, params={"security_only": True}
+        ).json()
+        types = {item["event_type"] for item in events}
+        assert "member.created" in types
+        assert "household.created" in types
+        assert all(item["security_mandatory"] for item in events)
+
+    def test_a_non_manager_cannot_read_the_audit_log(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        _invite(client, manager)
+        member = _headers(_sign_in(client, "amma", STRONG))
+        client.post(
+            "/api/v1/auth/password",
+            headers=member,
+            json={"current_password": STRONG, "new_password": ANOTHER},
+        )
+        member = _headers(_sign_in(client, "amma", ANOTHER))
+        assert client.get("/api/v1/audit", headers=member).status_code == 403
+
+    def test_the_audit_log_paginates(self, client: TestClient, manager: dict[str, str]) -> None:
+        first = client.get("/api/v1/audit", headers=manager, params={"limit": 1}).json()
+        second = client.get(
+            "/api/v1/audit", headers=manager, params={"limit": 1, "offset": 1}
+        ).json()
+        assert len(first) == 1
+        if second:
+            assert first[0]["id"] != second[0]["id"]
+
+
+def test_a_lapsed_membership_is_reported_as_such(
+    client: TestClient, manager: dict[str, str]
+) -> None:
+    """Set up creates the manager's membership; lapse it and access ends."""
+
+    with db.session_scope() as session:
+        membership = session.scalars(select(Membership)).one()
+        membership.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    assert client.get("/api/v1/auth/me", headers=manager).status_code == 403

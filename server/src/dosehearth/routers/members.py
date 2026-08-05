@@ -1,0 +1,298 @@
+"""Household membership: who has an account, with what role, and for how long.
+
+Until this existed a household could only ever have the one account created
+during setup, which left the role model unreachable and made a forgotten
+password an unrecoverable lockout.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from dosehearth.auth import AnyPrincipal, RequireManager
+from dosehearth.db import get_db
+from dosehearth.models import Account, AuthSession, Membership
+from dosehearth.schemas import (
+    MemberCreate,
+    MemberResponse,
+    PasswordChange,
+    PasswordResetRequest,
+)
+from dosehearth.security import hash_password, verify_password
+from dosehearth.services import record_audit
+
+router = APIRouter(prefix="/api/v1", tags=["household members"])
+
+
+def _response(account: Account, membership: Membership) -> MemberResponse:
+    return MemberResponse(
+        account_id=account.id,
+        login_name=account.login_name,
+        display_name=account.display_name,
+        role=membership.role,
+        expires_at=membership.expires_at,
+        disabled_at=account.disabled_at,
+        password_reset_required=account.password_reset_required,
+        created_at=account.created_at,
+    )
+
+
+def _membership(session: Session, household_id: UUID, account_id: UUID) -> Membership:
+    membership = session.scalar(
+        select(Membership).where(
+            Membership.household_id == household_id,
+            Membership.account_id == account_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="member not found")
+    return membership
+
+
+def _count_active_managers(session: Session, household_id: UUID) -> int:
+    return int(
+        session.scalar(
+            select(func.count())
+            .select_from(Membership)
+            .join(Account, Account.id == Membership.account_id)
+            .where(
+                Membership.household_id == household_id,
+                Membership.role == "manager",
+                Account.disabled_at.is_(None),
+            )
+        )
+        or 0
+    )
+
+
+def _guard_last_manager(session: Session, household_id: UUID, membership: Membership) -> None:
+    """Refuse a change that would leave the household with no manager.
+
+    Without this a manager can lock every person out of their own medication
+    records, with no way back in short of editing the database by hand.
+    """
+
+    if membership.role != "manager":
+        return
+    if _count_active_managers(session, household_id) <= 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="this is the household's only active manager; promote someone else first",
+        )
+
+
+@router.get("/members", response_model=list[MemberResponse])
+def list_members(
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> list[MemberResponse]:
+    rows = session.execute(
+        select(Account, Membership)
+        .join(Membership, Membership.account_id == Account.id)
+        .where(Membership.household_id == principal.household_id)
+        .order_by(Account.display_name)
+    ).all()
+    return [_response(account, membership) for account, membership in rows]
+
+
+@router.post("/members", response_model=MemberResponse, status_code=status.HTTP_201_CREATED)
+def create_member(
+    payload: MemberCreate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> MemberResponse:
+    """Add a person to the household.
+
+    The starting password is handed over out of band and is marked as needing
+    replacement, so it grants a sign-in and nothing else.
+    """
+
+    login_name = payload.login_name.strip()
+    existing = session.scalar(select(Account).where(Account.login_name == login_name))
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="that login name is already taken"
+        )
+    if payload.expires_at is not None and payload.expires_at <= datetime.now(UTC):
+        raise HTTPException(status_code=422, detail="expires_at must be in the future")
+
+    account = Account(
+        login_name=login_name,
+        display_name=payload.display_name,
+        password_hash=hash_password(payload.initial_password),
+        password_reset_required=True,
+    )
+    session.add(account)
+    session.flush()
+
+    membership = Membership(
+        household_id=principal.household_id,
+        account_id=account.id,
+        role=payload.role,
+        expires_at=payload.expires_at,
+    )
+    session.add(membership)
+    session.flush()
+
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "member.created",
+        "account",
+        account.id,
+        {
+            "role": payload.role,
+            "expires_at": payload.expires_at.isoformat() if payload.expires_at else None,
+        },
+        security_mandatory=True,
+    )
+    return _response(account, membership)
+
+
+@router.post("/members/{account_id}/disable", response_model=MemberResponse)
+def disable_member(
+    account_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> MemberResponse:
+    """Revoke someone's access, keeping their recorded history intact."""
+
+    membership = _membership(session, principal.household_id, account_id)
+    account = session.get(Account, account_id)
+    assert account is not None
+
+    if account.disabled_at is None:
+        _guard_last_manager(session, principal.household_id, membership)
+        account.disabled_at = datetime.now(UTC)
+        # Disabling must end access now, not whenever the token happens to
+        # expire, so every live session for the account is revoked.
+        _revoke_all_sessions(session, account_id)
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "member.disabled",
+            "account",
+            account_id,
+            security_mandatory=True,
+        )
+    return _response(account, membership)
+
+
+@router.post("/members/{account_id}/enable", response_model=MemberResponse)
+def enable_member(
+    account_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> MemberResponse:
+    membership = _membership(session, principal.household_id, account_id)
+    account = session.get(Account, account_id)
+    assert account is not None
+
+    if account.disabled_at is not None:
+        account.disabled_at = None
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "member.enabled",
+            "account",
+            account_id,
+            security_mandatory=True,
+        )
+    return _response(account, membership)
+
+
+@router.post("/members/{account_id}/reset-password", response_model=MemberResponse)
+def reset_member_password(
+    account_id: UUID,
+    payload: PasswordResetRequest,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> MemberResponse:
+    """Set a replacement password for someone who is locked out.
+
+    This is the household's recovery path. The new password is marked as
+    needing replacement so the manager who set it cannot keep using it.
+    """
+
+    membership = _membership(session, principal.household_id, account_id)
+    account = session.get(Account, account_id)
+    assert account is not None
+
+    account.password_hash = hash_password(payload.new_password)
+    account.password_reset_required = True
+    _revoke_all_sessions(session, account_id)
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "member.password_reset",
+        "account",
+        account_id,
+        security_mandatory=True,
+    )
+    return _response(account, membership)
+
+
+@router.post("/auth/password", status_code=status.HTTP_204_NO_CONTENT)
+def change_own_password(
+    payload: PasswordChange,
+    principal: AnyPrincipal,
+    session: Session = Depends(get_db),
+) -> None:
+    """Replace your own password.
+
+    Reachable while `password_reset_required` is set, because it is the only
+    way out of that state.
+    """
+
+    account = session.get(Account, principal.account_id)
+    assert account is not None
+
+    if not verify_password(payload.current_password, account.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="the current password is incorrect"
+        )
+    if payload.new_password == payload.current_password:
+        raise HTTPException(
+            status_code=422, detail="the new password must differ from the current one"
+        )
+
+    account.password_hash = hash_password(payload.new_password)
+    account.password_reset_required = False
+    # Every other session predates the change; a stolen token must not outlive
+    # the password it was obtained with.
+    _revoke_all_sessions(session, account.id, keep=principal.session_id)
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "account.password_changed",
+        "account",
+        account.id,
+        security_mandatory=True,
+    )
+
+
+def _revoke_all_sessions(session: Session, account_id: UUID, keep: UUID | None = None) -> int:
+    records = session.scalars(
+        select(AuthSession).where(
+            AuthSession.account_id == account_id,
+            AuthSession.revoked_at.is_(None),
+        )
+    )
+    moment = datetime.now(UTC)
+    revoked = 0
+    for record in records:
+        if keep is not None and record.id == keep:
+            continue
+        record.revoked_at = moment
+        revoked += 1
+    return revoked

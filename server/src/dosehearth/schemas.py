@@ -121,6 +121,8 @@ class SetupRequest(BaseModel):
 class LoginRequest(BaseModel):
     login_name: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
+    # Shown when listing sessions so a person can tell their devices apart.
+    client_label: str | None = Field(default=None, max_length=120)
 
 
 class SessionResponse(BaseModel):
@@ -130,6 +132,7 @@ class SessionResponse(BaseModel):
     household_id: UUID
     role: str
     display_name: str
+    password_reset_required: bool = False
 
 
 class PrincipalResponse(BaseModel):
@@ -138,6 +141,7 @@ class PrincipalResponse(BaseModel):
     display_name: str
     household_id: UUID
     role: str
+    password_reset_required: bool = False
 
 
 # --------------------------------------------------------------------------
@@ -345,3 +349,67 @@ class PrnCheckResponse(BaseModel):
     permitted: bool
     next_permitted_at: datetime | None
     reason: str | None
+
+
+# --------------------------------------------------------------------------
+# Household membership and credentials
+# --------------------------------------------------------------------------
+
+MINIMUM_PASSWORD_LENGTH = 12
+
+
+class MemberCreate(BaseModel):
+    """Invite a person into the household.
+
+    The manager sets a starting password and hands it over out of band. It is
+    marked as needing replacement, so it grants a sign-in and nothing else
+    until the holder chooses their own.
+    """
+
+    login_name: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    display_name: str = Field(min_length=1, max_length=200)
+    role: Literal["manager", "member", "caregiver", "guest"]
+    initial_password: str = Field(min_length=MINIMUM_PASSWORD_LENGTH, max_length=256)
+    # Caregiver access is meant to be time-limited; the model allows it for any
+    # role so a temporary manager is expressible too.
+    expires_at: datetime | None = None
+
+
+class MemberResponse(BaseModel):
+    account_id: UUID
+    login_name: str
+    display_name: str
+    role: str
+    expires_at: datetime | None
+    disabled_at: datetime | None
+    password_reset_required: bool
+    created_at: datetime
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=MINIMUM_PASSWORD_LENGTH, max_length=256)
+
+
+class PasswordResetRequest(BaseModel):
+    new_password: str = Field(min_length=MINIMUM_PASSWORD_LENGTH, max_length=256)
+
+
+class SessionSummary(BaseModel):
+    id: UUID
+    client_label: str | None
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime
+    current: bool
+
+
+class AuditEventResponse(BaseModel):
+    id: UUID
+    actor_account_id: UUID | None
+    event_type: str
+    target_type: str | None
+    target_id: UUID | None
+    security_mandatory: bool
+    details: dict
+    occurred_at: datetime

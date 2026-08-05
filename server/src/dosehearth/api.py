@@ -17,7 +17,16 @@ from fastapi.staticfiles import StaticFiles
 
 from dosehearth import __version__
 from dosehearth.migrate import ensure_current
-from dosehearth.routers import auth, doses, household, inventory, regimens, schedule
+from dosehearth.routers import (
+    auth,
+    doses,
+    household,
+    inventory,
+    members,
+    regimens,
+    schedule,
+    sessions,
+)
 
 
 def _allowed_origins() -> list[str]:
@@ -72,6 +81,8 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(members.router)
+app.include_router(sessions.router)
 app.include_router(household.router)
 app.include_router(regimens.router)
 app.include_router(schedule.router)
