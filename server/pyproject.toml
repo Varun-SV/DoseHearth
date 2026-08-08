@@ -24,7 +24,7 @@ postgres = [
   "psycopg[binary]==3.2.10",
 ]
 packaging = [
-  "pyinstaller==6.16.0",
+  "pyinstaller==6.21.0",
 ]
 dev = [
   "httpx==0.28.1",
