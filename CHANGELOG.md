@@ -6,6 +6,17 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.3 - 2026-08-12
+
+### Fixed
+
+- Linux release lifecycle validation now checks retained private household data with the
+  required privileges instead of treating the intended `0750` data-directory permissions as
+  data loss.
+- Pull requests now exercise the real Linux native runtime, DEB/RPM packaging, service start,
+  restart, uninstall, and retained-data checks independently on x64 and ARM64 runners before
+  a release version can reach `main`.
+
 ## 0.1.2 - 2026-08-12
 
 ### Changed
