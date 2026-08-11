@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from dosehearth import throttle
 from dosehearth.auth import (
-    CurrentPrincipal,
+    AnyPrincipal,
     authenticate,
     household_exists,
     issue_session,
@@ -95,16 +96,62 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Sess
     return SessionResponse(
         access_token=token,
         expires_at=record.expires_at,
+        account_id=account.id,
         household_id=household.id,
         role="manager",
         display_name=account.display_name,
+        password_reset_required=account.password_reset_required,
     )
 
 
+def resolve_client_ip(request: Request) -> str | None:
+    """The caller's address as the proxy reports it.
+
+    Caddy sets X-Forwarded-For in the shipped configuration. A client can forge
+    the header when the server is exposed directly, which is why the
+    per-address limit is a second line of defence rather than the only one.
+    """
+
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64] or None
+    return request.client.host[:64] if request.client else None
+
+
 @router.post("/auth/login", response_model=SessionResponse)
-def login(payload: LoginRequest, session: Session = Depends(get_db)) -> SessionResponse:
-    account, membership = authenticate(session, payload.login_name, payload.password)
-    token, record = issue_session(session, account, membership)
+def login(
+    payload: LoginRequest,
+    request: Request,
+    session: Session = Depends(get_db),
+) -> SessionResponse:
+    client_ip = resolve_client_ip(request)
+    state = throttle.check(session, payload.login_name, client_ip)
+    if state.blocked:
+        seconds = int(state.retry_after.total_seconds()) if state.retry_after else 60
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many sign-in attempts; try again later",
+            headers={"Retry-After": str(max(seconds, 1))},
+        )
+
+    try:
+        account, membership = authenticate(session, payload.login_name, payload.password)
+    except HTTPException:
+        # Recorded before re-raising so a rejected attempt always counts, and
+        # committed even though the request fails. An attacker who never
+        # succeeds would otherwise never hit the prune() below either, letting
+        # rejected attempts accumulate past their retention indefinitely.
+        throttle.record(session, payload.login_name, client_ip, successful=False)
+        throttle.prune(session)
+        session.commit()
+        raise
+
+    throttle.record(session, payload.login_name, client_ip, successful=True)
+    throttle.prune(session)
+
+    token, record = issue_session(
+        session, account, membership, client_label=payload.client_label
+    )
     record_audit(
         session,
         membership.household_id,
@@ -117,14 +164,16 @@ def login(payload: LoginRequest, session: Session = Depends(get_db)) -> SessionR
     return SessionResponse(
         access_token=token,
         expires_at=record.expires_at,
+        account_id=account.id,
         household_id=membership.household_id,
         role=membership.role,
         display_name=account.display_name,
+        password_reset_required=account.password_reset_required,
     )
 
 
 @router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
-def logout(principal: CurrentPrincipal, session: Session = Depends(get_db)) -> None:
+def logout(principal: AnyPrincipal, session: Session = Depends(get_db)) -> None:
     revoke_session(session, principal.session_id)
     record_audit(
         session,
@@ -138,11 +187,15 @@ def logout(principal: CurrentPrincipal, session: Session = Depends(get_db)) -> N
 
 
 @router.get("/auth/me", response_model=PrincipalResponse)
-def whoami(principal: CurrentPrincipal) -> PrincipalResponse:
+def whoami(principal: AnyPrincipal) -> PrincipalResponse:
+    """Reachable with a password that still needs replacing, so a client can
+    discover that state and send the person to the change-password form."""
+
     return PrincipalResponse(
         account_id=principal.account_id,
         login_name=principal.account.login_name,
         display_name=principal.account.display_name,
         household_id=principal.household_id,
         role=principal.role,
+        password_reset_required=principal.must_change_password,
     )

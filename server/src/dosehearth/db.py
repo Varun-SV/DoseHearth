@@ -154,12 +154,6 @@ def configure(engine: Engine) -> None:
     _session_factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
 
 
-def create_all(engine: Engine | None = None) -> None:
-    from dosehearth import models  # noqa: F401  (registers mappers)
-
-    Base.metadata.create_all(engine or get_engine())
-
-
 @contextmanager
 def session_scope() -> Iterator[Session]:
     session = get_session_factory()()

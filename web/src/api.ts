@@ -23,9 +23,11 @@ export class ApiError extends Error {
 export type Session = {
   access_token: string;
   expires_at: string;
+  account_id: string;
   household_id: string;
   role: string;
   display_name: string;
+  password_reset_required: boolean;
 };
 
 export type Principal = {
@@ -34,6 +36,40 @@ export type Principal = {
   display_name: string;
   household_id: string;
   role: string;
+  password_reset_required: boolean;
+};
+
+export type Member = {
+  account_id: string;
+  login_name: string;
+  display_name: string;
+  role: Role;
+  expires_at: string | null;
+  disabled_at: string | null;
+  password_reset_required: boolean;
+  created_at: string;
+};
+
+export type Role = "manager" | "member" | "caregiver" | "guest";
+
+export type AuthSessionSummary = {
+  id: string;
+  client_label: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string;
+  current: boolean;
+};
+
+export type AuditEvent = {
+  id: string;
+  actor_account_id: string | null;
+  event_type: string;
+  target_type: string | null;
+  target_id: string | null;
+  security_mandatory: boolean;
+  details: Record<string, unknown>;
+  occurred_at: string;
 };
 
 export type Profile = {
@@ -150,6 +186,25 @@ function deviceId(): string {
   return existing;
 }
 
+/** A short, non-identifying description of this browser for the session list. */
+function describeClient(): string {
+  const agent = navigator.userAgent;
+  const platform =
+    /Android/i.test(agent) ? "Android"
+    : /iPhone|iPad|iPod/i.test(agent) ? "iOS"
+    : /Macintosh/i.test(agent) ? "Mac"
+    : /Windows/i.test(agent) ? "Windows"
+    : /Linux/i.test(agent) ? "Linux"
+    : "Unknown device";
+  const browser =
+    /Edg\//.test(agent) ? "Edge"
+    : /Chrome\//.test(agent) ? "Chrome"
+    : /Safari\//.test(agent) ? "Safari"
+    : /Firefox\//.test(agent) ? "Firefox"
+    : "browser";
+  return `${browser} on ${platform}`.slice(0, 120);
+}
+
 function nextSequence(): number {
   const current = Number.parseInt(localStorage.getItem(SEQUENCE_KEY) ?? "0", 10) + 1;
   localStorage.setItem(SEQUENCE_KEY, String(current));
@@ -211,8 +266,50 @@ export const api = {
   login: (login_name: string, password: string) =>
     request<Session>("/api/v1/auth/login", {
       method: "POST",
-      body: JSON.stringify({ login_name, password }),
+      // The label appears in the session list so a person can tell which
+      // device to sign out.
+      body: JSON.stringify({ login_name, password, client_label: describeClient() }),
     }),
+
+  changePassword: (current_password: string, new_password: string) =>
+    request<void>("/api/v1/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+
+  members: () => request<Member[]>("/api/v1/members"),
+
+  createMember: (payload: {
+    login_name: string;
+    display_name: string;
+    role: Role;
+    initial_password: string;
+    expires_at?: string | null;
+  }) => request<Member>("/api/v1/members", { method: "POST", body: JSON.stringify(payload) }),
+
+  setMemberEnabled: (accountId: string, enabled: boolean) =>
+    request<Member>(`/api/v1/members/${accountId}/${enabled ? "enable" : "disable"}`, {
+      method: "POST",
+    }),
+
+  resetMemberPassword: (accountId: string, new_password: string) =>
+    request<Member>(`/api/v1/members/${accountId}/reset-password`, {
+      method: "POST",
+      body: JSON.stringify({ new_password }),
+    }),
+
+  sessions: () => request<AuthSessionSummary[]>("/api/v1/auth/sessions"),
+
+  revokeSession: (sessionId: string) =>
+    request<void>(`/api/v1/auth/sessions/${sessionId}`, { method: "DELETE" }),
+
+  revokeOtherSessions: () =>
+    request<{ revoked: number }>("/api/v1/auth/sessions/revoke-others", { method: "POST" }),
+
+  audit: (securityOnly: boolean, limit = 100) =>
+    request<AuditEvent[]>(
+      `/api/v1/audit?security_only=${securityOnly ? "true" : "false"}&limit=${limit}`,
+    ),
 
   logout: () => request<void>("/api/v1/auth/logout", { method: "POST" }),
 

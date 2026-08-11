@@ -52,6 +52,10 @@ class Principal:
     def account_id(self) -> UUID:
         return self.account.id
 
+    @property
+    def must_change_password(self) -> bool:
+        return self.account.password_reset_required
+
     def has_role(self, minimum: str) -> bool:
         return ROLE_RANK.get(self.role, -1) >= ROLE_RANK[minimum]
 
@@ -81,13 +85,18 @@ def authenticate(session: Session, login_name: str, password: str) -> tuple[Acco
 
 
 def issue_session(
-    session: Session, account: Account, membership: Membership
+    session: Session,
+    account: Account,
+    membership: Membership,
+    *,
+    client_label: str | None = None,
 ) -> tuple[str, AuthSession]:
     token = generate_session_token()
     record = AuthSession(
         account_id=account.id,
         household_id=membership.household_id,
         token_hash=hash_session_token(token),
+        client_label=client_label,
         expires_at=datetime.now(UTC) + session_lifetime(),
     )
     session.add(record)
@@ -139,6 +148,7 @@ def get_principal(
             detail="household membership is no longer current",
         )
 
+    _touch(record)
     return Principal(
         account=account,
         household_id=record.household_id,
@@ -147,7 +157,42 @@ def get_principal(
     )
 
 
-CurrentPrincipal = Annotated[Principal, Depends(get_principal)]
+# Recording activity on every request would turn each read into a write. A
+# minute's resolution is enough to tell a stale session from a live one when
+# someone is deciding which device to revoke.
+_ACTIVITY_RESOLUTION = timedelta(minutes=1)
+
+
+def _touch(record: AuthSession) -> None:
+    moment = datetime.now(UTC)
+    if record.last_used_at is None or moment - record.last_used_at > _ACTIVITY_RESOLUTION:
+        record.last_used_at = moment
+
+
+def get_active_principal(
+    principal: Annotated[Principal, Depends(get_principal)],
+) -> Principal:
+    """Reject a caller who is still carrying a manager-set password.
+
+    A password chosen by someone else is a handover secret, not a credential.
+    Until the holder replaces it, the session may reach only the endpoints that
+    let them do so — otherwise a manager could read and write a member's
+    medication records through a password they set themselves.
+    """
+
+    if principal.must_change_password:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="this password was set by someone else and must be replaced before continuing",
+            headers={"X-DoseHearth-Password-Reset-Required": "true"},
+        )
+    return principal
+
+
+# The default for every endpoint. The few that exist so a person can replace
+# their own password depend on get_principal directly instead.
+CurrentPrincipal = Annotated[Principal, Depends(get_active_principal)]
+AnyPrincipal = Annotated[Principal, Depends(get_principal)]
 
 
 def require_role(minimum: str):
