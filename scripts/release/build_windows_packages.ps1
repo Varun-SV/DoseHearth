@@ -75,12 +75,18 @@ $WxsPath = Join-Path $Stage 'DoseHearth.wxs'
 $Wxs = (Get-Content $WxsPath -Raw).Replace('@@VERSION@@', $MsiVersion)
 [IO.File]::WriteAllText($WxsPath, $Wxs, [Text.UTF8Encoding]::new($false))
 
-dotnet tool install --tool-path (Join-Path $Stage '.wix') wix --version 7.0.0
+# WiX v7 requires an explicit OSMF EULA acceptance gesture. DoseHearth does
+# not accept legal terms implicitly from CI, so keep the installer builder on
+# the latest pre-OSMF major that supports this v4 authoring model.
+$WixVersion = '5.0.2'
+dotnet tool install --tool-path (Join-Path $Stage '.wix') wix --version $WixVersion
 $Wix = Join-Path $Stage '.wix/wix.exe'
-& $Wix extension add WixToolset.UI.wixext/7.0.0 --global
 $Msi = Join-Path $OutputDirectory "DoseHearth-Server-$Version-windows-$Architecture$Label.msi"
 Push-Location $Stage
 try {
+  # Keep the extension cache local to this staging directory so repeated CI
+  # builds do not depend on or mutate per-runner global state.
+  & $Wix extension add "WixToolset.UI.wixext/$WixVersion"
   & $Wix build -arch $Architecture -ext WixToolset.UI.wixext -out $Msi DoseHearth.wxs
 } finally {
   Pop-Location
