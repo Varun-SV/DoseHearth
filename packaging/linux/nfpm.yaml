@@ -18,8 +18,6 @@ contents:
     dst: /opt/dosehearth/dosehearth-server
     file_info:
       mode: 0755
-    file_info:
-      mode: 0755
   - src: packaging/native/dosehearth
     dst: /usr/bin/dosehearth
     file_info:
