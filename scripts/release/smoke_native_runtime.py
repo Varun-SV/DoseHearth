@@ -21,6 +21,38 @@ def available_port() -> int:
         return int(listener.getsockname()[1])
 
 
+def stop_server(server: subprocess.Popen[str]) -> None:
+    """Stop the smoke-test server and all PyInstaller one-file descendants."""
+    if server.poll() is not None:
+        return
+
+    if os.name == "nt":
+        # PyInstaller's one-file bootloader runs the application in a child
+        # process. Terminating only the bootloader can orphan that child, which
+        # keeps the SQLite database open and makes TemporaryDirectory cleanup
+        # fail with WinError 32. taskkill /T tears down the complete process
+        # tree while the bootloader is still alive.
+        result = subprocess.run(
+            ["taskkill", "/PID", str(server.pid), "/T", "/F"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0 and server.poll() is None:
+            server.terminate()
+    else:
+        server.terminate()
+
+    try:
+        server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait(timeout=5)
+    finally:
+        if server.stdout is not None:
+            server.stdout.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -83,12 +115,7 @@ def main() -> int:
                     time.sleep(0.5)
             raise TimeoutError("packaged server did not become healthy within 30 seconds")
         finally:
-            server.terminate()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait(timeout=5)
+            stop_server(server)
 
 
 if __name__ == "__main__":
