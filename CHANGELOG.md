@@ -1,10 +1,12 @@
 # Changelog
 
-All notable project changes will be documented here. DoseHearth has no public product release yet.
+All notable project changes will be documented here.
 
-The format follows the principles of Keep a Changelog, and future release versions will use Semantic Versioning where it fits the product lifecycle.
+The format follows the principles of Keep a Changelog, and release versions use Semantic Versioning where it fits the product lifecycle.
 
 ## Unreleased
+
+## 0.1.0 - 2026-08-11
 
 ### Added
 

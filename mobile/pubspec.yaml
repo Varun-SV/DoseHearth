@@ -1,7 +1,7 @@
 name: dosehearth_mobile
 description: Offline-first Android and iOS client for a household DoseHearth server.
 publish_to: none
-version: 0.1.0-dev.0+1
+version: 0.1.0+1
 
 environment:
   sdk: ">=3.6.0 <4.0.0"
