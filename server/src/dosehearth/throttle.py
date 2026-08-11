@@ -168,6 +168,22 @@ def record(
     )
 
 
+def mark_recovered(session: Session, login_name: str, *, now: datetime | None = None) -> None:
+    """Advance the per-name failure window as if this login just succeeded.
+
+    Used when a manager resets a locked-out member's password. Without this,
+    failures recorded before the reset keep counting until the window elapses
+    on its own, so the recovery path meant to unlock the account would itself
+    return 429 on the very first attempt with the new password. No client
+    address is recorded — a manager's own address is irrelevant to a
+    member's throttle standing, and the address-level check counts every
+    failure in its window regardless of any success, so this cannot be used
+    to reset an attacker's address budget.
+    """
+
+    record(session, login_name, None, successful=True, now=now)
+
+
 def prune(session: Session, *, now: datetime | None = None) -> None:
     moment = now or datetime.now(UTC)
     session.execute(delete(LoginAttempt).where(LoginAttempt.occurred_at < moment - RETENTION))

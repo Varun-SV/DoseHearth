@@ -23,7 +23,10 @@ const ROLE_DESCRIPTIONS: Record<Role, string> = {
   manager: "Can change medicines, schedules, and who belongs to the household.",
   member: "Can record doses and manage stock.",
   caregiver: "Can record doses. Cannot change medicines or schedules.",
-  guest: "Can see the schedule only.",
+  // Guest reads go through the same endpoints as every other role — the
+  // schedule, medications, and stock are all visible, only nothing can be
+  // changed. Describing less than that would understate what this grants.
+  guest: "Can see the schedule, medications, and stock levels. Cannot record doses or change anything.",
 };
 
 type Tab = "members" | "security" | "activity";
@@ -164,6 +167,8 @@ function Members({ currentAccountId }: { currentAccountId: string }) {
                   <td>
                     {member.disabled_at ? (
                       <span className="status-pill critical">Disabled</span>
+                    ) : member.expires_at && new Date(member.expires_at) <= new Date() ? (
+                      <span className="status-pill critical">Access expired</span>
                     ) : member.password_reset_required ? (
                       <span className="status-pill low">Must set password</span>
                     ) : (

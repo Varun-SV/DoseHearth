@@ -31,6 +31,27 @@ LOGGER = logging.getLogger("dosehearth.migrate")
 # revision, then upgraded normally, rather than replayed from an empty base.
 LEGACY_BASELINE_REVISION = "173f0a1d426b"
 
+# Every table the baseline revision creates. Used to confirm a database with
+# no alembic_version row actually has the *complete* pre-Alembic schema
+# before it is adopted at LEGACY_BASELINE_REVISION — a create_all() call
+# interrupted partway through (a crash mid-startup, on an install old enough
+# to predate this migration history) leaves some but not all of these, and
+# that database is neither a fresh install nor a legacy one safe to adopt.
+_LEGACY_BASELINE_TABLES = frozenset({
+    "accounts",
+    "households",
+    "audit_events",
+    "auth_sessions",
+    "medications",
+    "memberships",
+    "profiles",
+    "regimens",
+    "stock_lots",
+    "dose_events",
+    "inventory_transactions",
+})
+
+
 def _migrations_dir() -> Path:
     """Locate the migration scripts in a source tree or a frozen build.
 
@@ -105,15 +126,22 @@ def stamp_head(url: str | None = None) -> None:
     stamp("head", url)
 
 
-def _is_legacy_database(engine: Engine) -> bool:
-    """True for a database `create_all()` built before Alembic existed.
+def _legacy_baseline_state(engine: Engine) -> str:
+    """Classify an unversioned database (no alembic_version row).
 
-    Its tables predate the migration history, so replaying the first
-    revision against it would try to create tables that already exist.
-    Every pre-Alembic schema has this table, so its presence is enough.
+    Returns "empty" (none of the baseline tables exist — a fresh install,
+    upgrade normally from base), "legacy" (all of them exist — a database
+    `create_all()` built before Alembic existed; adopt at the baseline
+    revision), or "partial" (some but not all — an interrupted `create_all()`
+    or some other inconsistent state that neither path can safely resolve).
     """
 
-    return inspect(engine).has_table("households")
+    present = set(inspect(engine).get_table_names()) & _LEGACY_BASELINE_TABLES
+    if not present:
+        return "empty"
+    if present == _LEGACY_BASELINE_TABLES:
+        return "legacy"
+    return "partial"
 
 
 def ensure_current(engine: Engine | None = None) -> str | None:
@@ -135,13 +163,23 @@ def ensure_current(engine: Engine | None = None) -> str | None:
     # it was actually given rather than whatever DOSEHEARTH_DATABASE_URL
     # resolves to — see alembic_config()'s connection parameter.
     with target.connect() as connection:
-        if before is None and _is_legacy_database(target):
-            LOGGER.info(
-                "adopting alembic on a pre-migration database; stamping baseline revision %s",
-                LEGACY_BASELINE_REVISION,
-            )
-            stamp(LEGACY_BASELINE_REVISION, connection=connection)
-            before = LEGACY_BASELINE_REVISION
+        if before is None:
+            state = _legacy_baseline_state(target)
+            if state == "partial":
+                raise RuntimeError(
+                    "database has some but not all of the pre-Alembic tables and no "
+                    "alembic_version row; this looks like an interrupted create_all() "
+                    "and cannot be safely adopted or upgraded automatically — restore "
+                    "from backup or resolve the schema by hand"
+                )
+            if state == "legacy":
+                LOGGER.info(
+                    "adopting alembic on a pre-migration database; "
+                    "stamping baseline revision %s",
+                    LEGACY_BASELINE_REVISION,
+                )
+                stamp(LEGACY_BASELINE_REVISION, connection=connection)
+                before = LEGACY_BASELINE_REVISION
 
         LOGGER.info("migrating database schema from %s to %s", before or "empty", head)
         upgrade_to_head(connection=connection)
@@ -150,3 +188,25 @@ def ensure_current(engine: Engine | None = None) -> str | None:
     after = current_revision(target)
     LOGGER.info("database schema is now at %s", after)
     return after
+
+
+def verify_current(engine: Engine | None = None) -> str | None:
+    """Confirm the database is already at head, without migrating it.
+
+    `DOSEHEARTH_AUTO_MIGRATE=false` hands the upgrade itself to an operator's
+    supervised step, but skipping the upgrade must not also skip checking —
+    otherwise a stale or unversioned database starts serving requests that
+    fail on missing tables or columns instead of the server refusing to
+    start, the same guarantee ensure_current() makes when it runs the
+    upgrade itself.
+    """
+
+    target = engine or get_engine()
+    before = current_revision(target)
+    head = head_revision()
+    if before != head:
+        raise RuntimeError(
+            f"database schema is at {before or 'empty'}, not head ({head}), and "
+            "DOSEHEARTH_AUTO_MIGRATE is false; run migrations before starting the server"
+        )
+    return before

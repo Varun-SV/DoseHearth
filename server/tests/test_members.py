@@ -284,6 +284,27 @@ class TestManagerRecovery:
         )
         assert client.get("/api/v1/auth/me", headers=member).status_code == 401
 
+    def test_a_reset_unblocks_a_member_who_hit_the_sign_in_limit(
+        self, client: TestClient, manager: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Otherwise the recovery path a manager exists for is itself blocked
+        by the same limit it's meant to route around."""
+
+        monkeypatch.setenv("DOSEHEARTH_LOGIN_MAX_ATTEMPTS", "3")
+        account_id = _invite(client, manager).json()["account_id"]
+        for _ in range(4):
+            _sign_in(client, "amma", "definitely-wrong")
+        assert _sign_in(client, "amma", STRONG).status_code == 429
+
+        reset = client.post(
+            f"/api/v1/members/{account_id}/reset-password",
+            headers=manager,
+            json={"new_password": "a-brand-new-temporary-one"},
+        )
+        assert reset.status_code == 200
+
+        assert _sign_in(client, "amma", "a-brand-new-temporary-one").status_code == 200
+
 
 class TestDisabling:
     def test_disabling_ends_access_immediately(
@@ -382,6 +403,30 @@ class TestDisabling:
         deputy_id = _invite(
             client, manager, login_name="deputy", role="manager", expires_at=future
         ).json()["account_id"]
+
+        response = client.post(f"/api/v1/members/{deputy_id}/disable", headers=manager)
+        assert response.status_code == 200
+
+    def test_an_already_expired_manager_can_be_disabled(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """The guard exists to protect reachable manager access. A manager
+        whose own grant already lapsed isn't reachable either way, so
+        disabling them — ordinary cleanup — must not be refused as though it
+        were removing the household's last manager."""
+
+        future = (datetime.now(UTC) + timedelta(days=7)).isoformat()
+        deputy_id = UUID(
+            _invite(
+                client, manager, login_name="deputy", role="manager", expires_at=future
+            ).json()["account_id"]
+        )
+        with db.session_scope() as session:
+            session.execute(
+                Membership.__table__.update()
+                .where(Membership.account_id == deputy_id)
+                .values(expires_at=datetime.now(UTC) - timedelta(days=1))
+            )
 
         response = client.post(f"/api/v1/members/{deputy_id}/disable", headers=manager)
         assert response.status_code == 200

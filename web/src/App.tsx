@@ -137,7 +137,12 @@ export function App() {
       setData({ profiles, medications, schedule, lots, forecasts });
       setLoadError(null);
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
+      // 401: the token itself is invalid. 403 here specifically means the
+      // household membership backing it lapsed mid-session (get_principal's
+      // only source of a 403 on these read endpoints) — same outcome from
+      // this account's point of view: there's no session left to use.
+      if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+        clearToken();
         setSession(null);
         setBoot("signed-out");
         return;
@@ -172,7 +177,15 @@ export function App() {
         if (!cancelled) setBoot("ready");
       } catch (caught) {
         if (cancelled) return;
-        setBoot(caught instanceof ApiError && caught.status === 401 ? "signed-out" : "unreachable");
+        // See load()'s catch: a 403 from /auth/me here means the membership
+        // backing this token has lapsed, not that the caller lacks a role —
+        // there's no session left to recover into, same as a 401.
+        if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+          clearToken();
+          setBoot("signed-out");
+          return;
+        }
+        setBoot("unreachable");
       }
     })();
     return () => {

@@ -172,6 +172,49 @@ def test_a_pre_alembic_database_is_adopted_not_replayed(tmp_path: Path) -> None:
         engine.dispose()
 
 
+def test_a_partial_legacy_schema_fails_closed(tmp_path: Path) -> None:
+    """An interrupted create_all() on an old install could leave some but not
+    all of the pre-Alembic tables. Guessing which state it's in risks
+    silently starting against a database missing tables the code writes to;
+    refusing is the only safe option."""
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'partial.sqlite3'}"
+    engine = create_db_engine(url)
+    try:
+        Base.metadata.tables["households"].create(engine)
+        Base.metadata.tables["accounts"].create(engine)
+        assert current_revision(engine) is None
+
+        with pytest.raises(RuntimeError, match="interrupted"):
+            ensure_current(engine)
+    finally:
+        engine.dispose()
+
+
+def test_verify_current_accepts_a_database_already_at_head(tmp_path: Path) -> None:
+    url = f"sqlite+pysqlite:///{tmp_path / 'verified.sqlite3'}"
+    engine = create_db_engine(url)
+    try:
+        ensure_current(engine)
+        assert migrate.verify_current(engine) == head_revision()
+    finally:
+        engine.dispose()
+
+
+def test_verify_current_refuses_a_stale_database(tmp_path: Path) -> None:
+    """DOSEHEARTH_AUTO_MIGRATE=false must disable the upgrade, not the
+    check — otherwise a stale database starts serving requests that fail on
+    missing tables or columns instead of the server refusing to start."""
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'stale.sqlite3'}"
+    engine = create_db_engine(url)
+    try:
+        with pytest.raises(RuntimeError, match="not head"):
+            migrate.verify_current(engine)
+    finally:
+        engine.dispose()
+
+
 def test_ensure_current_migrates_the_engine_it_is_given(tmp_path: Path) -> None:
     """A caller-supplied engine must be the one that gets migrated, not
     whatever DOSEHEARTH_DATABASE_URL happens to resolve to ambiently."""

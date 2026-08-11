@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from dosehearth import __version__
-from dosehearth.migrate import ensure_current
+from dosehearth.migrate import ensure_current, verify_current
 from dosehearth.routers import (
     auth,
     doses,
@@ -57,9 +57,13 @@ def _web_root() -> str | None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A household server has no database administrator, so it migrates itself
     # on boot. Set DOSEHEARTH_AUTO_MIGRATE=false where an operator runs
-    # `alembic upgrade head` as a separate, supervised deployment step.
+    # `alembic upgrade head` as a separate, supervised deployment step —
+    # that disables the upgrade, not the check: the server still refuses to
+    # start against a stale or unversioned database either way.
     if os.getenv("DOSEHEARTH_AUTO_MIGRATE", "true").lower() != "false":
         ensure_current()
+    else:
+        verify_current()
     yield
 
 

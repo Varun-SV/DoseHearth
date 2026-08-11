@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from dosehearth import throttle
 from dosehearth.auth import AnyPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Account, AuthSession, Membership
+from dosehearth.models import Account, AuthSession, Household, Membership
 from dosehearth.routers.auth import resolve_client_ip
 from dosehearth.schemas import (
     MemberCreate,
@@ -81,6 +81,20 @@ def _count_active_managers(
     )
 
 
+def _lock_household(session: Session, household_id: UUID) -> None:
+    """Serialize concurrent manager-count decisions for one household.
+
+    Without this, two managers disabling each other at the same moment can
+    each read "two active managers" before either commits, and both
+    succeed — leaving none. The lock is released when the request's
+    transaction commits.
+    """
+
+    session.execute(
+        select(Household.id).where(Household.id == household_id).with_for_update()
+    )
+
+
 def _guard_last_manager(session: Session, household_id: UUID, membership: Membership) -> None:
     """Refuse a change that would leave the household with no manager.
 
@@ -89,6 +103,10 @@ def _guard_last_manager(session: Session, household_id: UUID, membership: Member
     """
 
     if membership.role != "manager":
+        return
+    if not membership.is_current():
+        # Already inactive — disabling it changes nothing about how many
+        # managers can actually sign in, so it isn't gated by this at all.
         return
     if _count_active_managers(session, household_id) <= 1:
         raise HTTPException(
@@ -193,6 +211,7 @@ def disable_member(
     assert account is not None
 
     if account.disabled_at is None:
+        _lock_household(session, principal.household_id)
         _guard_last_manager(session, principal.household_id, membership)
         account.disabled_at = datetime.now(UTC)
         # Disabling must end access now, not whenever the token happens to
@@ -254,6 +273,10 @@ def reset_member_password(
     account.password_hash = hash_password(payload.new_password)
     account.password_reset_required = True
     _revoke_all_sessions(session, account_id)
+    # A member who reached the sign-in throttle before asking for a reset
+    # would otherwise still be blocked on their very first attempt with the
+    # new password, until the old failures aged out on their own.
+    throttle.mark_recovered(session, account.login_name)
     record_audit(
         session,
         principal.household_id,
