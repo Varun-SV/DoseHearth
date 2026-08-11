@@ -342,8 +342,8 @@ class _ManagerCard extends StatelessWidget {
           ),
           OutlinedButton.icon(
             onPressed: null,
-            icon: Icon(Icons.call_outlined, size: 16),
-            label: Text('Call'),
+            icon: const Icon(Icons.call_outlined, size: 16),
+            label: const Text('Call'),
           ),
         ],
       ),
