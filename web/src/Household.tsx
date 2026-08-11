@@ -150,7 +150,10 @@ function Members({ currentAccountId }: { currentAccountId: string }) {
                 <tr key={member.account_id}>
                   <td>
                     <strong>{member.display_name}</strong>
-                    <small>{member.login_name}</small>
+                    <small>
+                      {member.login_name}
+                      {member.account_id === currentAccountId ? " (you)" : ""}
+                    </small>
                   </td>
                   <td>{member.role}</td>
                   <td>
@@ -169,13 +172,15 @@ function Members({ currentAccountId }: { currentAccountId: string }) {
                   </td>
                   <td>
                     <span className="row-actions">
-                      <button type="button" onClick={() => setResetting(member)}>
-                        Reset password
-                      </button>
                       {member.account_id !== currentAccountId && (
-                        <button type="button" onClick={() => void toggle(member)}>
-                          {member.disabled_at ? "Enable" : "Disable"}
-                        </button>
+                        <>
+                          <button type="button" onClick={() => setResetting(member)}>
+                            Reset password
+                          </button>
+                          <button type="button" onClick={() => void toggle(member)}>
+                            {member.disabled_at ? "Enable" : "Disable"}
+                          </button>
+                        </>
                       )}
                     </span>
                   </td>
@@ -219,6 +224,19 @@ function Members({ currentAccountId }: { currentAccountId: string }) {
   );
 }
 
+/** The end of the chosen day in the browser's own timezone.
+ *
+ * `new Date("2026-08-20")` parses a date-only string as midnight *UTC*, not
+ * local midnight, so a manager west of UTC who picks a date sees access end
+ * (and the table display) roll back to the previous day. Building the Date
+ * from its components instead uses local time, which is what "access ends on
+ * this date" means to whoever is setting it.
+ */
+function endOfLocalDay(dateOnly: string): string {
+  const [year, month, day] = dateOnly.split("-").map(Number);
+  return new Date(year, month - 1, day, 23, 59, 59, 999).toISOString();
+}
+
 /** A readable starting secret the manager reads out, not a memorable one. */
 function suggestPassword(): string {
   const bytes = new Uint8Array(9);
@@ -252,7 +270,7 @@ function InviteDialog({
         display_name: displayName.trim(),
         role,
         initial_password: password,
-        expires_at: expires ? new Date(expires).toISOString() : null,
+        expires_at: expires ? endOfLocalDay(expires) : null,
       });
       onDone(password);
     } catch (caught) {

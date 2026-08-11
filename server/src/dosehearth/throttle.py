@@ -62,11 +62,16 @@ class ThrottleState:
 
 
 def normalise(login_name: str) -> str:
-    # Matches Account.login_name comparison exactly (case-sensitive; "Admin"
-    # and "admin" are distinct accounts). Folding case here would merge two
-    # real accounts' throttle identities, letting a successful sign-in to one
-    # reset the other's failure history — see _last_success below.
-    return login_name.strip()
+    # Matches Account.login_name comparison exactly: no case-folding, no
+    # trimming. Every login_name that can actually be stored (setup and the
+    # member-invite API both restrict it to `[A-Za-z0-9._-]+`, which excludes
+    # whitespace) is already exactly what a caller must submit to match it, so
+    # any transformation here risks merging two distinct real accounts into
+    # one throttle identity — letting a successful sign-in to one reset the
+    # other's failure history. A submitted guess that fails this exact match
+    # can never be a real account either way, so nothing is lost by not
+    # normalising it.
+    return login_name
 
 
 def _failures_since(

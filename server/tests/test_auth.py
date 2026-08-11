@@ -30,6 +30,24 @@ def test_malformed_digest_fails_closed() -> None:
     assert not verify_password("anything", "")
 
 
+def test_setup_rejects_a_login_name_with_whitespace(client: TestClient) -> None:
+    """login_name is stored verbatim and compared exactly (case- and
+    whitespace-sensitive), so a padded name here could otherwise collide with
+    an invited member's identically-spelled-but-trimmed one and share its
+    sign-in throttle budget."""
+
+    response = client.post(
+        "/api/v1/setup",
+        json={
+            "household_name": "Test Household",
+            "manager_login_name": "manager ",
+            "manager_display_name": "Manager",
+            "manager_password": "correct-horse-battery",
+        },
+    )
+    assert response.status_code == 422
+
+
 def test_setup_is_single_use(client: TestClient, manager: dict[str, str]) -> None:
     second = client.post(
         "/api/v1/setup",

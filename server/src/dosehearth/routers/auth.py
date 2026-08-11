@@ -104,7 +104,7 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Sess
     )
 
 
-def _client_ip(request: Request) -> str | None:
+def resolve_client_ip(request: Request) -> str | None:
     """The caller's address as the proxy reports it.
 
     Caddy sets X-Forwarded-For in the shipped configuration. A client can forge
@@ -124,7 +124,7 @@ def login(
     request: Request,
     session: Session = Depends(get_db),
 ) -> SessionResponse:
-    client_ip = _client_ip(request)
+    client_ip = resolve_client_ip(request)
     state = throttle.check(session, payload.login_name, client_ip)
     if state.blocked:
         seconds = int(state.retry_after.total_seconds()) if state.retry_after else 60
@@ -138,8 +138,11 @@ def login(
         account, membership = authenticate(session, payload.login_name, payload.password)
     except HTTPException:
         # Recorded before re-raising so a rejected attempt always counts, and
-        # committed even though the request fails.
+        # committed even though the request fails. An attacker who never
+        # succeeds would otherwise never hit the prune() below either, letting
+        # rejected attempts accumulate past their retention indefinitely.
         throttle.record(session, payload.login_name, client_ip, successful=False)
+        throttle.prune(session)
         session.commit()
         raise
 

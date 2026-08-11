@@ -10,13 +10,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from dosehearth import throttle
 from dosehearth.auth import AnyPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Account, AuthSession, Membership
+from dosehearth.routers.auth import resolve_client_ip
 from dosehearth.schemas import (
     MemberCreate,
     MemberResponse,
@@ -54,21 +56,26 @@ def _membership(session: Session, household_id: UUID, account_id: UUID) -> Membe
     return membership
 
 
-def _count_active_managers(session: Session, household_id: UUID) -> int:
+def _count_active_managers(
+    session: Session, household_id: UUID, *, permanent_only: bool = False
+) -> int:
     # A manager grant can itself expire (the same role model that gives
     # caregivers time-limited access applies here too), and an expired one
     # authenticates no better than a disabled account.
+    conditions = [
+        Membership.household_id == household_id,
+        Membership.role == "manager",
+        Account.disabled_at.is_(None),
+        or_(Membership.expires_at.is_(None), Membership.expires_at > datetime.now(UTC)),
+    ]
+    if permanent_only:
+        conditions.append(Membership.expires_at.is_(None))
     return int(
         session.scalar(
             select(func.count())
             .select_from(Membership)
             .join(Account, Account.id == Membership.account_id)
-            .where(
-                Membership.household_id == household_id,
-                Membership.role == "manager",
-                Account.disabled_at.is_(None),
-                or_(Membership.expires_at.is_(None), Membership.expires_at > datetime.now(UTC)),
-            )
+            .where(*conditions)
         )
         or 0
     )
@@ -87,6 +94,20 @@ def _guard_last_manager(session: Session, household_id: UUID, membership: Member
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="this is the household's only active manager; promote someone else first",
+        )
+    # A time-limited manager grant is not a safety net: it lapses on its own,
+    # which would leave the household with none if this permanent manager
+    # steps down believing someone else can still sign in indefinitely.
+    if membership.expires_at is None and _count_active_managers(
+        session, household_id, permanent_only=True
+    ) <= 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "no other manager has permanent access; promote someone with a permanent "
+                "grant first, or the household could lose all manager access when a "
+                "temporary one expires"
+            ),
         )
 
 
@@ -249,6 +270,7 @@ def reset_member_password(
 def change_own_password(
     payload: PasswordChange,
     principal: AnyPrincipal,
+    request: Request,
     session: Session = Depends(get_db),
 ) -> None:
     """Replace your own password.
@@ -260,7 +282,23 @@ def change_own_password(
     account = session.get(Account, principal.account_id)
     assert account is not None
 
+    # A valid bearer token otherwise gets unlimited scrypt-backed guesses at
+    # the current password, same threat as sign-in — a stolen token could
+    # convert temporary session access into a lasting password takeover.
+    client_ip = resolve_client_ip(request)
+    state = throttle.check(session, account.login_name, client_ip)
+    if state.blocked:
+        seconds = int(state.retry_after.total_seconds()) if state.retry_after else 60
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many attempts; try again later",
+            headers={"Retry-After": str(max(seconds, 1))},
+        )
+
     if not verify_password(payload.current_password, account.password_hash):
+        throttle.record(session, account.login_name, client_ip, successful=False)
+        throttle.prune(session)
+        session.commit()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="the current password is incorrect"
         )
@@ -269,6 +307,7 @@ def change_own_password(
             status_code=422, detail="the new password must differ from the current one"
         )
 
+    throttle.record(session, account.login_name, client_ip, successful=True)
     account.password_hash = hash_password(payload.new_password)
     account.password_reset_required = False
     # Every other session predates the change; a stolen token must not outlive

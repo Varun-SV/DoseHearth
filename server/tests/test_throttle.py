@@ -198,6 +198,24 @@ def test_forwarded_header_identifies_the_client(
     assert [item.client_ip for item in recorded] == ["203.0.113.5"]
 
 
+def test_a_failed_login_prunes_old_attempts_too(
+    client: TestClient, manager: dict[str, str]
+) -> None:
+    """Pruning only ran after a success, so a server that never receives one
+    (an attacker rotating names/addresses to stay under each limit) would
+    accumulate attempt rows past the advertised retention indefinitely."""
+
+    now = datetime.now(UTC)
+    with db.session_scope() as session:
+        throttle.record(session, "long-gone", None, successful=False, now=now - timedelta(days=60))
+
+    _attempt(client, "wrong-password-here")
+
+    with db.session_scope() as session:
+        remaining = {item.login_name for item in session.scalars(select(LoginAttempt))}
+    assert "long-gone" not in remaining
+
+
 def test_old_attempts_are_pruned(client: TestClient) -> None:
     now = datetime.now(UTC)
     with db.session_scope() as session:

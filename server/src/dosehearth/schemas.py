@@ -113,7 +113,7 @@ ScheduleRule = Annotated[
 class SetupRequest(BaseModel):
     household_name: str = Field(min_length=1, max_length=200)
     default_timezone: str = Field(default="UTC", max_length=64)
-    manager_login_name: str = Field(min_length=3, max_length=64)
+    manager_login_name: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
     manager_display_name: str = Field(min_length=1, max_length=200)
     manager_password: str = Field(min_length=12, max_length=256)
 

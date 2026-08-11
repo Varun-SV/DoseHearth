@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -209,6 +210,26 @@ class TestPasswordChange:
         )
         assert response.status_code == 422
 
+    def test_repeated_wrong_current_passwords_are_throttled(
+        self, client: TestClient, manager: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stolen token would otherwise get unlimited scrypt-backed guesses
+        at the real password, same threat model as sign-in."""
+
+        monkeypatch.setenv("DOSEHEARTH_LOGIN_MAX_ATTEMPTS", "3")
+        for _ in range(3):
+            client.post(
+                "/api/v1/auth/password",
+                headers=manager,
+                json={"current_password": "not-it-at-all", "new_password": ANOTHER},
+            )
+        response = client.post(
+            "/api/v1/auth/password",
+            headers=manager,
+            json={"current_password": "not-it-at-all", "new_password": ANOTHER},
+        )
+        assert response.status_code == 429
+
     def test_changing_it_ends_other_sessions(
         self, client: TestClient, manager: dict[str, str], manager_password: str
     ) -> None:
@@ -332,6 +353,38 @@ class TestDisabling:
         response = client.post(f"/api/v1/members/{first}/disable", headers=manager)
         assert response.status_code == 409
         assert "only active manager" in response.json()["detail"]
+
+    def test_a_temporary_manager_grant_cannot_replace_the_permanent_one(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """A manager whose access lapses on its own is not a safety net: the
+        permanent manager stepping down on the strength of it would leave the
+        household with zero managers the moment that grant expires."""
+
+        future = (datetime.now(UTC) + timedelta(days=7)).isoformat()
+        _invite(client, manager, login_name="deputy", role="manager", expires_at=future)
+        with db.session_scope() as session:
+            first = session.scalars(
+                select(Account.id).where(Account.login_name == "manager")
+            ).one()
+
+        response = client.post(f"/api/v1/members/{first}/disable", headers=manager)
+        assert response.status_code == 409
+        assert "permanent access" in response.json()["detail"]
+
+    def test_a_temporary_manager_can_still_step_down_themselves(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """The guard only protects the household's one permanent manager; a
+        temporary manager isn't the account the safety net exists for."""
+
+        future = (datetime.now(UTC) + timedelta(days=7)).isoformat()
+        deputy_id = _invite(
+            client, manager, login_name="deputy", role="manager", expires_at=future
+        ).json()["account_id"]
+
+        response = client.post(f"/api/v1/members/{deputy_id}/disable", headers=manager)
+        assert response.status_code == 200
 
 
 class TestSessions:
