@@ -13,6 +13,8 @@ The format follows the principles of Keep a Changelog, and release versions use 
 - Linux release lifecycle validation now checks retained private household data with the
   required privileges instead of treating the intended `0750` data-directory permissions as
   data loss.
+- Removing the Linux package now stops the running `dosehearth.service` before disabling it,
+  so uninstall does not leave an orphaned server process while household data remains retained.
 - Pull requests now exercise the real Linux native runtime, DEB/RPM packaging, service start,
   restart, uninstall, and retained-data checks independently on x64 and ARM64 runners before
   a release version can reach `main`.
