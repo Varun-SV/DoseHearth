@@ -6,6 +6,16 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.1 - 2026-08-12
+
+### Fixed
+
+- Windows native-release smoke tests now stop the full PyInstaller one-file process tree before
+  removing their temporary SQLite data, preventing healthy x64 and ARM64 builds from failing with
+  a file-lock error during cleanup.
+- Linux native-release jobs now use Go 1.26.4, satisfying the pinned nFPM 2.47.0 toolchain
+  requirement on both x64 and ARM64 runners.
+
 ## 0.1.0 - 2026-08-11
 
 ### Added
