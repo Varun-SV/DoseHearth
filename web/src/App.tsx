@@ -30,9 +30,17 @@ import {
   AddRegimenDialog,
   AddStockDialog,
 } from "./forms";
+import { ChangePasswordForm, Household } from "./Household";
 import { Welcome } from "./Welcome";
 
-type Boot = "checking" | "unconfigured" | "signed-out" | "ready" | "unreachable";
+type Boot =
+  | "checking"
+  | "unconfigured"
+  | "signed-out"
+  | "must-change-password"
+  | "ready"
+  | "unreachable";
+type View = "overview" | "household";
 type DialogName = "profile" | "medication" | "stock" | "regimen" | null;
 
 type HouseholdData = {
@@ -102,6 +110,8 @@ export function App() {
   const [dialog, setDialog] = useState<DialogName>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [view, setView] = useState<View>("overview");
+  const [accountId, setAccountId] = useState<string>("");
 
   const load = useCallback(async () => {
     try {
@@ -153,6 +163,11 @@ export function App() {
         const me = await api.me();
         if (cancelled) return;
         setRole(me.role);
+        setAccountId(me.account_id);
+        if (me.password_reset_required) {
+          setBoot("must-change-password");
+          return;
+        }
         await load();
         if (!cancelled) setBoot("ready");
       } catch (caught) {
@@ -168,6 +183,26 @@ export function App() {
   async function onAuthenticated(next: Session) {
     setSession(next);
     setRole(next.role);
+    // A fresh sign-in always starts at the dashboard. Without this, a nav
+    // selection left over from a previous account on this device (the app
+    // never fully unmounts across sign-out/sign-in) could drop the newly
+    // authenticated person straight into the administration screen.
+    setView("overview");
+    if (next.password_reset_required) {
+      // A password someone else chose reaches nothing until it is replaced,
+      // so there is no dashboard to show yet.
+      setBoot("must-change-password");
+      return;
+    }
+    await load();
+    setBoot("ready");
+  }
+
+  async function afterPasswordChange() {
+    const me = await api.me();
+    setRole(me.role);
+    setAccountId(me.account_id);
+    setView("overview");
     await load();
     setBoot("ready");
   }
@@ -181,6 +216,7 @@ export function App() {
     clearToken();
     setSession(null);
     setData(EMPTY);
+    setView("overview");
     setBoot("signed-out");
   }
 
@@ -249,6 +285,36 @@ export function App() {
     return <Welcome configured={boot === "signed-out"} onAuthenticated={onAuthenticated} />;
   }
 
+  if (boot === "must-change-password") {
+    return (
+      <div className="welcome">
+        <div className="welcome-panel">
+          <div className="brand welcome-brand">
+            <div className="brand-mark" aria-hidden="true">
+              <span />
+              <span />
+            </div>
+            <div>
+              <strong>DoseHearth</strong>
+              <small>Household server</small>
+            </div>
+          </div>
+          <h1>Choose your password</h1>
+          <p className="welcome-lead">
+            The password you were given was set by someone else. Choose your own before you
+            continue, so nobody else knows how to sign in as you.
+          </p>
+          <ChangePasswordForm requireReplacement onChanged={() => void afterPasswordChange()} />
+          <p className="welcome-footnote">
+            <button className="link-button" type="button" onClick={() => void signOut()}>
+              Sign out instead
+            </button>
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   const canManage = role === "manager";
   const displayName = session?.display_name ?? "You";
 
@@ -268,7 +334,12 @@ export function App() {
 
         <nav aria-label="Primary navigation">
           <p className="nav-heading">Household</p>
-          <NavItem icon="⌂" label="Overview" active />
+          <NavItem
+            icon="⌂"
+            label="Overview"
+            active={view === "overview"}
+            onClick={() => setView("overview")}
+          />
           <NavItem
             icon="◎"
             label="Profiles"
@@ -287,6 +358,13 @@ export function App() {
             count={data.lots.length}
             onClick={() => setDialog("stock")}
           />
+          <p className="nav-heading">Administration</p>
+          <NavItem
+            icon="⚙"
+            label="People and security"
+            active={view === "household"}
+            onClick={() => setView("household")}
+          />
         </nav>
 
         <div className="sidebar-bottom">
@@ -297,15 +375,17 @@ export function App() {
               <small>Local household connection</small>
             </span>
           </div>
-          <NavItem icon="⏻" label="Sign out" onClick={signOut} />
+          <NavItem icon="⏻" label="Sign out" onClick={() => void signOut()} />
         </div>
       </aside>
 
       <main>
         <header className="topbar">
           <div>
-            <p className="eyebrow">{formatDay(new Date().toISOString())}</p>
-            <h1>Household overview</h1>
+            <p className="eyebrow">
+              {view === "household" ? "Administration" : formatDay(new Date().toISOString())}
+            </p>
+            <h1>{view === "household" ? "People and security" : "Household overview"}</h1>
           </div>
           <div className="topbar-actions">
             <span className="role-chip">{role}</span>
@@ -313,6 +393,9 @@ export function App() {
           </div>
         </header>
 
+        {view === "household" ? (
+          <Household role={role} accountId={accountId} onSignedOut={() => void signOut()} />
+        ) : (
         <section className="content">
           <div className="prealpha-banner" role="status">
             <span>Pre-alpha</span>
@@ -604,6 +687,7 @@ export function App() {
             </p>
           </section>
         </section>
+        )}
       </main>
 
       {dialog === "profile" && (

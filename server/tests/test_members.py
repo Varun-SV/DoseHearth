@@ -53,6 +53,34 @@ class TestInviting:
         _invite(client, manager)
         assert _sign_in(client, "amma", STRONG).status_code == 200
 
+    def test_the_login_response_itself_flags_a_handover_password(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """A client decides whether to show the dashboard or the forced
+        change-password screen from this response alone, without a second
+        round trip to /auth/me. If the flag is missing here, a handover
+        password briefly reaches real endpoints before they 403."""
+
+        _invite(client, manager)
+        response = _sign_in(client, "amma", STRONG)
+        assert response.status_code == 200
+        assert response.json()["password_reset_required"] is True
+
+    def test_setup_itself_reports_no_reset_is_required(
+        self, client: TestClient
+    ) -> None:
+        response = client.post(
+            "/api/v1/setup",
+            json={
+                "household_name": "Another House",
+                "manager_login_name": "another-manager",
+                "manager_display_name": "Manager",
+                "manager_password": STRONG,
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["password_reset_required"] is False
+
     def test_a_duplicate_login_name_is_refused(
         self, client: TestClient, manager: dict[str, str]
     ) -> None:

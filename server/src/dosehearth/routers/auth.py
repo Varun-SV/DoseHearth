@@ -99,6 +99,7 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Sess
         household_id=household.id,
         role="manager",
         display_name=account.display_name,
+        password_reset_required=account.password_reset_required,
     )
 
 
@@ -162,6 +163,7 @@ def login(
         household_id=membership.household_id,
         role=membership.role,
         display_name=account.display_name,
+        password_reset_required=account.password_reset_required,
     )
 
 
