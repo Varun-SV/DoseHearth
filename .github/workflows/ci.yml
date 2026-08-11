@@ -115,10 +115,79 @@ jobs:
           bash -n scripts/release/build_macos_packages.sh
           python -m json.tool packaging/release/asset-policy.json >/dev/null
 
+  linux-installer-packaging:
+    name: Linux installer packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.4"
+          cache: false
+      - name: Install the exact nFPM used by releases
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build DEB, RPM, and portable archives for both architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          mkdir -p dist/ci-runtime
+          printf '#!/bin/sh\nexit 0\n' > dist/ci-runtime/dosehearth-server
+          chmod 0755 dist/ci-runtime/dosehearth-server
+          chmod 0755 packaging/native/dosehearth packaging/linux/*.sh scripts/release/*.sh
+          for architecture in x64 arm64; do
+            output="dist/ci-linux-$architecture"
+            scripts/release/build_linux_packages.sh \
+              "$version" "$architecture" dist/ci-runtime "$output"
+            test "$(find "$output" -maxdepth 1 -name '*.deb' | wc -l)" -eq 1
+            test "$(find "$output" -maxdepth 1 -name '*.rpm' | wc -l)" -eq 1
+            test "$(find "$output" -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1
+          done
+
+  windows-installer-packaging:
+    name: Windows installer packaging
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build MSI and portable archives for both architectures
+        shell: pwsh
+        run: |
+          $Version = (Get-Content VERSION -Raw).Trim()
+          New-Item -ItemType Directory -Force dist/ci-runtime | Out-Null
+          Set-Content -NoNewline -Path dist/ci-runtime/dosehearth-server.exe `
+            -Value 'DoseHearth CI packaging placeholder'
+          foreach ($Architecture in @('x64', 'arm64')) {
+            $Output = "dist/ci-windows-$Architecture"
+            ./scripts/release/build_windows_packages.ps1 `
+              -Version $Version `
+              -BuildNumber 1 `
+              -Architecture $Architecture `
+              -RuntimeDirectory dist/ci-runtime `
+              -OutputDirectory $Output
+            $Msi = Get-ChildItem "$Output/*.msi"
+            $Zip = Get-ChildItem "$Output/*.zip"
+            if ($Msi.Count -ne 1) { throw "Expected one MSI for $Architecture." }
+            if ($Zip.Count -ne 1) { throw "Expected one ZIP for $Architecture." }
+          }
+
   required:
     name: CI required
     if: ${{ always() }}
-    needs: [server, web, mobile, containers, release-engineering]
+    needs:
+      - server
+      - web
+      - mobile
+      - containers
+      - release-engineering
+      - linux-installer-packaging
+      - windows-installer-packaging
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -129,16 +198,20 @@ jobs:
           MOBILE_RESULT: ${{ needs.mobile.result }}
           CONTAINERS_RESULT: ${{ needs.containers.result }}
           RELEASE_ENGINEERING_RESULT: ${{ needs.release-engineering.result }}
+          LINUX_INSTALLER_RESULT: ${{ needs.linux-installer-packaging.result }}
+          WINDOWS_INSTALLER_RESULT: ${{ needs.windows-installer-packaging.result }}
         run: |
-          printf 'server=%s\nweb=%s\nmobile=%s\ncontainers=%s\nrelease-engineering=%s\n' \
+          printf 'server=%s\nweb=%s\nmobile=%s\ncontainers=%s\nrelease-engineering=%s\nlinux-installer=%s\nwindows-installer=%s\n' \
             "$SERVER_RESULT" "$WEB_RESULT" "$MOBILE_RESULT" "$CONTAINERS_RESULT" \
-            "$RELEASE_ENGINEERING_RESULT"
+            "$RELEASE_ENGINEERING_RESULT" "$LINUX_INSTALLER_RESULT" "$WINDOWS_INSTALLER_RESULT"
           for result in \
             "$SERVER_RESULT" \
             "$WEB_RESULT" \
             "$MOBILE_RESULT" \
             "$CONTAINERS_RESULT" \
-            "$RELEASE_ENGINEERING_RESULT"; do
+            "$RELEASE_ENGINEERING_RESULT" \
+            "$LINUX_INSTALLER_RESULT" \
+            "$WINDOWS_INSTALLER_RESULT"; do
             if [[ "$result" != "success" ]]; then
               echo "A required CI job did not succeed." >&2
               exit 1
