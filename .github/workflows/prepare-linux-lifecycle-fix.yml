@@ -19,20 +19,18 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Apply the reviewed patch
-        run: python scripts/release/prepare_013_fix.py
-      - name: Synchronize and validate version metadata
+      - name: Generate and validate the reviewed patch
         run: |
+          python scripts/release/prepare_013_fix.py
           python scripts/release/versioning.py apply --version 0.1.3 --build-number 1
           python scripts/release/versioning.py check
           python -m unittest discover -s scripts/tests -v
           python -m compileall -q scripts/release server/src/dosehearth
-      - name: Commit prepared changes
+      - name: Commit only non-workflow generated changes
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add .github/workflows/release.yml .github/workflows/ci.yml CHANGELOG.md \
-            VERSION server/pyproject.toml server/src/dosehearth/__init__.py \
+          git add CHANGELOG.md VERSION server/pyproject.toml server/src/dosehearth/__init__.py \
             web/package.json web/package-lock.json mobile/pubspec.yaml
-          git commit -m 'fix(release): verify Linux lifecycle and cut 0.1.3'
+          git commit -m 'release: synchronize 0.1.3 manifests and changelog'
           git push origin HEAD:fix/linux-lifecycle-0.1.3
