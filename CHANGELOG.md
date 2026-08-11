@@ -6,6 +6,24 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.2 - 2026-08-12
+
+### Changed
+
+- Pull-request CI now builds the Linux DEB/RPM packages and Windows MSI packages for both x64 and
+  ARM64 package definitions, so installer-toolchain and authoring failures are caught before a
+  version bump reaches `main`.
+- Windows installer creation uses WiX Toolset 5.0.2 with a build-local UI extension cache. This
+  keeps the existing v4 WiX authoring model without implicitly accepting the EULA enforced by
+  WiX Toolset 7 in automated builds.
+
+### Fixed
+
+- Linux DEB/RPM creation no longer emits a duplicate `file_info` mapping for the packaged server
+  executable, which nFPM 2.47.0 correctly rejects as invalid YAML.
+- Windows MSI creation no longer fails before loading `WixToolset.UI.wixext` because of the WiX 7
+  OSMF EULA acceptance gate.
+
 ## 0.1.1 - 2026-08-12
 
 ### Fixed
