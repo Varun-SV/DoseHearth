@@ -30,7 +30,10 @@ void main() {
       (WidgetTester tester) async {
     await tester.pumpWidget(const DoseHearthApp());
 
-    await tester.tap(find.text('Open reminder'));
+    final Finder openReminder = find.text('Open reminder');
+    await tester.ensureVisible(openReminder);
+    await tester.pumpAndSettle();
+    await tester.tap(openReminder);
     await tester.pumpAndSettle();
 
     expect(find.text('Mark as taken'), findsOneWidget);
