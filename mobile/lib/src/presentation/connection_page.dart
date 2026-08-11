@@ -265,13 +265,13 @@ class _TrustPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SoftCard(
-      background: const Color(0xFFF7F4FF),
-      borderColor: const Color(0xFFE0D8FF),
+    return const SoftCard(
+      background: Color(0xFFF7F4FF),
+      borderColor: Color(0xFFE0D8FF),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Row(
+          Row(
             children: <Widget>[
               Icon(Icons.verified_user_outlined,
                   color: AppPalette.violetDark, size: 20),
@@ -286,20 +286,20 @@ class _TrustPanel extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          const _TrustItem(
+          SizedBox(height: 12),
+          _TrustItem(
             icon: Icons.lock_outline_rounded,
             title: 'Encrypted transport',
             subtitle: 'Server enrollment will validate trust before syncing data.',
           ),
-          const SizedBox(height: 10),
-          const _TrustItem(
+          SizedBox(height: 10),
+          _TrustItem(
             icon: Icons.cloud_off_outlined,
             title: 'Offline-first',
             subtitle: 'Dose actions are designed to remain usable during outages.',
           ),
-          const SizedBox(height: 10),
-          const _TrustItem(
+          SizedBox(height: 10),
+          _TrustItem(
             icon: Icons.science_outlined,
             title: 'Private pre-alpha',
             subtitle: 'This UI still uses synthetic records while storage and enrollment are built.',
