@@ -1,34 +1,47 @@
 version: 2
 updates:
+  # open-pull-requests-limit: 0 keeps Dependabot's advisory data (used by the
+  # security tab) without letting it open PRs/branches on its own schedule.
+  # server/security.yml already runs pip-audit and npm audit on every push,
+  # so dependency bumps are made deliberately instead of arriving as
+  # unreviewed weekly branches.
   - package-ecosystem: pip
     directory: /server
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: pip
     directory: /docs
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: npm
     directory: /web
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: pub
     directory: /mobile
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: docker
     directory: /server
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: docker
     directory: /web
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
