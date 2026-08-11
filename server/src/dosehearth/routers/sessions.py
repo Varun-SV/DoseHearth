@@ -91,13 +91,14 @@ def revoke_other_sessions(
 ) -> dict[str, int]:
     """Sign out everywhere except here — the response to a lost phone."""
 
+    moment = datetime.now(UTC)
     records = session.scalars(
         select(AuthSession).where(
             AuthSession.account_id == principal.account_id,
             AuthSession.revoked_at.is_(None),
+            AuthSession.expires_at > moment,
         )
     )
-    moment = datetime.now(UTC)
     revoked = 0
     for record in records:
         if record.id == principal.session_id:

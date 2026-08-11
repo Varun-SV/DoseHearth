@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -102,6 +103,16 @@ class TestInviting:
     def test_a_lapsed_expiry_is_refused(self, client: TestClient, manager: dict[str, str]) -> None:
         past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
         assert _invite(client, manager, role="caregiver", expires_at=past).status_code == 422
+
+    def test_a_naive_expiry_is_a_validation_error_not_a_crash(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """A timestamp with no offset would otherwise reach a comparison
+        against an aware `now` and raise, turning bad input into a 500."""
+
+        naive = (datetime.now(UTC) + timedelta(days=7)).replace(tzinfo=None).isoformat()
+        response = _invite(client, manager, role="caregiver", expires_at=naive)
+        assert response.status_code == 422
 
     def test_a_caregiver_grant_can_be_time_limited(
         self, client: TestClient, manager: dict[str, str]
@@ -299,6 +310,29 @@ class TestDisabling:
 
         assert client.post(f"/api/v1/members/{first}/disable", headers=manager).status_code == 200
 
+    def test_an_expired_manager_grant_does_not_count_as_a_second_manager(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """An expired manager cannot sign in, same as a disabled one — so the
+        household must not be left believing it still has two."""
+
+        deputy_id = UUID(
+            _invite(client, manager, login_name="deputy", role="manager").json()["account_id"]
+        )
+        with db.session_scope() as session:
+            session.execute(
+                Membership.__table__.update()
+                .where(Membership.account_id == deputy_id)
+                .values(expires_at=datetime.now(UTC) - timedelta(days=1))
+            )
+            first = session.scalars(
+                select(Account.id).where(Account.login_name == "manager")
+            ).one()
+
+        response = client.post(f"/api/v1/members/{first}/disable", headers=manager)
+        assert response.status_code == 409
+        assert "only active manager" in response.json()["detail"]
+
 
 class TestSessions:
     def test_sessions_are_listed_with_the_current_one_marked(
@@ -325,6 +359,28 @@ class TestSessions:
         assert result.json()["revoked"] == 1
         assert client.get("/api/v1/auth/me", headers=other).status_code == 401
         assert client.get("/api/v1/auth/me", headers=manager).status_code == 200
+
+    def test_revoking_others_does_not_count_already_expired_sessions(
+        self, client: TestClient, manager: dict[str, str]
+    ) -> None:
+        """An expired session is not a signed-in device; it should not be
+        counted, revoked, or reported alongside the ones that actually are."""
+
+        with db.session_scope() as session:
+            manager_account = session.scalars(
+                select(Account.id).where(Account.login_name == "manager")
+            ).one()
+            session.add(
+                AuthSession(
+                    account_id=manager_account,
+                    household_id=session.scalars(select(Membership.household_id)).one(),
+                    token_hash="a" * 64,
+                    expires_at=datetime.now(UTC) - timedelta(days=1),
+                )
+            )
+
+        result = client.post("/api/v1/auth/sessions/revoke-others", headers=manager)
+        assert result.json()["revoked"] == 0
 
     def test_a_specific_session_can_be_revoked(
         self, client: TestClient, manager: dict[str, str], manager_password: str

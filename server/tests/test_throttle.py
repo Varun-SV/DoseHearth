@@ -92,10 +92,17 @@ def test_an_unknown_login_name_is_throttled_too(
     assert _attempt(client, "anything", login_name="nobody").status_code == 429
 
 
-def test_the_name_counter_ignores_casing(client: TestClient, manager: dict[str, str]) -> None:
-    for name in ("manager", "MANAGER", "Manager"):
-        _attempt(client, "wrong-password-here", login_name=name)
-    assert _attempt(client, "wrong-password-here", login_name="mAnAgEr").status_code == 429
+def test_the_name_counter_is_case_sensitive(client: TestClient, manager: dict[str, str]) -> None:
+    """Account lookup is case-sensitive ("Admin" and "admin" can be distinct
+    accounts), so the throttle identity must match it exactly. Folding case
+    here would merge two real accounts' failure histories, letting a
+    successful sign-in to one reset the other's budget."""
+
+    for _ in range(3):
+        _attempt(client, "wrong-password-here", login_name="manager")
+    assert _attempt(client, "wrong-password-here", login_name="manager").status_code == 429
+    # A different case variant is a different identity with its own budget.
+    assert _attempt(client, "wrong-password-here", login_name="MANAGER").status_code == 401
 
 
 class TestWindow:

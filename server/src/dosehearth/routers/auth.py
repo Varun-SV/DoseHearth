@@ -96,6 +96,7 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Sess
     return SessionResponse(
         access_token=token,
         expires_at=record.expires_at,
+        account_id=account.id,
         household_id=household.id,
         role="manager",
         display_name=account.display_name,
@@ -160,6 +161,7 @@ def login(
     return SessionResponse(
         access_token=token,
         expires_at=record.expires_at,
+        account_id=account.id,
         household_id=membership.household_id,
         role=membership.role,
         display_name=account.display_name,

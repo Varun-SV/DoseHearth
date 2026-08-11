@@ -50,20 +50,35 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _configure_and_run(connection) -> None:
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        render_as_batch=connection.dialect.name == "sqlite",
+        compare_type=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
 def run_migrations_online() -> None:
+    # dosehearth.migrate passes a live connection for an in-process engine
+    # (config.attributes["connection"]) rather than a URL whenever one is
+    # available. Reconnecting by URL instead would open a second, unrelated
+    # database for any engine that is not addressable that way — in
+    # particular SQLite's `:memory:`, where every fresh connection is its own
+    # empty database unless it is the exact connection already in use.
+    shared_connection = config.attributes.get("connection", None)
+    if shared_connection is not None:
+        _configure_and_run(shared_connection)
+        return
+
     section = config.get_section(config.config_ini_section, {})
     section["sqlalchemy.url"] = _url()
     connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
 
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            render_as_batch=connection.dialect.name == "sqlite",
-            compare_type=True,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+        _configure_and_run(connection)
 
 
 if context.is_offline_mode():

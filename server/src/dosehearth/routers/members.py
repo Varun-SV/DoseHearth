@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from dosehearth.auth import AnyPrincipal, RequireManager
@@ -55,6 +55,9 @@ def _membership(session: Session, household_id: UUID, account_id: UUID) -> Membe
 
 
 def _count_active_managers(session: Session, household_id: UUID) -> int:
+    # A manager grant can itself expire (the same role model that gives
+    # caregivers time-limited access applies here too), and an expired one
+    # authenticates no better than a disabled account.
     return int(
         session.scalar(
             select(func.count())
@@ -64,6 +67,7 @@ def _count_active_managers(session: Session, household_id: UUID) -> int:
                 Membership.household_id == household_id,
                 Membership.role == "manager",
                 Account.disabled_at.is_(None),
+                or_(Membership.expires_at.is_(None), Membership.expires_at > datetime.now(UTC)),
             )
         )
         or 0

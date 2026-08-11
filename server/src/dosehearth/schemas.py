@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from dosehearth.domain.scheduling import (
     AmbiguousTimePolicy,
@@ -129,6 +129,7 @@ class SessionResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     expires_at: datetime
+    account_id: UUID
     household_id: UUID
     role: str
     display_name: str
@@ -371,8 +372,10 @@ class MemberCreate(BaseModel):
     role: Literal["manager", "member", "caregiver", "guest"]
     initial_password: str = Field(min_length=MINIMUM_PASSWORD_LENGTH, max_length=256)
     # Caregiver access is meant to be time-limited; the model allows it for any
-    # role so a temporary manager is expressible too.
-    expires_at: datetime | None = None
+    # role so a temporary manager is expressible too. Aware-only: a naive value
+    # would blow up comparing against datetime.now(UTC) below with a 500
+    # instead of a validation error, and UtcDateTime rejects it at persist time.
+    expires_at: AwareDatetime | None = None
 
 
 class MemberResponse(BaseModel):

@@ -183,6 +183,7 @@ export function App() {
   async function onAuthenticated(next: Session) {
     setSession(next);
     setRole(next.role);
+    setAccountId(next.account_id);
     // A fresh sign-in always starts at the dashboard. Without this, a nav
     // selection left over from a previous account on this device (the app
     // never fully unmounts across sign-out/sign-in) could drop the newly

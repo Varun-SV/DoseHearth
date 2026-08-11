@@ -23,6 +23,7 @@ export class ApiError extends Error {
 export type Session = {
   access_token: string;
   expires_at: string;
+  account_id: string;
   household_id: string;
   role: string;
   display_name: string;

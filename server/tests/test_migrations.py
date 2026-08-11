@@ -11,11 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, inspect
+from alembic import command
+from sqlalchemy import create_engine, inspect, text
 
 from dosehearth import migrate
 from dosehearth.db import Base, create_db_engine
-from dosehearth.migrate import current_revision, head_revision, upgrade_to_head
+from dosehearth.migrate import current_revision, ensure_current, head_revision, upgrade_to_head
 
 IGNORED_TABLES = {"alembic_version"}
 
@@ -126,6 +127,62 @@ def test_there_is_exactly_one_head(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert len(script.get_heads()) == 1, script.get_heads()
+
+
+def test_a_url_encoded_credential_does_not_break_config(tmp_path: Path) -> None:
+    """`%` is ConfigParser's interpolation character; a URL-encoded password
+    (`%40` for `@`, say) must not reach it unescaped, or building the config
+    raises before any migration runs on an otherwise valid database URL.
+    ConfigParser reverses the `%%` escaping on read, so the round-trip
+    returns the original URL rather than the escaped form stored inside it.
+    """
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'percent.sqlite3'}?password=fake%40pass"
+    config = migrate.alembic_config(url)  # raises before this fix
+    assert config.get_main_option("sqlalchemy.url") == url
+
+
+def test_a_pre_alembic_database_is_adopted_not_replayed(tmp_path: Path) -> None:
+    """A database built by the old create_all() startup path has the original
+    twelve tables but no alembic_version row. Replaying the first revision
+    against it would try to CREATE TABLE accounts a second time and fail,
+    leaving an existing household unable to start after upgrading."""
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'legacy.sqlite3'}"
+    engine = create_db_engine(url)
+    try:
+        # Build exactly the schema a pre-Alembic create_all() produced (the
+        # baseline revision) and then remove Alembic's own bookkeeping table,
+        # since a database create_all() built never had one in the first
+        # place — that absence is what marks it as legacy.
+        command.upgrade(migrate.alembic_config(url), migrate.LEGACY_BASELINE_REVISION)
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE alembic_version"))
+        assert current_revision(engine) is None
+
+        result = ensure_current(engine)
+
+        assert result == head_revision()
+        assert current_revision(engine) == head_revision()
+        inspector = inspect(engine)
+        accounts_columns = {c["name"] for c in inspector.get_columns("accounts")}
+        assert "password_reset_required" in accounts_columns
+        assert "login_attempts" in inspector.get_table_names()
+    finally:
+        engine.dispose()
+
+
+def test_ensure_current_migrates_the_engine_it_is_given(tmp_path: Path) -> None:
+    """A caller-supplied engine must be the one that gets migrated, not
+    whatever DOSEHEARTH_DATABASE_URL happens to resolve to ambiently."""
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'selected.sqlite3'}"
+    engine = create_db_engine(url)
+    try:
+        ensure_current(engine)
+        assert current_revision(engine) == head_revision()
+    finally:
+        engine.dispose()
 
 
 def test_migrations_ship_inside_the_package() -> None:

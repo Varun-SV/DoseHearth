@@ -1,7 +1,13 @@
 """initial household schema
 
+Every pre-Alembic install already has this exact schema, built by
+`Base.metadata.create_all()` before this migration history existed. Keep this
+revision matching that schema exactly (not the current models) so a legacy
+database can be adopted by stamping it here and then upgrading normally; the
+credential-recovery and throttling additions live in the next revision.
+
 Revision ID: 173f0a1d426b
-Revises: 
+Revises:
 Create Date: 2026-08-05 12:09:16.529028
 """
 
@@ -28,7 +34,6 @@ def upgrade() -> None:
     sa.Column('password_hash', sa.Text(), nullable=False),
     sa.Column('display_name', sa.Text(), nullable=False),
     sa.Column('disabled_at', dosehearth.db.UtcDateTime(), nullable=True),
-    sa.Column('password_reset_required', sa.Boolean(), nullable=False),
     sa.Column('created_at', dosehearth.db.UtcDateTime(), nullable=False),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('login_name')
@@ -42,18 +47,6 @@ def upgrade() -> None:
     sa.Column('created_at', dosehearth.db.UtcDateTime(), nullable=False),
     sa.PrimaryKeyConstraint('id')
     )
-    op.create_table('login_attempts',
-    sa.Column('id', sa.Uuid(), nullable=False),
-    sa.Column('login_name', sa.String(length=255), nullable=False),
-    sa.Column('client_ip', sa.String(length=64), nullable=True),
-    sa.Column('successful', sa.Boolean(), nullable=False),
-    sa.Column('occurred_at', dosehearth.db.UtcDateTime(), nullable=False),
-    sa.PrimaryKeyConstraint('id')
-    )
-    with op.batch_alter_table('login_attempts', schema=None) as batch_op:
-        batch_op.create_index('login_attempts_client_ip_idx', ['client_ip', 'occurred_at'], unique=False)
-        batch_op.create_index('login_attempts_login_name_idx', ['login_name', 'occurred_at'], unique=False)
-
     op.create_table('audit_events',
     sa.Column('id', sa.Uuid(), nullable=False),
     sa.Column('household_id', sa.Uuid(), nullable=False),
@@ -78,8 +71,6 @@ def upgrade() -> None:
     sa.Column('token_hash', sa.String(length=64), nullable=False),
     sa.Column('expires_at', dosehearth.db.UtcDateTime(), nullable=False),
     sa.Column('revoked_at', dosehearth.db.UtcDateTime(), nullable=True),
-    sa.Column('client_label', sa.String(length=120), nullable=True),
-    sa.Column('last_used_at', dosehearth.db.UtcDateTime(), nullable=True),
     sa.Column('created_at', dosehearth.db.UtcDateTime(), nullable=False),
     sa.ForeignKeyConstraint(['account_id'], ['accounts.id'], ondelete='CASCADE'),
     sa.ForeignKeyConstraint(['household_id'], ['households.id'], ondelete='CASCADE'),
@@ -262,11 +253,6 @@ def downgrade() -> None:
         batch_op.drop_index('audit_events_household_time_idx')
 
     op.drop_table('audit_events')
-    with op.batch_alter_table('login_attempts', schema=None) as batch_op:
-        batch_op.drop_index('login_attempts_login_name_idx')
-        batch_op.drop_index('login_attempts_client_ip_idx')
-
-    op.drop_table('login_attempts')
     op.drop_table('households')
     op.drop_table('accounts')
     # ### end Alembic commands ###

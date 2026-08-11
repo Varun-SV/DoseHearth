@@ -62,7 +62,11 @@ class ThrottleState:
 
 
 def normalise(login_name: str) -> str:
-    return login_name.strip().lower()
+    # Matches Account.login_name comparison exactly (case-sensitive; "Admin"
+    # and "admin" are distinct accounts). Folding case here would merge two
+    # real accounts' throttle identities, letting a successful sign-in to one
+    # reset the other's failure history — see _last_success below.
+    return login_name.strip()
 
 
 def _failures_since(

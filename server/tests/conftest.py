@@ -35,7 +35,10 @@ def client() -> Iterator[TestClient]:
         future=True,
     )
     db.configure(engine)
-    db.create_all(engine)
+    # The schema comes from Alembic, the same way it does in production
+    # (api.py's lifespan calls ensure_current() on startup, below) — not from
+    # create_all(), which would skip the migration path this suite is meant
+    # to exercise.
 
     from dosehearth.api import app
 
