@@ -263,16 +263,16 @@ class _NextReminderCard extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 14),
-                Row(
+                const Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const CircleAvatar(
+                    CircleAvatar(
                       radius: 25,
                       backgroundColor: Color(0xFFE37B3D),
                       child: Icon(Icons.person_rounded, color: Colors.white),
                     ),
-                    const SizedBox(width: 12),
-                    const Expanded(
+                    SizedBox(width: 12),
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
@@ -301,7 +301,7 @@ class _NextReminderCard extends StatelessWidget {
                         ],
                       ),
                     ),
-                    const Icon(Icons.water_drop_outlined,
+                    Icon(Icons.water_drop_outlined,
                         color: Colors.white38, size: 42),
                   ],
                 ),
