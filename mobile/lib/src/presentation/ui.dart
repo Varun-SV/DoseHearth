@@ -154,7 +154,7 @@ class MemberAvatar extends StatelessWidget {
   const MemberAvatar({
     required this.member,
     this.selected = false,
-    this.radius = 26,
+    this.radius = 24,
     super.key,
   });
 
