@@ -206,7 +206,7 @@ jobs:
             http://127.0.0.1:8765/healthz
           sudo touch /var/lib/dosehearth/release-lifecycle-probe
           sudo dpkg --remove dosehearth-server
-          test -f /var/lib/dosehearth/release-lifecycle-probe
+          sudo test -f /var/lib/dosehearth/release-lifecycle-probe
       - name: Import macOS publisher certificates
         if: matrix.platform == 'macos' && needs.prepare.outputs.mac_signing == 'true'
         shell: bash
