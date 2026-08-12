@@ -9,10 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from dosehearth.access import (
+    accessible_medication_ids,
+    require_medication_access,
+)
 from dosehearth.auth import CurrentPrincipal, RequireMember
 from dosehearth.db import get_db
 from dosehearth.models import InventoryTransaction, StockLot
-from dosehearth.routers.household import get_medication
 from dosehearth.schemas import (
     InventoryForecastResponse,
     StockAdjustment,
@@ -53,7 +56,14 @@ def list_lots(
 ) -> list[StockLotResponse]:
     statement = select(StockLot).where(StockLot.household_id == principal.household_id)
     if medication_id is not None:
+        require_medication_access(session, principal, medication_id)
         statement = statement.where(StockLot.medication_id == medication_id)
+    else:
+        scope = accessible_medication_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(StockLot.medication_id.in_(scope))
     return [_to_response(lot) for lot in session.scalars(statement.order_by(StockLot.expires_on))]
 
 
@@ -63,7 +73,7 @@ def create_lot(
     principal: RequireMember,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
-    get_medication(session, principal.household_id, payload.medication_id)
+    require_medication_access(session, principal, payload.medication_id)
     lot = StockLot(
         household_id=principal.household_id,
         medication_id=payload.medication_id,
@@ -114,6 +124,7 @@ def adjust_lot(
     )
     if lot is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stock lot not found")
+    require_medication_access(session, principal, lot.medication_id)
 
     new_quantity = lot.quantity + payload.quantity_delta
     if new_quantity < 0:
@@ -158,8 +169,12 @@ def forecast(
     estimated, so the number always traces back to their own data.
     """
 
-    medication = get_medication(session, principal.household_id, medication_id)
+    medication = require_medication_access(session, principal, medication_id)
     try:
+        # Access to the medication is binary (require_medication_access 404s
+        # otherwise), so once granted the forecast must reflect true total
+        # consumption from every regimen against the shared stock, not just
+        # the regimens tied to profiles this caller can otherwise see.
         result = forecast_medication(
             session,
             principal.household_id,

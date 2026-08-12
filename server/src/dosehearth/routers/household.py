@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from dosehearth.access import accessible_medication_ids, accessible_profile_ids
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Medication, Profile
@@ -29,6 +30,11 @@ def list_profiles(
     session: Session = Depends(get_db),
 ) -> list[Profile]:
     statement = select(Profile).where(Profile.household_id == principal.household_id)
+    scope = accessible_profile_ids(session, principal)
+    if scope is not None:
+        if not scope:
+            return []
+        statement = statement.where(Profile.id.in_(scope))
     if not include_archived:
         statement = statement.where(Profile.archived_at.is_(None))
     return list(session.scalars(statement.order_by(Profile.display_name)))
@@ -89,18 +95,16 @@ def list_medications(
     principal: CurrentPrincipal,
     session: Session = Depends(get_db),
 ) -> list[Medication]:
-    return list(
-        session.scalars(
-            select(Medication)
-            .where(Medication.household_id == principal.household_id)
-            .order_by(Medication.exact_wording)
-        )
-    )
+    statement = select(Medication).where(Medication.household_id == principal.household_id)
+    scope = accessible_medication_ids(session, principal)
+    if scope is not None:
+        if not scope:
+            return []
+        statement = statement.where(Medication.id.in_(scope))
+    return list(session.scalars(statement.order_by(Medication.exact_wording)))
 
 
-@router.post(
-    "/medications", response_model=MedicationResponse, status_code=status.HTTP_201_CREATED
-)
+@router.post("/medications", response_model=MedicationResponse, status_code=status.HTTP_201_CREATED)
 def create_medication(
     payload: MedicationCreate,
     principal: RequireManager,

@@ -13,10 +13,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver
 from dosehearth.db import get_db
 from dosehearth.models import DoseEvent
-from dosehearth.routers.regimens import get_regimen
 from dosehearth.schemas import DoseEventCreate, DoseEventResponse, PrnCheckResponse
 from dosehearth.services import ServiceError, check_prn, record_dose
 
@@ -36,7 +36,7 @@ def log_dose(
     creating a second one, so an offline client's outbox is safe to retry.
     """
 
-    regimen = get_regimen(session, principal.household_id, payload.regimen_id)
+    regimen = require_regimen_access(session, principal, payload.regimen_id)
     try:
         recorded = record_dose(
             session,
@@ -77,7 +77,14 @@ def list_doses(
 ) -> list[DoseEventResponse]:
     statement = select(DoseEvent).where(DoseEvent.household_id == principal.household_id)
     if profile_id is not None:
+        require_profile_access(session, principal, profile_id)
         statement = statement.where(DoseEvent.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(DoseEvent.profile_id.in_(scope))
     events = session.scalars(statement.order_by(DoseEvent.occurred_at.desc()).limit(limit))
     return [
         DoseEventResponse(
@@ -109,7 +116,7 @@ def prn_check(
     and does not constitute medical advice.
     """
 
-    regimen = get_regimen(session, principal.household_id, regimen_id)
+    regimen = require_regimen_access(session, principal, regimen_id)
     try:
         decision = check_prn(session, regimen, requested_at or datetime.now(UTC))
     except ServiceError as error:
