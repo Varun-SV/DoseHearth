@@ -16,6 +16,7 @@ from dosehearth.network import (
     ensure_network_config,
     load_network_config,
     network_config_path,
+    publish_admin_url,
     save_network_config,
 )
 
@@ -117,13 +118,14 @@ def serve(
     # Without this the database would land in the invoking user's home
     # directory instead of the installed data directory.
     os.environ.setdefault("DOSEHEARTH_STATE_DIR", str(data_dir))
-    _, host, port, cert, key = _effective_network(
+    config, host, port, cert, key = _effective_network(
         data_dir,
         host_override=host_override,
         port_override=port_override,
     )
     if not 1 <= port <= 65535:
         raise SystemExit("port must be between 1 and 65535")
+    publish_admin_url(data_dir, config)
     uvicorn.run(
         "dosehearth.api:app",
         host=host,
