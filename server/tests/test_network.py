@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from dosehearth.native import main
-from dosehearth.network import NetworkConfig, load_network_config, save_network_config
+from dosehearth.network import (
+    NetworkConfig,
+    load_network_config,
+    publish_admin_url,
+    save_network_config,
+)
 
 
 def test_network_defaults_are_loopback_only() -> None:
@@ -131,3 +137,29 @@ def test_network_url_command_prints_advertised_url(tmp_path: Path, capsys) -> No
     )
     assert main(["network", "url", "--data-dir", str(tmp_path)]) == 0
     assert capsys.readouterr().out.strip() == "https://dosehearth.vpn.internal"
+
+
+def test_admin_url_marker_is_public_and_contains_only_client_endpoint(
+    tmp_path: Path, monkeypatch
+) -> None:
+    marker = tmp_path / "run" / "admin-url"
+    monkeypatch.setenv("DOSEHEARTH_ADMIN_URL_FILE", str(marker))
+    config = NetworkConfig(
+        listen_mode="all",
+        advertised_url="https://dosehearth.private.example",
+        tls_certificate="/secret/server.crt",
+        tls_private_key="/secret/server.key",
+    )
+    publish_admin_url(tmp_path, config)
+    assert marker.read_text(encoding="utf-8") == "https://dosehearth.private.example\n"
+    if os.name != "nt":
+        assert marker.stat().st_mode & 0o777 == 0o644
+
+
+def test_network_save_preserves_existing_posix_owner(tmp_path: Path) -> None:
+    config = NetworkConfig()
+    path = save_network_config(tmp_path, config)
+    before = path.stat()
+    save_network_config(tmp_path, NetworkConfig(listen_mode="all"))
+    after = path.stat()
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
