@@ -64,13 +64,21 @@ class SecureProfileCachePruner implements ProfileCachePruner {
   /// delete a revoked profile without understanding each resource format.
   static const String profilePrefix = 'cache.profile:';
 
+  /// Dose actions are sensitive user-scoped data too. The encrypted offline
+  /// outbox predates profile-scoped cache namespaces, so account switches and
+  /// logout must explicitly purge it to prevent one account's pending action
+  /// from being replayed after another account signs in on the same device.
+  static const String outboxPrefix = 'outbox/';
+
   final SecureKeyValueStore _store;
 
   @override
   Future<void> clearAll() async {
-    final List<String> keys = await _store.keys(prefix: profilePrefix);
-    for (final String key in keys) {
-      await _store.delete(key);
+    for (final String prefix in <String>[profilePrefix, outboxPrefix]) {
+      final List<String> keys = await _store.keys(prefix: prefix);
+      for (final String key in keys) {
+        await _store.delete(key);
+      }
     }
   }
 
