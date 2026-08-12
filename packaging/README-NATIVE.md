@@ -16,16 +16,21 @@ The bind policy and the address clients use are intentionally separate:
 - `advertised_url` — optional canonical URL for clients, QR enrollment, DNS, reverse proxies, and VPN DNS. It may differ from the bind target.
 - `tls_certificate` + `tls_private_key` — optional native TLS. They must be configured together. A reverse proxy may instead terminate TLS while DoseHearth listens privately behind it.
 
-Examples:
+Installed network configuration is host-level state. On Windows the tray controller requests UAC when saving it. On Linux and macOS, use administrator privileges for `network set`/`network show`; `dosehearth open` and `dosehearth network url` remain usable by an ordinary desktop user through a separate public endpoint marker that contains only the preferred URL.
+
+Examples for an installed Linux/macOS service:
 
 ```text
-dosehearth network show
-dosehearth network set --listen-mode all --port 8765 \
+sudo dosehearth network show
+sudo dosehearth network set --listen-mode all --port 8765 \
   --advertised-url https://dosehearth.home.arpa
 
-dosehearth network set --listen-mode address \
+sudo dosehearth network set --listen-mode address \
   --listen-address 10.7.0.4 --port 8765 \
   --advertised-url https://meds.private.example
+
+dosehearth network url
+dosehearth open
 ```
 
 Environment variables and explicit `serve --host/--port` flags remain operator overrides for containers and advanced deployments.
@@ -37,8 +42,8 @@ Binding externally does **not** make the network trusted. DoseHearth authenticat
 ## Package controls
 
 - Windows MSI: the **DoseHearth Server** Windows service starts at boot. A per-user **DoseHearth Server** tray controller starts at sign-in and appears in the Windows notification area / **Show hidden icons**. It can open DoseHearth, show detected adapter addresses, edit network settings with UAC, restart the service, and open logs.
-- Linux DEB/RPM: run `dosehearth status`, `dosehearth logs`, `dosehearth open`, or use `dosehearth network ...` for host networking.
-- macOS PKG: a launch daemon starts at boot; run `dosehearth status`, `dosehearth logs`, `dosehearth open`, or use `dosehearth network ...`.
+- Linux DEB/RPM: run `dosehearth status`, `dosehearth logs`, `dosehearth open`, or use `dosehearth network ...` for host networking; host-level configuration changes require `sudo`.
+- macOS PKG: a launch daemon starts at boot; run `dosehearth status`, `dosehearth logs`, `dosehearth open`, or use `dosehearth network ...`; host-level configuration changes require administrator privileges.
 - Portable archives: run the included launcher from an unprivileged account. The Windows service tray controller is intentionally not included in portable archives.
 
 ## Safety status
