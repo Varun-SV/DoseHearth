@@ -9,6 +9,9 @@ Type=simple
 User=dosehearth
 Group=dosehearth
 Environment=DOSEHEARTH_DATA_DIR=/var/lib/dosehearth
+Environment=DOSEHEARTH_ADMIN_URL_FILE=/run/dosehearth/admin-url
+RuntimeDirectory=dosehearth
+RuntimeDirectoryMode=0755
 ExecStart=/opt/dosehearth/dosehearth-server serve
 Restart=on-failure
 RestartSec=5
