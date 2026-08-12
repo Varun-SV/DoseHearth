@@ -158,6 +158,9 @@ jobs:
           bash -n packaging/linux/postinstall.sh
           bash -n packaging/linux/preremove.sh
           bash -n packaging/linux/postremove.sh
+          bash -n packaging/arch/postinstall.sh
+          bash -n packaging/arch/preremove.sh
+          bash -n packaging/arch/postremove.sh
           bash -n packaging/macos/postinstall
           bash -n scripts/release/build_linux_packages.sh
           bash -n scripts/release/build_macos_packages.sh
@@ -211,11 +214,14 @@ jobs:
           set -euo pipefail
           version=$(tr -d '\r\n' < VERSION)
           output="dist/ci-linux-${{ matrix.architecture }}"
-          chmod 0755 packaging/native/dosehearth packaging/linux/*.sh scripts/release/*.sh
+          chmod 0755 packaging/native/dosehearth packaging/linux/*.sh \
+            packaging/arch/*.sh scripts/release/*.sh
           scripts/release/build_linux_packages.sh \
             "$version" "${{ matrix.architecture }}" dist/ci-runtime "$output"
           test "$(find "$output" -maxdepth 1 -name '*.deb' | wc -l)" -eq 1
           test "$(find "$output" -maxdepth 1 -name '*.rpm' | wc -l)" -eq 1
+          test "$(find "$output" -maxdepth 1 -name '*.pkg.tar.zst' | wc -l)" -eq 1
+          test "$(find "$output" -maxdepth 1 -name '*-PKGBUILD.tar' | wc -l)" -eq 1
           test "$(find "$output" -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1
       - name: Test install, network policy, restart, and data-retaining uninstall
         shell: bash

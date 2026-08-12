@@ -1,0 +1,3 @@
+# Type Name      ID        GECOS               Home                 Shell
+g dosehearth     -
+u dosehearth     -:dosehearth "DoseHearth Server" /var/lib/dosehearth /usr/bin/nologin

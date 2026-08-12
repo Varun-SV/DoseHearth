@@ -36,7 +36,7 @@ Every release includes an SPDX manifest and an in-toto/SLSA provenance statement
 | Windows desktop | MSI, portable ZIP, Windows service | x64 and ARM64 |
 | Windows Server | MSI and portable ZIP | Every architecture officially supported by the selected Windows Server release |
 | macOS | PKG, portable ZIP, launchd service | Intel and Apple silicon |
-| Linux | DEB, RPM, TAR.GZ, systemd service | x64 and ARM64 |
+| Linux | DEB, RPM, pacman `.pkg.tar.zst`, PKGBUILD source bundle, TAR.GZ, systemd service | x64 and ARM64 |
 
 Where an operating system does not officially support both CPU families, that operating system's official architecture is the release-blocking target.
 
@@ -80,9 +80,11 @@ keeps day-to-day merges from publishing anything.
 | --- | --- |
 | Windows | MSI and portable ZIP, x64 and ARM64 |
 | macOS | PKG and portable ZIP, Intel and Apple silicon |
-| Linux | DEB, RPM, and TAR.GZ, x64 and ARM64 |
+| Linux | DEB, RPM, pacman `.pkg.tar.zst`, PKGBUILD bundle, and TAR.GZ, x64 and ARM64 |
 | Docker Compose | Portable source bundles for Linux, macOS, and Windows |
 | Verification | `SHA256SUMS`, an SPDX SBOM, and an in-toto provenance statement |
+
+For pacman packaging, x86_64 targets Arch Linux while aarch64 targets Arch Linux ARM / compatible pacman-based aarch64 systems. Both are built from the same tested native runtime payload. Pacman packages use `sysusers.d`/`tmpfiles.d` for the service identity and retained data directory and intentionally do not auto-enable `dosehearth.service`. Each architecture also receives a versioned PKGBUILD bundle whose checksums pin the matching portable Linux archive.
 
 `packaging/release/asset-policy.json` is the executable definition of that list.
 The publish job refuses to release unless every pattern matches exactly one

@@ -1,0 +1,48 @@
+# Maintainer: Varun S V <Varun-SV@users.noreply.github.com>
+pkgname=dosehearth-server
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc='Self-hosted DoseHearth household medication server'
+arch=('@CARCH@')
+url='https://github.com/Varun-SV/DoseHearth'
+license=('custom')
+depends=('glibc' 'systemd')
+optdepends=('xdg-utils: open the web admin with dosehearth open')
+install=dosehearth.install
+
+_release_version='@RELEASE_VERSION@'
+_payload='DoseHearth-Server-@RELEASE_VERSION@-linux-@PRODUCT_ARCH@-UNSIGNED'
+
+source=(
+  '@PORTABLE_FILENAME@'
+  'dosehearth.service'
+  'dosehearth.install'
+  'dosehearth.sysusers'
+  'dosehearth.tmpfiles'
+)
+sha256sums=(
+  '@PORTABLE_SHA256@'
+  '@SERVICE_SHA256@'
+  '@INSTALL_SHA256@'
+  '@SYSUSERS_SHA256@'
+  '@TMPFILES_SHA256@'
+)
+
+package() {
+  install -Dm755 "$srcdir/$_payload/runtime/dosehearth-server" \
+    "$pkgdir/opt/dosehearth/dosehearth-server"
+  install -Dm755 "$srcdir/$_payload/dosehearth" \
+    "$pkgdir/usr/bin/dosehearth"
+  install -Dm644 "$srcdir/dosehearth.service" \
+    "$pkgdir/usr/lib/systemd/system/dosehearth.service"
+  install -Dm644 "$srcdir/dosehearth.sysusers" \
+    "$pkgdir/usr/lib/sysusers.d/dosehearth.conf"
+  install -Dm644 "$srcdir/dosehearth.tmpfiles" \
+    "$pkgdir/usr/lib/tmpfiles.d/dosehearth.conf"
+  install -Dm644 "$srcdir/$_payload/README-NATIVE.md" \
+    "$pkgdir/usr/share/doc/dosehearth-server/README-NATIVE.md"
+  install -Dm644 "$srcdir/$_payload/EARLY-RELEASE-NOTICE.md" \
+    "$pkgdir/usr/share/doc/dosehearth-server/EARLY-RELEASE-NOTICE.md"
+  install -Dm644 "$srcdir/$_payload/LICENSE.md" \
+    "$pkgdir/usr/share/licenses/dosehearth-server/LICENSE"
+}

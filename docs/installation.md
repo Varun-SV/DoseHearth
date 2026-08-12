@@ -12,15 +12,31 @@ DoseHearth currently publishes early pre-alpha release assets for Windows, macOS
 | Windows desktop MSI or portable ZIP | x64, ARM64 | No |
 | Windows Server MSI or portable ZIP | Official Windows Server architecture | No |
 | macOS PKG or portable ZIP | Intel, Apple silicon | No |
-| Linux DEB, RPM, or TAR.GZ | x64, ARM64 | No |
+| Linux DEB, RPM, pacman `.pkg.tar.zst`, or TAR.GZ | x64, ARM64 | No |
 | Docker Compose | x64, ARM64 | Yes; optional operator route |
 
 The [Downloads](downloads.md) page lists the assets from the most recent published release, grouped by platform, and is regenerated whenever a release is published. Only assets attached to a published, versioned [GitHub Release](https://github.com/Varun-SV/DoseHearth/releases) are official downloads. Expiring Actions artifacts and developer bundles are not installers.
 
+### Arch Linux and pacman
+
+Each coordinated release includes native pacman packages in `.pkg.tar.zst` format for x86_64 and aarch64, plus an architecture-specific `PKGBUILD` source bundle. Install the prebuilt package with:
+
+```bash
+sudo pacman -U DoseHearth-Server-<version>-linux-x64-UNSIGNED-x86_64.pkg.tar.zst
+# Arch Linux ARM / aarch64:
+sudo pacman -U DoseHearth-Server-<version>-linux-arm64-UNSIGNED-aarch64.pkg.tar.zst
+```
+
+Arch packages follow the distribution convention of **not enabling services automatically**. After installation, enable and start `dosehearth.service` when ready. The package ships `sysusers.d` and `tmpfiles.d` definitions so pacman's systemd hooks create the unprivileged `dosehearth` account and retained `/var/lib/dosehearth` directory without making household data package-owned.
+
+The x86_64 artifact targets Arch Linux. The aarch64 artifact targets Arch Linux ARM / compatible pacman-based aarch64 systems; upstream Arch Linux itself officially targets x86_64.
+
+To inspect or rebuild the package, extract the matching `DoseHearth-Server-<version>-linux-<architecture>-PKGBUILD.tar`, download the matching `...-UNSIGNED.tar.gz` portable archive from the same release into that directory, review the recipe/support files, then run `makepkg -si`. The generated PKGBUILD pins the portable archive and support files by SHA-256.
+
 ## What the native installer does
 
 - Installs the DoseHearth server runtime and embedded web administration assets.
-- Registers a Windows service, Linux systemd service, or macOS launch daemon as appropriate.
+- Registers a Windows service, Linux systemd service, or macOS launch daemon as appropriate. Arch/pacman packages install the unit but leave enablement to the operator.
 - Starts with the administration service bound to `127.0.0.1:8765`.
 - Persists host networking in the retained DoseHearth data directory.
 - Keeps the household data directory when the application is uninstalled.

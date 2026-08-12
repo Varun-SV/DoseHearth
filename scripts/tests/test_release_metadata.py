@@ -32,9 +32,13 @@ class ReleaseMetadataTests(unittest.TestCase):
             f"DoseHearth-Server-{version}-macos-arm64{desktop_label}.zip",
             f"DoseHearth-Server-{version}-linux-x64-UNSIGNED-amd64.deb",
             f"DoseHearth-Server-{version}-linux-x64-UNSIGNED-x86_64.rpm",
+            f"DoseHearth-Server-{version}-linux-x64-UNSIGNED-x86_64.pkg.tar.zst",
+            f"DoseHearth-Server-{version}-linux-x64-PKGBUILD.tar",
             f"DoseHearth-Server-{version}-linux-x64-UNSIGNED.tar.gz",
             f"DoseHearth-Server-{version}-linux-arm64-UNSIGNED-arm64.deb",
             f"DoseHearth-Server-{version}-linux-arm64-UNSIGNED-aarch64.rpm",
+            f"DoseHearth-Server-{version}-linux-arm64-UNSIGNED-aarch64.pkg.tar.zst",
+            f"DoseHearth-Server-{version}-linux-arm64-PKGBUILD.tar",
             f"DoseHearth-Server-{version}-linux-arm64-UNSIGNED.tar.gz",
             f"dosehearth-setup-{version}-linux-x86_64.tar.gz",
             f"dosehearth-setup-{version}-linux-aarch64.tar.gz",
@@ -78,7 +82,7 @@ class ReleaseMetadataTests(unittest.TestCase):
                 directory = Path(temporary)
                 self._write_complete_matrix(directory, "1.2.3-beta.1", signed=signed)
                 assets = release_metadata.validate(directory, "1.2.3-beta.1")
-                self.assertEqual(len(assets), 22)
+                self.assertEqual(len(assets), 26)
 
 
 if __name__ == "__main__":

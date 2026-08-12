@@ -18,17 +18,23 @@ case "$architecture" in
     nfpm_arch=amd64
     deb_arch=amd64
     rpm_arch=x86_64
+    archlinux_arch=x86_64
     ;;
   arm64)
     nfpm_arch=arm64
     deb_arch=arm64
     rpm_arch=aarch64
+    archlinux_arch=aarch64
     ;;
   *) usage ;;
 esac
 
 command -v nfpm >/dev/null 2>&1 || {
   printf 'nfpm is required to build Linux packages.\n' >&2
+  exit 1
+}
+command -v python3 >/dev/null 2>&1 || {
+  printf 'python3 is required to build the Arch PKGBUILD bundle.\n' >&2
   exit 1
 }
 
@@ -55,7 +61,19 @@ VERSION=$version NFPM_ARCH=$nfpm_arch nfpm package \
   --config "$repo_root/packaging/linux/nfpm.yaml" \
   --packager rpm \
   --target "$output_dir/DoseHearth-Server-$version-linux-$architecture-UNSIGNED-$rpm_arch.rpm"
+arch_package="$output_dir/DoseHearth-Server-$version-linux-$architecture-UNSIGNED-$archlinux_arch.pkg.tar.zst"
+VERSION=$version ARCHLINUX_ARCH=$archlinux_arch nfpm package \
+  --config "$repo_root/packaging/arch/nfpm.yaml" \
+  --packager archlinux \
+  --target "$arch_package"
 
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='UTC 1970-01-01' \
   -czf "$portable.tar.gz" -C "$output_dir" "$(basename "$portable")"
+python3 "$repo_root/scripts/release/build_arch_pkgbuild_bundle.py" \
+  --version "$version" \
+  --architecture "$architecture" \
+  --portable-archive "$portable.tar.gz" \
+  --output-dir "$output_dir" >/dev/null
+test -s "$arch_package"
+test -s "$output_dir/DoseHearth-Server-$version-linux-$architecture-PKGBUILD.tar"
 rm -rf "$portable" "$stage"
