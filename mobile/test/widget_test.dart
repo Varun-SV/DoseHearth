@@ -21,7 +21,10 @@ Future<void> _signIn(WidgetTester tester, String loginName) async {
   await tester.enterText(find.byKey(const Key('server-url')), 'https://dosehearth.test');
   await tester.enterText(find.byKey(const Key('login-name')), loginName);
   await tester.enterText(find.byKey(const Key('login-password')), 'password');
-  await tester.tap(find.byKey(const Key('sign-in')));
+  final Finder signIn = find.byKey(const Key('sign-in'));
+  await tester.ensureVisible(signIn);
+  await tester.pumpAndSettle();
+  await tester.tap(signIn);
   await tester.pumpAndSettle();
 }
 
