@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 from dosehearth.native import main
 from dosehearth.network import (
     NetworkConfig,
+    NetworkConfigurationError,
     load_network_config,
     publish_admin_url,
     save_network_config,
@@ -105,6 +107,20 @@ def test_network_configuration_round_trips_atomically(tmp_path: Path) -> None:
     assert payload["advertised_url"] == "https://dosehearth.home.arpa:9443"
 
 
+def test_load_network_config_wraps_permission_errors(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "network.json"
+    original_exists = Path.exists
+
+    def denied_exists(candidate: Path) -> bool:
+        if candidate == path:
+            raise PermissionError("permission denied by test")
+        return original_exists(candidate)
+
+    monkeypatch.setattr(Path, "exists", denied_exists)
+    with pytest.raises(NetworkConfigurationError, match="permission denied by test"):
+        load_network_config(tmp_path)
+
+
 def test_network_cli_persists_generic_configuration(tmp_path: Path, capsys) -> None:
     result = main(
         [
@@ -125,6 +141,23 @@ def test_network_cli_persists_generic_configuration(tmp_path: Path, capsys) -> N
     assert written["restart_required"] is True
     assert written["config"]["listen_mode"] == "all"
     assert load_network_config(tmp_path).advertised_url == "https://dosehearth.private.example"
+
+
+def test_network_set_validation_is_reported_without_pydantic_traceback(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                "address",
+            ]
+        )
+    message = str(exc_info.value)
+    assert message.startswith("invalid network configuration:")
+    assert "listen_address is required when listen_mode is address" in message
 
 
 def test_network_url_command_prints_advertised_url(tmp_path: Path, capsys) -> None:
@@ -156,6 +189,19 @@ def test_admin_url_marker_is_public_and_contains_only_client_endpoint(
         assert marker.stat().st_mode & 0o777 == 0o644
 
 
+def test_admin_url_marker_uses_effective_runtime_endpoint(tmp_path: Path, monkeypatch) -> None:
+    marker = tmp_path / "run" / "admin-url"
+    monkeypatch.setenv("DOSEHEARTH_ADMIN_URL_FILE", str(marker))
+    publish_admin_url(
+        tmp_path,
+        NetworkConfig(),
+        host="127.0.0.2",
+        port=9000,
+        tls_enabled=True,
+    )
+    assert marker.read_text(encoding="utf-8") == "https://127.0.0.2:9000\n"
+
+
 def test_network_save_preserves_existing_posix_owner(tmp_path: Path) -> None:
     config = NetworkConfig()
     path = save_network_config(tmp_path, config)
@@ -163,3 +209,34 @@ def test_network_save_preserves_existing_posix_owner(tmp_path: Path) -> None:
     save_network_config(tmp_path, NetworkConfig(listen_mode="all"))
     after = path.stat()
     assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native launcher is a POSIX shell script")
+def test_launcher_network_url_never_falls_back_to_protected_config(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    launcher = repo_root / "packaging" / "native" / "dosehearth"
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    fake_server = runtime_dir / "dosehearth-server"
+    fake_server.write_text(
+        "#!/bin/sh\necho unexpected-runtime-call >&2\nexit 99\n",
+        encoding="utf-8",
+    )
+    fake_server.chmod(0o755)
+
+    env = os.environ.copy()
+    env.pop("DOSEHEARTH_ADMIN_URL", None)
+    env["DOSEHEARTH_RUNTIME_DIR"] = str(runtime_dir)
+    env["DOSEHEARTH_DATA_DIR"] = str(tmp_path / "protected-data")
+    env["DOSEHEARTH_ADMIN_URL_FILE"] = str(tmp_path / "missing-admin-url")
+    result = subprocess.run(
+        [str(launcher), "network", "url"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 1
+    assert "preferred URL is not available yet" in result.stderr
+    assert "unexpected-runtime-call" not in result.stderr
