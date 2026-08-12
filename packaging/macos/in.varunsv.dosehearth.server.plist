@@ -11,6 +11,11 @@
     <string>--data-dir</string>
     <string>/Library/Application Support/DoseHearth/data</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DOSEHEARTH_ADMIN_URL_FILE</key>
+    <string>/Library/Application Support/DoseHearth/admin-url.txt</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

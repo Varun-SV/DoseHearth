@@ -217,7 +217,7 @@ jobs:
           test "$(find "$output" -maxdepth 1 -name '*.deb' | wc -l)" -eq 1
           test "$(find "$output" -maxdepth 1 -name '*.rpm' | wc -l)" -eq 1
           test "$(find "$output" -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1
-      - name: Test install, restart, and data-retaining uninstall
+      - name: Test install, network policy, restart, and data-retaining uninstall
         shell: bash
         run: |
           set -euo pipefail
@@ -226,9 +226,26 @@ jobs:
           sudo dpkg --install "$package"
           curl --fail --retry 15 --retry-connrefused --retry-delay 2 \
             http://127.0.0.1:8765/healthz
+
+          # Exercise the installed, vendor-neutral host network policy rather
+          # than validating only the loopback default.
+          sudo dosehearth network set \
+            --listen-mode all \
+            --port 8765 \
+            --advertised-url http://dosehearth.test:8765
           sudo systemctl restart dosehearth.service
           curl --fail --retry 10 --retry-connrefused --retry-delay 2 \
             http://127.0.0.1:8765/healthz
+          test "$(cat /run/dosehearth/admin-url)" = 'http://dosehearth.test:8765'
+          sudo -u dosehearth test -r /var/lib/dosehearth/network.json
+          test "$(sudo stat -c '%U:%G' /var/lib/dosehearth/network.json)" = 'dosehearth:dosehearth'
+
+          sudo dosehearth network set --listen-mode local --port 8765
+          sudo systemctl restart dosehearth.service
+          curl --fail --retry 10 --retry-connrefused --retry-delay 2 \
+            http://127.0.0.1:8765/healthz
+          test "$(cat /run/dosehearth/admin-url)" = 'http://127.0.0.1:8765'
+
           sudo touch /var/lib/dosehearth/release-lifecycle-probe
           sudo dpkg --remove dosehearth-server
           sudo test -f /var/lib/dosehearth/release-lifecycle-probe

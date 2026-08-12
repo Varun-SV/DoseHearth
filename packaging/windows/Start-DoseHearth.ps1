@@ -15,4 +15,9 @@ if (-not $Existing) {
   Start-Process -FilePath $Server -ArgumentList @('serve', '--data-dir', $DataDirectory) `
     -WorkingDirectory $RuntimeDirectory -WindowStyle Hidden
 }
-Start-Process 'http://127.0.0.1:8765'
+
+$AdminUrl = (& $Server network url --data-dir $DataDirectory).Trim()
+if (-not $AdminUrl) {
+  $AdminUrl = 'http://127.0.0.1:8765'
+}
+Start-Process $AdminUrl

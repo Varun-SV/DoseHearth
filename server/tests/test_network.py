@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from dosehearth.native import main
+from dosehearth.network import (
+    NetworkConfig,
+    NetworkConfigurationError,
+    load_network_config,
+    publish_admin_url,
+    save_network_config,
+)
+
+
+def test_network_defaults_are_loopback_only() -> None:
+    config = NetworkConfig()
+    assert config.listen_mode == "local"
+    assert config.bind_host == "127.0.0.1"
+    assert config.port == 8765
+    assert config.browser_url == "http://127.0.0.1:8765"
+
+
+def test_all_interfaces_is_vendor_neutral() -> None:
+    config = NetworkConfig(
+        listen_mode="all",
+        advertised_url="https://dosehearth.private.example",
+    )
+    assert config.bind_host == "0.0.0.0"
+    assert config.browser_url == "https://dosehearth.private.example"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "192.168.50.20",
+        "10.7.0.4",
+        "100.64.1.2",
+        "fd7a:115c:a1e0::10",
+        "dosehearth.home.arpa",
+        "dosehearth.vpn.internal",
+    ],
+)
+def test_specific_bind_accepts_ip_or_hostname(target: str) -> None:
+    config = NetworkConfig(listen_mode="address", listen_address=target)
+    assert config.bind_host == target
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["", "-bad.example", "bad-.example", "bad name", "https://example.com"],
+)
+def test_specific_bind_rejects_invalid_host_targets(target: str) -> None:
+    with pytest.raises(ValidationError):
+        NetworkConfig(listen_mode="address", listen_address=target)
+
+
+def test_advertised_url_is_separate_from_bind_target() -> None:
+    config = NetworkConfig(
+        listen_mode="address",
+        listen_address="10.20.30.40",
+        advertised_url="https://meds.example.internal:9443/",
+    )
+    assert config.bind_host == "10.20.30.40"
+    assert config.advertised_url == "https://meds.example.internal:9443"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "meds.example.internal",
+        "ftp://meds.example.internal",
+        "https://user:secret@meds.example.internal",
+        "https://meds.example.internal/path",
+        "https://meds.example.internal/?token=secret",
+    ],
+)
+def test_invalid_advertised_urls_fail_closed(url: str) -> None:
+    with pytest.raises(ValidationError):
+        NetworkConfig(advertised_url=url)
+
+
+def test_tls_certificate_and_key_are_atomic_pair() -> None:
+    with pytest.raises(ValidationError):
+        NetworkConfig(tls_certificate="server.crt")
+    with pytest.raises(ValidationError):
+        NetworkConfig(tls_private_key="server.key")
+
+
+def test_network_configuration_round_trips_atomically(tmp_path: Path) -> None:
+    config = NetworkConfig(
+        listen_mode="address",
+        listen_address="dosehearth.home.arpa",
+        port=9443,
+        advertised_url="https://dosehearth.home.arpa:9443",
+    )
+    path = save_network_config(tmp_path, config)
+    assert path == tmp_path / "network.json"
+    assert load_network_config(tmp_path) == config
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["listen_mode"] == "address"
+    assert payload["advertised_url"] == "https://dosehearth.home.arpa:9443"
+
+
+def test_load_network_config_wraps_permission_errors(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "network.json"
+    original_exists = Path.exists
+
+    def denied_exists(candidate: Path) -> bool:
+        if candidate == path:
+            raise PermissionError("permission denied by test")
+        return original_exists(candidate)
+
+    monkeypatch.setattr(Path, "exists", denied_exists)
+    with pytest.raises(NetworkConfigurationError, match="permission denied by test"):
+        load_network_config(tmp_path)
+
+
+def test_network_cli_persists_generic_configuration(tmp_path: Path, capsys) -> None:
+    result = main(
+        [
+            "network",
+            "set",
+            "--data-dir",
+            str(tmp_path),
+            "--listen-mode",
+            "all",
+            "--port",
+            "8765",
+            "--advertised-url",
+            "https://dosehearth.private.example",
+        ]
+    )
+    assert result == 0
+    written = json.loads(capsys.readouterr().out)
+    assert written["restart_required"] is True
+    assert written["config"]["listen_mode"] == "all"
+    assert load_network_config(tmp_path).advertised_url == "https://dosehearth.private.example"
+
+
+def test_network_set_validation_is_reported_without_pydantic_traceback(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                "address",
+            ]
+        )
+    message = str(exc_info.value)
+    assert message.startswith("invalid network configuration:")
+    assert "listen_address is required when listen_mode is address" in message
+
+
+def test_network_url_command_prints_advertised_url(tmp_path: Path, capsys) -> None:
+    save_network_config(
+        tmp_path,
+        NetworkConfig(
+            listen_mode="all",
+            advertised_url="https://dosehearth.vpn.internal",
+        ),
+    )
+    assert main(["network", "url", "--data-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.strip() == "https://dosehearth.vpn.internal"
+
+
+def test_admin_url_marker_is_public_and_contains_only_client_endpoint(
+    tmp_path: Path, monkeypatch
+) -> None:
+    marker = tmp_path / "run" / "admin-url"
+    monkeypatch.setenv("DOSEHEARTH_ADMIN_URL_FILE", str(marker))
+    config = NetworkConfig(
+        listen_mode="all",
+        advertised_url="https://dosehearth.private.example",
+        tls_certificate="/secret/server.crt",
+        tls_private_key="/secret/server.key",
+    )
+    publish_admin_url(tmp_path, config)
+    assert marker.read_text(encoding="utf-8") == "https://dosehearth.private.example\n"
+    if os.name != "nt":
+        assert marker.stat().st_mode & 0o777 == 0o644
+
+
+def test_admin_url_marker_uses_effective_runtime_endpoint(tmp_path: Path, monkeypatch) -> None:
+    marker = tmp_path / "run" / "admin-url"
+    monkeypatch.setenv("DOSEHEARTH_ADMIN_URL_FILE", str(marker))
+    publish_admin_url(
+        tmp_path,
+        NetworkConfig(),
+        host="127.0.0.2",
+        port=9000,
+        tls_enabled=True,
+    )
+    assert marker.read_text(encoding="utf-8") == "https://127.0.0.2:9000\n"
+
+
+def test_network_save_preserves_existing_posix_owner(tmp_path: Path) -> None:
+    config = NetworkConfig()
+    path = save_network_config(tmp_path, config)
+    before = path.stat()
+    save_network_config(tmp_path, NetworkConfig(listen_mode="all"))
+    after = path.stat()
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native launcher is a POSIX shell script")
+def test_launcher_network_url_never_falls_back_to_protected_config(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    launcher = repo_root / "packaging" / "native" / "dosehearth"
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    fake_server = runtime_dir / "dosehearth-server"
+    fake_server.write_text(
+        "#!/bin/sh\necho unexpected-runtime-call >&2\nexit 99\n",
+        encoding="utf-8",
+    )
+    fake_server.chmod(0o755)
+
+    env = os.environ.copy()
+    env.pop("DOSEHEARTH_ADMIN_URL", None)
+    env["DOSEHEARTH_RUNTIME_DIR"] = str(runtime_dir)
+    env["DOSEHEARTH_DATA_DIR"] = str(tmp_path / "protected-data")
+    env["DOSEHEARTH_ADMIN_URL_FILE"] = str(tmp_path / "missing-admin-url")
+    result = subprocess.run(
+        [str(launcher), "network", "url"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 1
+    assert "preferred URL is not available yet" in result.stderr
+    assert "unexpected-runtime-call" not in result.stderr
