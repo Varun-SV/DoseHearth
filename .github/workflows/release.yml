@@ -353,12 +353,114 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  android-mobile:
+    name: Android APK/AAB release assets
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Apply coordinated product version
+        run: >-
+          python ../scripts/release/versioning.py apply
+          --version "${{ needs.prepare.outputs.version }}"
+          --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Configure Android release signing
+        id: signing
+        shell: bash
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          names=(
+            ANDROID_RELEASE_KEYSTORE_BASE64
+            ANDROID_RELEASE_KEY_ALIAS
+            ANDROID_RELEASE_KEY_PASSWORD
+            ANDROID_RELEASE_STORE_PASSWORD
+          )
+          present=0
+          for name in "${names[@]}"; do
+            [[ -n "${!name:-}" ]] && present=$((present + 1))
+          done
+          if [[ "$present" -ne 0 && "$present" -ne "${#names[@]}" ]]; then
+            echo "Android release signing is only partially configured." >&2
+            exit 1
+          fi
+          if [[ "$present" -eq "${#names[@]}" ]]; then
+            printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > android/release-key.jks
+            {
+              printf 'storePassword=%s\n' "$ANDROID_RELEASE_STORE_PASSWORD"
+              printf 'keyPassword=%s\n' "$ANDROID_RELEASE_KEY_PASSWORD"
+              printf 'keyAlias=%s\n' "$ANDROID_RELEASE_KEY_ALIAS"
+              printf 'storeFile=%s\n' "$GITHUB_WORKSPACE/mobile/android/release-key.jks"
+            } > android/key.properties
+            echo 'label=PERMANENT-KEY' >> "$GITHUB_OUTPUT"
+          else
+            rm -f android/key.properties android/release-key.jks
+            echo '::warning::Android permanent signing secrets are not configured; publishing explicitly DEVELOPMENT-SIGNED bootstrap assets.'
+            echo 'label=DEVELOPMENT-SIGNED' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Build release-mode APK
+        run: flutter build apk --release
+      - name: Build release-mode AAB
+        run: flutter build appbundle --release
+      - name: Verify and stage Android release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          aab=build/app/outputs/bundle/release/app-release.aab
+          test -s "$apk"
+          test -s "$aab"
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -1)
+          test -n "$apksigner"
+          "$apksigner" verify --verbose --print-certs "$apk"
+          jarsigner -verify "$aab"
+          mkdir -p dist/android
+          version="${{ needs.prepare.outputs.version }}"
+          label="${{ steps.signing.outputs.label }}"
+          cp "$apk" "dist/android/DoseHearth-Mobile-${version}-android-${label}.apk"
+          cp "$aab" "dist/android/DoseHearth-Mobile-${version}-android-${label}.aab"
+      - name: Remove Android signing material
+        if: always()
+        shell: bash
+        run: rm -f android/key.properties android/release-key.jks
+      - name: Upload Android release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-android
+          path: mobile/dist/android/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: needs.prepare.outputs.release_enabled == 'true'
     needs:
       - prepare
       - native-server
       - docker-bundles
+      - android-mobile
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

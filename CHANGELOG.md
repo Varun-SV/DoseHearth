@@ -6,6 +6,18 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.4 - 2026-08-12
+
+### Added
+
+- Coordinated GitHub releases now build and publish a versioned Android APK and AAB alongside the server and Docker assets, so the Android client is directly downloadable from the release page.
+- Android release builds consume the permanent update-key secret group when configured and verify both APK and AAB signatures before publication.
+
+### Changed
+
+- If Android release signing secrets are not configured yet, the pipeline still produces explicitly named `DEVELOPMENT-SIGNED` bootstrap assets and warns that they cannot be upgraded in place after switching to the permanent key.
+- Mobile authentication now uses the DoseHearth server's role and profile scope, encrypted session persistence, revocation-aware cache cleanup, and fail-closed routing instead of the earlier mock role selector.
+
 ## 0.1.3 - 2026-08-12
 
 ### Fixed

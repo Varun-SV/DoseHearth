@@ -259,26 +259,46 @@ class OfflinePrivacyBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
+      key: const Key('preview-data-warning'),
+      width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
       decoration: const BoxDecoration(
-        color: Colors.white,
-        border: Border(top: BorderSide(color: AppPalette.border)),
+        color: AppPalette.orangeSoft,
+        border: Border(top: BorderSide(color: AppPalette.orange)),
       ),
-      child: const Row(
+      child: const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Icon(Icons.cloud_done_outlined, size: 16, color: AppPalette.green),
-          SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              'Offline-first · demo changes stay local',
-              style: TextStyle(color: AppPalette.muted, fontSize: 10),
-            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Icon(Icons.warning_amber_rounded, size: 17, color: AppPalette.orange),
+              SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  'PREVIEW DATA ONLY · Medication cards above are synthetic UI examples — not records from your DoseHearth server.',
+                  style: TextStyle(
+                    color: AppPalette.ink,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w900,
+                    height: 1.25,
+                  ),
+                ),
+              ),
+            ],
           ),
-          Icon(Icons.lock_outline_rounded, size: 14, color: AppPalette.muted),
-          SizedBox(width: 4),
-          Text(
-            'Private · Pre-alpha',
-            style: TextStyle(color: AppPalette.muted, fontSize: 10),
+          SizedBox(height: 5),
+          Row(
+            children: <Widget>[
+              Icon(Icons.lock_outline_rounded, size: 13, color: AppPalette.muted),
+              SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  'Real medication sync is not connected yet · Private · Pre-alpha',
+                  style: TextStyle(color: AppPalette.muted, fontSize: 9),
+                ),
+              ),
+            ],
           ),
         ],
       ),

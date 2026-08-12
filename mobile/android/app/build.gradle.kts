@@ -1,7 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val releaseSigningConfigured = keystorePropertiesFile.exists()
+if (releaseSigningConfigured) {
+    keystorePropertiesFile.inputStream().use(keystoreProperties::load)
+    val required = listOf("storePassword", "keyPassword", "keyAlias", "storeFile")
+    require(required.all { !keystoreProperties.getProperty(it).isNullOrBlank() }) {
+        "Android release key.properties is incomplete"
+    }
 }
 
 android {
@@ -23,12 +36,27 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            create("release") {
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Early CI artifacts are intentionally development-signed. Production
-            // Android signing will be injected from repository secrets in the
-            // coordinated release pipeline once the permanent key is configured.
-            signingConfig = signingConfigs.getByName("debug")
+            // Normal CI intentionally falls back to the debug key. The coordinated
+            // release workflow injects key.properties when the permanent Android
+            // update-key secret group is configured.
+            signingConfig = if (releaseSigningConfigured) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }
