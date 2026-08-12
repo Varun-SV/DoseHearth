@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 
 from dosehearth.access import (
     accessible_medication_ids,
-    accessible_profile_ids,
     require_medication_access,
 )
 from dosehearth.auth import CurrentPrincipal, RequireMember
@@ -172,12 +171,15 @@ def forecast(
 
     medication = require_medication_access(session, principal, medication_id)
     try:
+        # Access to the medication is binary (require_medication_access 404s
+        # otherwise), so once granted the forecast must reflect true total
+        # consumption from every regimen against the shared stock, not just
+        # the regimens tied to profiles this caller can otherwise see.
         result = forecast_medication(
             session,
             principal.household_id,
             medication,
             expiry_warning_days=expiry_warning_days,
-            profile_ids=accessible_profile_ids(session, principal),
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
