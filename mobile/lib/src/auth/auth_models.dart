@@ -16,13 +16,6 @@ extension ProfileScopeModeWire on ProfileScopeMode {
 class ProfileScope {
   const ProfileScope({required this.mode, required this.profileIds});
 
-  final ProfileScopeMode mode;
-  final List<String> profileIds;
-
-  bool get householdWide => mode == ProfileScopeMode.household;
-
-  Set<String> get profileIdSet => Set<String>.unmodifiable(profileIds);
-
   factory ProfileScope.fromJson(Map<String, Object?> json) {
     final Object? rawIds = json['profile_ids'];
     return ProfileScope(
@@ -32,6 +25,13 @@ class ProfileScope {
           : const <String>[],
     );
   }
+
+  final ProfileScopeMode mode;
+  final List<String> profileIds;
+
+  bool get householdWide => mode == ProfileScopeMode.household;
+
+  Set<String> get profileIdSet => Set<String>.unmodifiable(profileIds);
 
   Map<String, Object?> toJson() => <String, Object?>{
         'mode': mode.wireName,
@@ -52,34 +52,6 @@ class AuthSession {
     required this.passwordResetRequired,
     required this.profileScope,
   });
-
-  final String serverUrl;
-  final String accessToken;
-  final DateTime expiresAt;
-  final String accountId;
-  final String householdId;
-  final String loginName;
-  final String displayName;
-  final String role;
-  final bool passwordResetRequired;
-  final ProfileScope profileScope;
-
-  bool get isExpired => !expiresAt.toUtc().isAfter(DateTime.now().toUtc());
-
-  AuthSession withPrincipal(PrincipalSnapshot principal) {
-    return AuthSession(
-      serverUrl: serverUrl,
-      accessToken: accessToken,
-      expiresAt: expiresAt,
-      accountId: principal.accountId,
-      householdId: principal.householdId,
-      loginName: principal.loginName,
-      displayName: principal.displayName,
-      role: principal.role,
-      passwordResetRequired: principal.passwordResetRequired,
-      profileScope: principal.profileScope,
-    );
-  }
 
   factory AuthSession.fromLoginJson({
     required String serverUrl,
@@ -123,6 +95,34 @@ class AuthSession {
     );
   }
 
+  final String serverUrl;
+  final String accessToken;
+  final DateTime expiresAt;
+  final String accountId;
+  final String householdId;
+  final String loginName;
+  final String displayName;
+  final String role;
+  final bool passwordResetRequired;
+  final ProfileScope profileScope;
+
+  bool get isExpired => !expiresAt.toUtc().isAfter(DateTime.now().toUtc());
+
+  AuthSession withPrincipal(PrincipalSnapshot principal) {
+    return AuthSession(
+      serverUrl: serverUrl,
+      accessToken: accessToken,
+      expiresAt: expiresAt,
+      accountId: principal.accountId,
+      householdId: principal.householdId,
+      loginName: principal.loginName,
+      displayName: principal.displayName,
+      role: principal.role,
+      passwordResetRequired: principal.passwordResetRequired,
+      profileScope: principal.profileScope,
+    );
+  }
+
   Map<String, Object?> toJson() => <String, Object?>{
         'server_url': serverUrl,
         'access_token': accessToken,
@@ -154,14 +154,6 @@ class PrincipalSnapshot {
     required this.profileScope,
   });
 
-  final String accountId;
-  final String householdId;
-  final String loginName;
-  final String displayName;
-  final String role;
-  final bool passwordResetRequired;
-  final ProfileScope profileScope;
-
   factory PrincipalSnapshot.fromJson(Map<String, Object?> json) {
     return PrincipalSnapshot(
       accountId: json['account_id']!.toString(),
@@ -177,4 +169,12 @@ class PrincipalSnapshot {
       ),
     );
   }
+
+  final String accountId;
+  final String householdId;
+  final String loginName;
+  final String displayName;
+  final String role;
+  final bool passwordResetRequired;
+  final ProfileScope profileScope;
 }
