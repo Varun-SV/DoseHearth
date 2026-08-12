@@ -16,6 +16,7 @@ void main() {
     await persistence.saveServerUrl(stored.serverUrl);
     await persistence.saveSession(stored);
     store.values['cache.profile:profile-1:medications'] = 'sensitive-cache';
+    store.values['outbox/device-1:1'] = 'sensitive-dose-event';
 
     final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
       ..meError = const AuthApiHttpException(401, 'authentication required');
@@ -31,6 +32,7 @@ void main() {
     expect(controller.session, isNull);
     expect(store.values.containsKey('auth.session.v1'), isFalse);
     expect(store.values.containsKey('cache.profile:profile-1:medications'), isFalse);
+    expect(store.values.containsKey('outbox/device-1:1'), isFalse);
   });
 
   test('persisted session stays booting until online validation resolves', () async {
@@ -160,12 +162,13 @@ void main() {
     expect(api.passwordCalls, 1);
   });
 
-  test('logout clears bearer material even when server revocation is offline', () async {
+  test('logout clears bearer and pending offline actions during an outage', () async {
     final FakeSecureStore store = FakeSecureStore();
     final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
     final AuthSession stored = sessionFor();
     await persistence.saveServerUrl(stored.serverUrl);
     await persistence.saveSession(stored);
+    store.values['outbox/device-1:1'] = 'pending-dose-event';
 
     final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
       ..principal = const PrincipalSnapshot(
@@ -192,6 +195,7 @@ void main() {
 
     expect(controller.phase, AuthPhase.signedOut);
     expect(store.values.containsKey('auth.session.v1'), isFalse);
+    expect(store.values.containsKey('outbox/device-1:1'), isFalse);
     expect(controller.session, isNull);
   });
 }
