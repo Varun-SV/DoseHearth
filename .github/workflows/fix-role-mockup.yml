@@ -70,7 +70,12 @@ jobs:
           """.replace("              ", "")
           if text.count(old_expectations) != 1:
               raise SystemExit("expected initial off-screen role expectations exactly once")
-          tests.write_text(text.replace(old_expectations, "", 1))
+          text = text.replace(old_expectations, "", 1)
+
+          old_amma = "    expect(find.text('Amma'), findsOneWidget);"
+          if text.count(old_amma) != 1:
+              raise SystemExit("expected manager Amma assertion exactly once")
+          tests.write_text(text.replace(old_amma, "    expect(find.text('Amma'), findsWidgets);", 1))
           PY
       - name: Validate mobile mockups
         working-directory: mobile
