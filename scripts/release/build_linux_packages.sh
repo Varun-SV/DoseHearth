@@ -38,6 +38,14 @@ command -v python3 >/dev/null 2>&1 || {
   exit 1
 }
 
+# Normalize the executable bits for every helper this builder consumes. Keep
+# this inside the builder so normal CI and the real release workflow have the
+# same safety net even when a checkout does not preserve tracked permissions.
+chmod 0755 \
+  "$repo_root/packaging/native/dosehearth" \
+  "$repo_root"/packaging/linux/*.sh \
+  "$repo_root"/packaging/arch/*.sh
+
 mkdir -p "$output_dir"
 output_dir=$(cd "$output_dir" && pwd)
 stage="$repo_root/dist/native"
