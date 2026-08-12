@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from dosehearth import __version__
 from dosehearth.migrate import ensure_current, verify_current
 from dosehearth.routers import (
+    ai_settings,
     auth,
     doses,
     household,
@@ -86,6 +87,7 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(ai_settings.router)
 app.include_router(members.router)
 app.include_router(profile_access.router)
 app.include_router(sessions.router)
@@ -107,6 +109,7 @@ def capabilities() -> dict[str, object]:
         "deployment_mode": os.getenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household"),
         "medical_capability": "administrative_only",
         "cloud_ai": False,
+        "external_ai_endpoint_configurable": True,
         "push_relay_enabled_by_default": False,
         "implemented": [
             "household_setup_and_authentication",
@@ -116,6 +119,7 @@ def capabilities() -> dict[str, object]:
             "timezone_and_dst_resolution",
             "dose_logging_with_offline_idempotency",
             "inventory_lots_transactions_and_runout_forecast",
+            "manager_ai_provider_configuration",
         ],
         "not_implemented": [
             "document_capture_and_ocr_extraction",

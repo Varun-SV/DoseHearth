@@ -345,6 +345,28 @@ class InventoryTransaction(Base):
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
 
+class AiSettings(Base):
+    """Manager-controlled OpenAI-compatible provider configuration.
+
+    The API key follows DoseHearth's existing host-at-rest policy and is never
+    serialized back through the API. A household-scoped primary key keeps this
+    safe when the PostgreSQL multi-household profile is enabled later.
+    """
+
+    __tablename__ = "ai_settings"
+
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), primary_key=True
+    )
+    base_url: Mapped[str | None] = mapped_column(Text)
+    api_key: Mapped[str | None] = mapped_column(Text)
+    ocr_model: Mapped[str | None] = mapped_column(Text)
+    vision_model: Mapped[str | None] = mapped_column(Text)
+    text_model: Mapped[str | None] = mapped_column(Text)
+    request_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     __table_args__ = (Index("audit_events_household_time_idx", "household_id", "occurred_at"),)

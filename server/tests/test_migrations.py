@@ -104,6 +104,7 @@ def test_every_household_scoped_table_is_migrated(migrated) -> None:
         "dose_events",
         "inventory_transactions",
         "audit_events",
+        "ai_settings",
     ):
         assert expected in tables, expected
 
