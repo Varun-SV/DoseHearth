@@ -102,7 +102,7 @@ class AndroidReminderActionGateway {
   }
 
   Future<void> dispose() async {
-    await _channel.setMethodCallHandler(null);
+    _channel.setMethodCallHandler(null);
     await _actions.close();
   }
 
