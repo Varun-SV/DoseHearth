@@ -2,7 +2,7 @@
 
 ## Release availability
 
-DoseHearth has not published an end-user release. The build pipeline described here produces Windows, macOS, and Linux packages, but nothing has been released and the project must not be used with production health data.
+DoseHearth currently publishes early pre-alpha release assets for Windows, macOS, Linux, Docker, and Android. These builds are for evaluation and must not be used with production health data.
 
 !!! success "Official installers are Docker-free"
     A published DoseHearth installer contains the server executable, the local web administration interface, and background-service integration. Installing Docker is **not** a prerequisite.
@@ -21,15 +21,17 @@ The [Downloads](downloads.md) page lists the assets from the most recent publish
 
 - Installs the DoseHearth server runtime and embedded web administration assets.
 - Registers a Windows service, Linux systemd service, or macOS launch daemon as appropriate.
-- Binds the administration service to `127.0.0.1:8765` by default.
+- Starts with the administration service bound to `127.0.0.1:8765`.
+- Persists host networking in the retained DoseHearth data directory.
 - Keeps the household data directory when the application is uninstalled.
 - Displays a clear early-release warning when the platform publisher certificate is not yet configured.
+- On Windows MSI installs, adds a per-user notification-area controller that starts at sign-in.
 
 The native package uses the embedded SQLite profile and creates the database on first start. The first-run wizard then creates the household and its first manager account. Selecting managed or external PostgreSQL for multi-household and care-organization installations is still configured by hand through `DOSEHEARTH_DATABASE_URL`.
 
 ## Current source evaluation
 
-Contributors can currently exercise the incomplete stack from a source checkout with Docker Compose. This is a development route, not a prerequisite inherited by future installers:
+Contributors can exercise the stack from a source checkout with Docker Compose. This is a development route, not a prerequisite inherited by native installers:
 
 ```bash
 cp .env.example .env
@@ -42,14 +44,55 @@ The `Developer Docker setup bundles` workflow produces short-lived ZIP/TAR.GZ co
 
 ## Connecting securely
 
-The installed service is deliberately local-only. For another device to connect:
+DoseHearth separates **where the server listens** from **how clients find it**. This keeps the networking model independent of Tailscale, WireGuard, ZeroTier, NetBird, OpenVPN, ordinary LANs, router DNS, internal DNS, and reverse proxies.
 
-1. Prefer a household VPN such as WireGuard or Tailscale; or
-2. Configure a trusted reverse proxy, valid certificate, DNS, and direct HTTPS.
+The stored native policy supports:
 
-Do not expose port 8765 directly to the internet. Remote-access and TLS setup must be reviewed before real household use becomes supported.
+- `local` — loopback only (`127.0.0.1`), the default;
+- `all` — all IPv4 interfaces (`0.0.0.0`);
+- `address` — a specific IP address or resolvable hostname;
+- an optional `advertised_url` used as the canonical client-facing URL; and
+- an optional TLS certificate/private-key pair for native HTTPS.
 
-## Verifying a future download
+Examples:
+
+```bash
+dosehearth network show
+
+dosehearth network set \
+  --listen-mode all \
+  --port 8765 \
+  --advertised-url https://dosehearth.home.arpa
+
+dosehearth network set \
+  --listen-mode address \
+  --listen-address 10.7.0.4 \
+  --port 8765 \
+  --advertised-url https://meds.private.example
+```
+
+A hostname is a first-class **advertised** endpoint and may also be used as an advanced bind target. For dynamic interfaces, binding to `all` and advertising a stable DNS name is usually more robust because DNS or VPN addresses may change without requiring the server to bind a different literal address.
+
+VPN or LAN reachability is not authentication. DoseHearth's own session and profile authorization still apply after a client reaches the service. Do not expose port 8765 directly to the public internet. Authenticated mobile access should use HTTPS, either with DoseHearth's native certificate/key settings or through a trusted reverse proxy.
+
+Operating-system firewall and routing policy remain under the host operator's control. A successful bind does not guarantee that another device can cross the host firewall.
+
+### Windows notification-area controller
+
+The Windows MSI installs a **DoseHearth Server** tray controller that starts when a user signs in and appears in the notification area / **Show hidden icons**. It can:
+
+- show whether the Windows service is running;
+- open the configured DoseHearth endpoint;
+- display active addresses reported by Windows, including VPN adapters without vendor-specific logic;
+- edit Local / All interfaces / Specific address-or-hostname networking;
+- configure the advertised URL and optional TLS certificate/key paths;
+- save host-level changes through a UAC-elevated helper and restart the service;
+- restart the service explicitly; and
+- open the retained logs directory.
+
+Quitting the controller does **not** stop the DoseHearth server.
+
+## Verifying a download
 
 Every coordinated release includes:
 

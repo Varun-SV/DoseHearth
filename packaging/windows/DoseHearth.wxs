@@ -35,6 +35,25 @@
             Remove="uninstall"
             Wait="yes" />
         </Component>
+
+        <Component Id="DoseHearthController" Guid="*" Bitness="always64">
+          <File
+            Id="DoseHearthControllerExe"
+            Source="runtime\DoseHearth.Controller.exe"
+            KeyPath="yes">
+            <Shortcut
+              Id="DoseHearthControllerShortcut"
+              Directory="ProgramMenuFolder"
+              Name="DoseHearth Server"
+              WorkingDirectory="INSTALLFOLDER" />
+          </File>
+          <RegistryValue
+            Root="HKLM"
+            Key="Software\Microsoft\Windows\CurrentVersion\Run"
+            Name="DoseHearth"
+            Type="string"
+            Value="&quot;[#DoseHearthControllerExe]&quot; --background" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -55,6 +74,7 @@
 
     <Feature Id="DoseHearthServer" Title="DoseHearth Server" Level="1">
       <ComponentRef Id="DoseHearthService" />
+      <ComponentRef Id="DoseHearthController" />
       <ComponentRef Id="DoseHearthDataDirectory" />
       <ComponentGroupRef Id="DoseHearthRuntimeFiles" />
     </Feature>
@@ -69,6 +89,7 @@
     <ComponentGroup Id="DoseHearthRuntimeFiles" Directory="INSTALLFOLDER">
       <Files Include="runtime\**">
         <Exclude Files="runtime\DoseHearth.Service.exe" />
+        <Exclude Files="runtime\DoseHearth.Controller.exe" />
       </Files>
     </ComponentGroup>
   </Fragment>

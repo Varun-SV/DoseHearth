@@ -16,14 +16,23 @@ Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $Stage 'runtime') | Out-Null
 Copy-Item (Join-Path $RuntimeDirectory '*') (Join-Path $Stage 'runtime') -Recurse
 
+$Rid = "win-$Architecture"
+
 # The service host is a small supervisor so Windows can run DoseHearth as a
 # real service that starts at boot, rather than only when someone signs in.
-$Rid = "win-$Architecture"
 dotnet publish (Join-Path $RepoRoot 'packaging/windows/service-host/DoseHearth.Service.csproj') `
   --configuration Release --runtime $Rid `
   --output (Join-Path $Stage 'service-host')
 Copy-Item (Join-Path $Stage 'service-host/DoseHearth.Service.exe') (Join-Path $Stage 'runtime')
 Remove-Item (Join-Path $Stage 'service-host') -Recurse -Force
+
+# The controller is intentionally a separate per-user process. A Windows
+# service cannot own a notification-area icon in a signed-in user's session.
+dotnet publish (Join-Path $RepoRoot 'packaging/windows/controller/DoseHearth.Controller.csproj') `
+  --configuration Release --runtime $Rid `
+  --output (Join-Path $Stage 'controller')
+Copy-Item (Join-Path $Stage 'controller/DoseHearth.Controller.exe') (Join-Path $Stage 'runtime')
+Remove-Item (Join-Path $Stage 'controller') -Recurse -Force
 
 Copy-Item (Join-Path $RepoRoot 'packaging/windows/Start-DoseHearth.ps1') $Stage
 Copy-Item (Join-Path $RepoRoot 'packaging/README-NATIVE.md') $Stage
@@ -60,6 +69,9 @@ $PortableRoot = Join-Path $OutputDirectory "DoseHearth-Server-$Version-windows-$
 Remove-Item $PortableRoot -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $PortableRoot | Out-Null
 Copy-Item (Join-Path $Stage 'runtime') $PortableRoot -Recurse
+# The tray controller manages the installed Windows service and ProgramData
+# configuration, so do not put it in the standalone portable archive.
+Remove-Item (Join-Path $PortableRoot 'runtime/DoseHearth.Controller.exe') -Force
 Copy-Item (Join-Path $Stage 'Start-DoseHearth.ps1') $PortableRoot
 Copy-Item (Join-Path $Stage 'README-NATIVE.md') $PortableRoot
 Copy-Item (Join-Path $Stage 'LICENSE.md') $PortableRoot
