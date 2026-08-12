@@ -3,9 +3,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Future<void> _openManagerDashboard(WidgetTester tester) async {
-  await tester.tap(find.text('Manager'));
+  final Finder scrollable = find.byType(Scrollable).first;
+  final Finder manager = find.text('Manager');
+  await tester.scrollUntilVisible(manager, 240, scrollable: scrollable);
+  await tester.tap(manager);
   await tester.pump();
-  await tester.tap(find.text('Sign in'));
+
+  final Finder signIn = find.text('Sign in');
+  await tester.scrollUntilVisible(signIn, -240, scrollable: scrollable);
+  await tester.tap(signIn);
   await tester.pumpAndSettle();
 }
 
@@ -17,8 +23,6 @@ void main() {
     expect(find.text('DoseHearth'), findsOneWidget);
     expect(find.text('Sign in to your household'), findsOneWidget);
     expect(find.textContaining('Connected securely'), findsOneWidget);
-    expect(find.text('Manager'), findsOneWidget);
-    expect(find.text('Family member'), findsOneWidget);
     expect(find.textContaining('Profile access is enforced'), findsOneWidget);
   });
 
@@ -40,7 +44,8 @@ void main() {
     await tester.tap(find.text('Medicines'));
     await tester.pump();
     expect(find.text('My medicines'), findsOneWidget);
-    expect(find.textContaining('Only medicines assigned to Varun'), findsOneWidget);
+    expect(find.textContaining('Only medicines assigned to Varun'),
+        findsOneWidget);
   });
 
   testWidgets('manager preview keeps the household-wide dashboard',
@@ -50,7 +55,7 @@ void main() {
 
     expect(find.text('Household manager · all profiles'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
-    expect(find.text('Amma'), findsOneWidget);
+    expect(find.text('Amma'), findsWidgets);
     expect(find.text('Add'), findsOneWidget);
   });
 

@@ -7,7 +7,8 @@ import 'ui.dart';
 enum DemoAccessRole { manager, member }
 
 extension on DemoAccessRole {
-  String get label => this == DemoAccessRole.manager ? 'Manager' : 'Family member';
+  String get label =>
+      this == DemoAccessRole.manager ? 'Manager' : 'Family member';
 
   String get description => this == DemoAccessRole.manager
       ? 'Household-wide administration and family oversight.'
@@ -201,11 +202,13 @@ class _RoleAwareLoginPageState extends State<RoleAwareLoginPage> {
             const SizedBox(height: 6),
             const Text(
               'This selector exists only in the design mockup. The production app will use the role returned by the server after login.',
-              style: TextStyle(color: AppPalette.muted, fontSize: 10, height: 1.35),
+              style: TextStyle(
+                  color: AppPalette.muted, fontSize: 10, height: 1.35),
             ),
             const SizedBox(height: 10),
             Row(
-              children: DemoAccessRole.values.map<Widget>((DemoAccessRole role) {
+              children:
+                  DemoAccessRole.values.map<Widget>((DemoAccessRole role) {
                 final bool selected = _previewRole == role;
                 return Expanded(
                   child: Padding(
@@ -276,9 +279,8 @@ class _RolePreviewCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color accent = role == DemoAccessRole.manager
-        ? AppPalette.violet
-        : AppPalette.green;
+    final Color accent =
+        role == DemoAccessRole.manager ? AppPalette.violet : AppPalette.green;
     return Material(
       color: selected ? accent.withValues(alpha: .08) : Colors.white,
       shape: RoundedRectangleBorder(
@@ -556,7 +558,7 @@ class _SelfOnlyBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SoftCard(
+    return const SoftCard(
       background: const Color(0xFFF2FAF7),
       borderColor: const Color(0xFFCDEBE1),
       child: const Row(
