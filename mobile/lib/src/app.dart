@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import 'presentation/home_shell.dart';
+import 'presentation/role_preview.dart';
 import 'presentation/ui.dart';
 
 class DoseHearthApp extends StatelessWidget {
@@ -87,7 +87,7 @@ class DoseHearthApp extends StatelessWidget {
           ),
         ),
       ),
-      home: const HouseholdHomeShell(),
+      home: const RoleAwareLoginPage(),
     );
   }
 }

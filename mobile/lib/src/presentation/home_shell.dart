@@ -33,14 +33,14 @@ class _HouseholdHomeShellState extends State<HouseholdHomeShell> {
 
     return Scaffold(
       appBar: AppBar(
-        toolbarHeight: 78,
+        toolbarHeight: 82,
         titleSpacing: 18,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             const DoseHearthLogo(compact: true),
-            const SizedBox(height: 2),
+            const SizedBox(height: 3),
             InkWell(
               borderRadius: BorderRadius.circular(999),
               onTap: _openConnection,
@@ -49,14 +49,15 @@ class _HouseholdHomeShellState extends State<HouseholdHomeShell> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    Icon(Icons.circle, color: AppPalette.green, size: 8),
-                    SizedBox(width: 6),
+                    Icon(Icons.admin_panel_settings_outlined,
+                        color: AppPalette.violet, size: 13),
+                    SizedBox(width: 5),
                     Text(
-                      'Household connected · demo',
+                      'Household manager · all profiles',
                       style: TextStyle(
                         color: AppPalette.muted,
                         fontSize: 10,
-                        fontWeight: FontWeight.w600,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                     SizedBox(width: 3),
