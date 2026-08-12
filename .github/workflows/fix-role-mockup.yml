@@ -1,0 +1,99 @@
+name: Fix role mockup analyzer findings
+
+on:
+  push:
+    branches: [agent/role-aware-mobile-mockups]
+    paths:
+      - ".github/workflows/fix-role-mockup.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Apply exact analyzer and test-viewport fixes
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          role = Path("mobile/lib/src/presentation/role_preview.dart")
+          text = role.read_text()
+          old = """class _SelfOnlyBanner extends StatelessWidget {
+            const _SelfOnlyBanner();
+
+            @override
+            Widget build(BuildContext context) {
+              return SoftCard(
+          """.replace("          ", "")
+          new = old.replace("return SoftCard(", "return const SoftCard(")
+          if text.count(old) != 1:
+              raise SystemExit("expected _SelfOnlyBanner constructor site exactly once")
+          role.write_text(text.replace(old, new, 1))
+
+          tests = Path("mobile/test/widget_test.dart")
+          text = tests.read_text()
+          text = text.replace("import 'package:flutter/material.dart';\n", "")
+          old_helper = """Future<void> _openManagerDashboard(WidgetTester tester) async {
+            await tester.tap(find.text('Manager'));
+            await tester.pump();
+            await tester.tap(find.text('Sign in'));
+            await tester.pumpAndSettle();
+          }
+          """.replace("          ", "")
+          new_helper = """Future<void> _openManagerDashboard(WidgetTester tester) async {
+            final Finder manager = find.text('Manager');
+            await tester.ensureVisible(manager);
+            await tester.pumpAndSettle();
+            await tester.tap(manager);
+            await tester.pump();
+
+            final Finder signIn = find.text('Sign in');
+            await tester.ensureVisible(signIn);
+            await tester.pumpAndSettle();
+            await tester.tap(signIn);
+            await tester.pumpAndSettle();
+          }
+          """.replace("          ", "")
+          if text.count(old_helper) != 1:
+              raise SystemExit("expected manager helper exactly once")
+          text = text.replace(old_helper, new_helper, 1)
+
+          old_member = """    // Family member is the default design-preview role.
+              await tester.tap(find.text('Sign in'));
+              await tester.pumpAndSettle();
+          """.replace("              ", "")
+          new_member = """    // Family member is the default design-preview role.
+              final Finder signIn = find.text('Sign in');
+              await tester.ensureVisible(signIn);
+              await tester.pumpAndSettle();
+              await tester.tap(signIn);
+              await tester.pumpAndSettle();
+          """.replace("              ", "")
+          if text.count(old_member) != 1:
+              raise SystemExit("expected member sign-in block exactly once")
+          tests.write_text(text.replace(old_member, new_member, 1))
+          PY
+      - name: Validate mobile mockups
+        working-directory: mobile
+        run: |
+          flutter pub get
+          dart format --output=none --set-exit-if-changed lib test || dart format lib test
+          flutter analyze
+          flutter test
+      - name: Commit corrected mockup files
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add mobile/lib/src/presentation/role_preview.dart mobile/test/widget_test.dart
+          git commit -m "fix role mockup validation"
+          git push origin HEAD:agent/role-aware-mobile-mockups
