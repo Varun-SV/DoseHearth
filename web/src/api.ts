@@ -141,6 +141,42 @@ export type Forecast = {
   disclaimer: string;
 };
 
+export type AiSettings = {
+  provider: "openai_compatible";
+  configured: boolean;
+  base_url: string | null;
+  api_key_configured: boolean;
+  ocr_model: string | null;
+  vision_model: string | null;
+  text_model: string | null;
+  request_timeout_seconds: number;
+  fallback_policy: "local_ocr_then_queue_model_required";
+  updated_at: string | null;
+};
+
+export type AiSettingsUpdate = {
+  base_url?: string | null;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  ocr_model?: string | null;
+  vision_model?: string | null;
+  text_model?: string | null;
+  request_timeout_seconds?: number | null;
+};
+
+export type AiProviderProbe = {
+  status: string;
+  base_url: string;
+  model_count: number;
+  latency_ms: number;
+};
+
+export type AiModelCatalogue = {
+  base_url: string;
+  models: string[];
+  checked_at: string;
+};
+
 export type Regimen = {
   id: string;
   profile_id: string;
@@ -382,6 +418,17 @@ export const api = {
         device_sequence: nextSequence(),
       }),
     }),
+
+  aiSettings: () => request<AiSettings>("/api/v1/settings/ai"),
+
+  saveAiSettings: (payload: AiSettingsUpdate) =>
+    request<AiSettings>("/api/v1/settings/ai", { method: "POST", body: JSON.stringify(payload) }),
+
+  testAiProvider: () =>
+    request<AiProviderProbe>("/api/v1/settings/ai/test", { method: "POST" }),
+
+  discoverAiModels: () =>
+    request<AiModelCatalogue>("/api/v1/settings/ai/models", { method: "POST" }),
 
   health: () => request<{ status: string; version: string }>("/healthz"),
 };

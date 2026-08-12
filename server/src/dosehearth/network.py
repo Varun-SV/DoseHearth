@@ -9,9 +9,10 @@ import socket
 from contextlib import suppress
 from ipaddress import ip_address
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from dosehearth.url_validation import normalize_http_url
 
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
@@ -58,25 +59,11 @@ class NetworkConfig(BaseModel):
     def validate_advertised_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
-        parsed = urlsplit(value.strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("advertised_url must be an absolute http:// or https:// URL")
-        if parsed.username or parsed.password:
-            raise ValueError("advertised_url must not contain credentials")
-        if parsed.query or parsed.fragment:
-            raise ValueError("advertised_url must not contain a query string or fragment")
-        if parsed.path not in {"", "/"}:
-            raise ValueError("advertised_url must point to the server root, not a sub-path")
-        try:
-            _ = parsed.port
-        except ValueError as exc:
-            raise ValueError("advertised_url contains an invalid port") from exc
-        netloc = parsed.hostname
-        if ":" in netloc and not netloc.startswith("["):
-            netloc = f"[{netloc}]"
-        if parsed.port is not None:
-            netloc = f"{netloc}:{parsed.port}"
-        return urlunsplit((parsed.scheme, netloc, "", "", ""))
+        return normalize_http_url(
+            value,
+            field_name="advertised_url",
+            allow_path=False,
+        )
 
     @model_validator(mode="after")
     def validate_combination(self) -> NetworkConfig:

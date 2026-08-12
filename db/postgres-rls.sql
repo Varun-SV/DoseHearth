@@ -30,7 +30,7 @@ BEGIN
   FOREACH target IN ARRAY ARRAY[
     'profiles', 'memberships', 'auth_sessions', 'account_profile_links',
     'profile_access_grants', 'medications', 'regimens', 'stock_lots',
-    'dose_events', 'inventory_transactions', 'audit_events'
+    'dose_events', 'inventory_transactions', 'audit_events', 'ai_settings'
   ]
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', target);

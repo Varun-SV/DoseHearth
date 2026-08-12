@@ -31,6 +31,7 @@ import {
   AddStockDialog,
 } from "./forms";
 import { ChangePasswordForm, Household } from "./Household";
+import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
 
 type Boot =
@@ -40,7 +41,7 @@ type Boot =
   | "must-change-password"
   | "ready"
   | "unreachable";
-type View = "overview" | "household";
+type View = "overview" | "household" | "settings";
 type DialogName = "profile" | "medication" | "stock" | "regimen" | null;
 
 type HouseholdData = {
@@ -379,6 +380,14 @@ export function App() {
             active={view === "household"}
             onClick={() => setView("household")}
           />
+          {canManage && (
+            <NavItem
+              icon="✦"
+              label="Settings"
+              active={view === "settings"}
+              onClick={() => setView("settings")}
+            />
+          )}
         </nav>
 
         <div className="sidebar-bottom">
@@ -397,9 +406,15 @@ export function App() {
         <header className="topbar">
           <div>
             <p className="eyebrow">
-              {view === "household" ? "Administration" : formatDay(new Date().toISOString())}
+              {view === "overview" ? formatDay(new Date().toISOString()) : "Administration"}
             </p>
-            <h1>{view === "household" ? "People and security" : "Household overview"}</h1>
+            <h1>
+              {view === "household"
+                ? "People and security"
+                : view === "settings"
+                  ? "Settings"
+                  : "Household overview"}
+            </h1>
           </div>
           <div className="topbar-actions">
             <span className="role-chip">{role}</span>
@@ -409,6 +424,8 @@ export function App() {
 
         {view === "household" ? (
           <Household role={role} accountId={accountId} onSignedOut={() => void signOut()} />
+        ) : view === "settings" && canManage ? (
+          <Settings />
         ) : (
         <section className="content">
           <div className="prealpha-banner" role="status">
