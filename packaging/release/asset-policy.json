@@ -20,6 +20,8 @@
     "dosehearth-setup-{version}-macos-x86_64.tar.gz",
     "dosehearth-setup-{version}-macos-arm64.tar.gz",
     "dosehearth-setup-{version}-windows-x86_64.zip",
+    "DoseHearth-Mobile-{version}-android-*.apk",
+    "DoseHearth-Mobile-{version}-android-*.aab",
     "EARLY-RELEASE-NOTICE.md"
   ]
 }

@@ -20,6 +20,7 @@ class ReleaseMetadataTests(unittest.TestCase):
     @staticmethod
     def _write_complete_matrix(directory: Path, version: str, *, signed: bool) -> None:
         desktop_label = "" if signed else "-UNSIGNED"
+        android_label = "PERMANENT-KEY" if signed else "DEVELOPMENT-SIGNED"
         names = [
             f"DoseHearth-Server-{version}-windows-x64{desktop_label}.msi",
             f"DoseHearth-Server-{version}-windows-x64{desktop_label}.zip",
@@ -40,6 +41,8 @@ class ReleaseMetadataTests(unittest.TestCase):
             f"dosehearth-setup-{version}-macos-x86_64.tar.gz",
             f"dosehearth-setup-{version}-macos-arm64.tar.gz",
             f"dosehearth-setup-{version}-windows-x86_64.zip",
+            f"DoseHearth-Mobile-{version}-android-{android_label}.apk",
+            f"DoseHearth-Mobile-{version}-android-{android_label}.aab",
             "EARLY-RELEASE-NOTICE.md",
         ]
         for name in names:
@@ -75,7 +78,7 @@ class ReleaseMetadataTests(unittest.TestCase):
                 directory = Path(temporary)
                 self._write_complete_matrix(directory, "1.2.3-beta.1", signed=signed)
                 assets = release_metadata.validate(directory, "1.2.3-beta.1")
-                self.assertEqual(len(assets), 20)
+                self.assertEqual(len(assets), 22)
 
 
 if __name__ == "__main__":
