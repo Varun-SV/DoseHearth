@@ -23,6 +23,7 @@ from dosehearth.routers import (
     household,
     inventory,
     members,
+    profile_access,
     regimens,
     schedule,
     sessions,
@@ -86,6 +87,7 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(members.router)
+app.include_router(profile_access.router)
 app.include_router(sessions.router)
 app.include_router(household.router)
 app.include_router(regimens.router)

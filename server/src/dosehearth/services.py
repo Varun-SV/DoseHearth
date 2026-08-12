@@ -51,9 +51,7 @@ from dosehearth.schemas import (
 # rather than "overdue". Escalation policy is a separate concern.
 DUE_GRACE = timedelta(minutes=int(os.getenv("DOSEHEARTH_DUE_GRACE_MINUTES", "60")))
 
-NOT_MEDICAL_ADVICE = (
-    "Forecast from recorded inventory and regimen only; it is not medical advice."
-)
+NOT_MEDICAL_ADVICE = "Forecast from recorded inventory and regimen only; it is not medical advice."
 
 
 class ServiceError(Exception):
@@ -154,6 +152,7 @@ def build_schedule(
     window_end: datetime,
     *,
     profile_id: UUID | None = None,
+    profile_ids: set[UUID] | None = None,
     now: datetime | None = None,
 ) -> list[ScheduledDose]:
     """Return every scheduled dose in the window with its recorded outcome."""
@@ -165,6 +164,10 @@ def build_schedule(
     )
     if profile_id is not None:
         statement = statement.where(Regimen.profile_id == profile_id)
+    if profile_ids is not None:
+        if not profile_ids:
+            return []
+        statement = statement.where(Regimen.profile_id.in_(profile_ids))
     regimens = list(session.scalars(statement))
     if not regimens:
         return []
@@ -401,7 +404,13 @@ def _consume_for_dose(
     return True
 
 
-def projected_daily_use(session: Session, household_id: UUID, medication_id: UUID) -> Decimal:
+def projected_daily_use(
+    session: Session,
+    household_id: UUID,
+    medication_id: UUID,
+    *,
+    profile_ids: set[UUID] | None = None,
+) -> Decimal:
     """Daily consumption implied by active regimens over a representative week.
 
     Derived from the schedule, never from a guess, so a forecast always traces
@@ -410,15 +419,16 @@ def projected_daily_use(session: Session, household_id: UUID, medication_id: UUI
 
     now = datetime.now(UTC)
     window_end = now + timedelta(days=7)
-    regimens = list(
-        session.scalars(
-            select(Regimen).where(
-                Regimen.household_id == household_id,
-                Regimen.medication_id == medication_id,
-                Regimen.status == "active",
-            )
-        )
+    statement = select(Regimen).where(
+        Regimen.household_id == household_id,
+        Regimen.medication_id == medication_id,
+        Regimen.status == "active",
     )
+    if profile_ids is not None:
+        if not profile_ids:
+            return Decimal(0)
+        statement = statement.where(Regimen.profile_id.in_(profile_ids))
+    regimens = list(session.scalars(statement))
 
     total = Decimal(0)
     for regimen in regimens:
@@ -434,6 +444,7 @@ def forecast_medication(
     *,
     expiry_warning_days: int = 30,
     as_of: datetime | None = None,
+    profile_ids: set[UUID] | None = None,
 ) -> dict[str, Any]:
     moment = as_of or datetime.now(UTC)
     lots = list(
@@ -454,7 +465,7 @@ def forecast_medication(
         )
         for lot in lots
     ]
-    daily = projected_daily_use(session, household_id, medication.id)
+    daily = projected_daily_use(session, household_id, medication.id, profile_ids=profile_ids)
 
     try:
         result = forecast_runout(
