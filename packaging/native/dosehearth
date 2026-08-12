@@ -11,16 +11,17 @@ if [ "$system_name" = "Darwin" ]; then
   runtime_default="/Library/Application Support/DoseHearth/runtime"
   data_default="/Library/Application Support/DoseHearth/data"
   service_label=in.varunsv.dosehearth.server
-  admin_url_file="/Library/Application Support/DoseHearth/admin-url.txt"
+  admin_url_file_default="/Library/Application Support/DoseHearth/admin-url.txt"
 else
   runtime_default=/opt/dosehearth
   data_default=/var/lib/dosehearth
   service_label=dosehearth.service
-  admin_url_file=/run/dosehearth/admin-url
+  admin_url_file_default=/run/dosehearth/admin-url
 fi
 
 runtime_dir=${DOSEHEARTH_RUNTIME_DIR:-$runtime_default}
 data_dir=${DOSEHEARTH_DATA_DIR:-$data_default}
+admin_url_file=${DOSEHEARTH_ADMIN_URL_FILE:-$admin_url_file_default}
 server="$runtime_dir/dosehearth-server"
 
 fail() {
@@ -68,11 +69,15 @@ case "$command_name" in
     fi
     case "$network_action" in
       url)
+        if [ -n "${DOSEHEARTH_ADMIN_URL:-}" ]; then
+          printf '%s\n' "$DOSEHEARTH_ADMIN_URL"
+          exit 0
+        fi
         if [ -r "$admin_url_file" ]; then
           cat "$admin_url_file"
           exit 0
         fi
-        exec "$server" network url --data-dir "$data_dir" "$@"
+        fail "preferred URL is not available yet; ensure the DoseHearth server is running"
         ;;
       show|set)
         exec "$server" network "$network_action" --data-dir "$data_dir" "$@"
