@@ -1,5 +1,5 @@
 name: dosehearth-server
-arch: ${ARCHLINUX_ARCH}
+arch: ${NFPM_ARCH}
 version: ${VERSION}
 release: 1
 maintainer: Varun S V <Varun-SV@users.noreply.github.com>
@@ -51,7 +51,6 @@ scripts:
   preremove: packaging/arch/preremove.sh
   postremove: packaging/arch/postremove.sh
 archlinux:
-  arch: ${ARCHLINUX_ARCH}
   packager: Varun S V <Varun-SV@users.noreply.github.com>
   scripts:
     postupgrade: packaging/arch/postupgrade.sh

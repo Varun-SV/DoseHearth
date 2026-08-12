@@ -62,10 +62,17 @@ VERSION=$version NFPM_ARCH=$nfpm_arch nfpm package \
   --packager rpm \
   --target "$output_dir/DoseHearth-Server-$version-linux-$architecture-UNSIGNED-$rpm_arch.rpm"
 arch_package="$output_dir/DoseHearth-Server-$version-linux-$architecture-UNSIGNED-$archlinux_arch.pkg.tar.zst"
-VERSION=$version ARCHLINUX_ARCH=$archlinux_arch nfpm package \
+VERSION=$version NFPM_ARCH=$nfpm_arch nfpm package \
   --config "$repo_root/packaging/arch/nfpm.yaml" \
   --packager archlinux \
   --target "$arch_package"
+
+pkginfo_arch=$(tar --zstd -xOf "$arch_package" .PKGINFO | sed -n 's/^arch = //p')
+if [ "$pkginfo_arch" != "$archlinux_arch" ]; then
+  printf 'Arch package metadata has architecture %s; expected %s.\n' \
+    "$pkginfo_arch" "$archlinux_arch" >&2
+  exit 1
+fi
 
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='UTC 1970-01-01' \
   -czf "$portable.tar.gz" -C "$output_dir" "$(basename "$portable")"
