@@ -143,14 +143,24 @@ def update_ai_settings(
         session.add(row)
 
     fields = payload.model_fields_set
+    previous_base_url = row.base_url
+    replacement_api_key: str | None = None
+    if "api_key" in fields and payload.api_key is not None:
+        candidate = payload.api_key.strip()
+        if candidate:
+            replacement_api_key = candidate
+
     endpoint_cleared = False
+    endpoint_changed = False
     if "base_url" in fields:
         raw = (payload.base_url or "").strip()
         if raw:
             try:
-                row.base_url = normalize_base_url(raw)
+                normalized_base_url = normalize_base_url(raw)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            endpoint_changed = normalized_base_url != previous_base_url
+            row.base_url = normalized_base_url
         else:
             # Clearing the endpoint also removes credentials/model ids so a
             # stale secret cannot survive as invisible configuration.
@@ -161,14 +171,15 @@ def update_ai_settings(
             row.text_model = None
             endpoint_cleared = True
 
-    if not endpoint_cleared and payload.clear_api_key:
-        row.api_key = None
-    elif not endpoint_cleared and "api_key" in fields and payload.api_key is not None:
-        candidate = payload.api_key.strip()
-        if candidate:
-            row.api_key = candidate
-
     if not endpoint_cleared:
+        if replacement_api_key is not None:
+            row.api_key = replacement_api_key
+        elif payload.clear_api_key or endpoint_changed:
+            # A credential belongs to the endpoint it was configured for. Never
+            # carry it to a different host/API root unless this same request
+            # explicitly supplies a replacement credential.
+            row.api_key = None
+
         for field_name in ("ocr_model", "vision_model", "text_model"):
             if field_name in fields:
                 setattr(row, field_name, _clean_model(getattr(payload, field_name)))
