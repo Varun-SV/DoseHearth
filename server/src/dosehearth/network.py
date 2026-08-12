@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+from contextlib import suppress
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -78,7 +79,7 @@ class NetworkConfig(BaseModel):
         return urlunsplit((parsed.scheme, netloc, "", "", ""))
 
     @model_validator(mode="after")
-    def validate_combination(self) -> "NetworkConfig":
+    def validate_combination(self) -> NetworkConfig:
         if self.schema_version != 1:
             raise ValueError("unsupported network configuration schema_version")
         if self.listen_mode == "address":
@@ -120,9 +121,12 @@ def _validate_bind_target(value: str) -> None:
 
     try:
         ip_address(value)
-        return
     except ValueError:
-        pass
+        is_ip_address = False
+    else:
+        is_ip_address = True
+    if is_ip_address:
+        return
 
     candidate = value[:-1] if value.endswith(".") else value
     if not candidate or len(candidate) > 253:
@@ -181,14 +185,12 @@ def detected_addresses() -> list[str]:
     """
 
     found: set[str] = set()
-    try:
+    with suppress(OSError):
         for family, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None):
             if family in {socket.AF_INET, socket.AF_INET6}:
                 address = sockaddr[0].split("%", 1)[0]
                 if address not in {"127.0.0.1", "::1"}:
                     found.add(address)
-    except OSError:
-        pass
 
     # Route probes do not send traffic; connect() on a UDP socket asks the OS
     # which source address it would use for that route.
@@ -196,12 +198,9 @@ def detected_addresses() -> list[str]:
         (socket.AF_INET, ("192.0.2.1", 9)),
         (socket.AF_INET6, ("2001:db8::1", 9, 0, 0)),
     ):
-        try:
-            with socket.socket(family, socket.SOCK_DGRAM) as probe:
-                probe.connect(destination)
-                address = probe.getsockname()[0].split("%", 1)[0]
-                if address not in {"127.0.0.1", "::1"}:
-                    found.add(address)
-        except OSError:
-            pass
+        with suppress(OSError), socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.connect(destination)
+            address = probe.getsockname()[0].split("%", 1)[0]
+            if address not in {"127.0.0.1", "::1"}:
+                found.add(address)
     return sorted(found)
