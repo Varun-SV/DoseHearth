@@ -246,6 +246,11 @@ jobs:
                 fi
               }
 
+              # The official Arch container excludes usr/share/doc by default
+              # to keep the image small. Re-enable docs for this package test;
+              # the package archive itself is validated on both architectures.
+              sed -i "/^NoExtract.*usr\/share\/doc\/\*/d" /etc/pacman.conf
+
               pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst 2>&1 | tee /tmp/install.log
               check "clean-install hook output" grep -Fq "DoseHearth Server is installed; Docker is not required." /tmp/install.log
               check "native runtime installed" test -x /opt/dosehearth/dosehearth-server

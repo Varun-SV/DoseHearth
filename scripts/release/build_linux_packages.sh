@@ -67,6 +67,16 @@ VERSION=$version NFPM_ARCH=$nfpm_arch nfpm package \
   --packager archlinux \
   --target "$arch_package"
 
+package_files=$(tar --zstd -tf "$arch_package")
+if ! grep -Fxq 'usr/share/doc/dosehearth-server/README-NATIVE.md' <<<"$package_files"; then
+  printf 'Arch package is missing the native package README.\n' >&2
+  exit 1
+fi
+if grep -Fxq 'usr/share/doc/dosehearth-server/README-SETUP.md' <<<"$package_files"; then
+  printf 'Arch package unexpectedly contains the Docker setup README.\n' >&2
+  exit 1
+fi
+
 pkginfo_arch=$(tar --zstd -xOf "$arch_package" .PKGINFO | sed -n 's/^arch = //p')
 if [ "$pkginfo_arch" != "$archlinux_arch" ]; then
   printf 'Arch package metadata has architecture %s; expected %s.\n' \
