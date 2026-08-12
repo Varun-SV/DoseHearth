@@ -54,28 +54,33 @@ The stored native policy supports:
 - an optional `advertised_url` used as the canonical client-facing URL; and
 - an optional TLS certificate/private-key pair for native HTTPS.
 
-Examples:
+Installed service networking is host-level configuration. The Windows controller requests UAC when applying it. On Linux and macOS, use administrator privileges for `network set` and `network show`; ordinary users can still use `dosehearth network url` and `dosehearth open` because the service publishes only the preferred non-sensitive URL separately from the protected configuration.
+
+Examples for Linux/macOS native installs:
 
 ```bash
-dosehearth network show
+sudo dosehearth network show
 
-dosehearth network set \
+sudo dosehearth network set \
   --listen-mode all \
   --port 8765 \
   --advertised-url https://dosehearth.home.arpa
 
-dosehearth network set \
+sudo dosehearth network set \
   --listen-mode address \
   --listen-address 10.7.0.4 \
   --port 8765 \
   --advertised-url https://meds.private.example
+
+dosehearth network url
+dosehearth open
 ```
 
 A hostname is a first-class **advertised** endpoint and may also be used as an advanced bind target. For dynamic interfaces, binding to `all` and advertising a stable DNS name is usually more robust because DNS or VPN addresses may change without requiring the server to bind a different literal address.
 
 VPN or LAN reachability is not authentication. DoseHearth's own session and profile authorization still apply after a client reaches the service. Do not expose port 8765 directly to the public internet. Authenticated mobile access should use HTTPS, either with DoseHearth's native certificate/key settings or through a trusted reverse proxy.
 
-Operating-system firewall and routing policy remain under the host operator's control. A successful bind does not guarantee that another device can cross the host firewall.
+Operating-system firewall and routing policy remain under the host operator's control. A successful bind does not guarantee that another device can cross the host firewall. DoseHearth does not silently create broad inbound firewall rules when a listen policy is changed.
 
 ### Windows notification-area controller
 
