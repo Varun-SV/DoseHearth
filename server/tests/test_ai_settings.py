@@ -51,6 +51,18 @@ def test_settings_are_household_scoped_and_api_key_is_never_returned(
     assert "super-secret-token" not in reread.text
 
 
+def test_provider_base_url_normalizes_bracketed_ipv6(
+    client: TestClient, manager: dict[str, str]
+) -> None:
+    response = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={"base_url": "http://[::1]:11434/v1/"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["base_url"] == "http://[::1]:11434/v1"
+
+
 def test_blank_endpoint_clears_models_and_secret(
     client: TestClient, manager: dict[str, str]
 ) -> None:
@@ -74,6 +86,80 @@ def test_blank_endpoint_clears_models_and_secret(
     assert body["configured"] is False
     assert body["api_key_configured"] is False
     assert body["vision_model"] is None
+
+
+def test_changing_endpoint_clears_stored_api_key_before_future_probes(
+    client: TestClient, manager: dict[str, str], monkeypatch
+) -> None:
+    first = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={
+            "base_url": "https://provider-a.example/v1",
+            "api_key": "provider-a-secret",
+        },
+    )
+    assert first.status_code == 200
+    assert first.json()["api_key_configured"] is True
+
+    changed = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={"base_url": "http://192.168.1.50:8000/v1"},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["api_key_configured"] is False
+
+    captured: dict[str, object] = {}
+
+    def fake_discover(base_url: str, api_key: str | None, *, timeout_seconds: int) -> list[str]:
+        captured.update(base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds)
+        return []
+
+    monkeypatch.setattr(ai_router, "discover_models", fake_discover)
+    response = client.post("/api/v1/settings/ai/models", headers=manager)
+    assert response.status_code == 200, response.text
+    assert captured["base_url"] == "http://192.168.1.50:8000/v1"
+    assert captured["api_key"] is None
+    assert "provider-a-secret" not in response.text
+
+
+def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
+    client: TestClient, manager: dict[str, str], monkeypatch
+) -> None:
+    first = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={
+            "base_url": "https://provider-a.example/v1",
+            "api_key": "provider-a-secret",
+        },
+    )
+    assert first.status_code == 200
+
+    changed = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={
+            "base_url": "https://provider-b.example/v1",
+            "api_key": "provider-b-secret",
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["api_key_configured"] is True
+
+    captured: dict[str, object] = {}
+
+    def fake_discover(base_url: str, api_key: str | None, *, timeout_seconds: int) -> list[str]:
+        captured.update(base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds)
+        return []
+
+    monkeypatch.setattr(ai_router, "discover_models", fake_discover)
+    response = client.post("/api/v1/settings/ai/models", headers=manager)
+    assert response.status_code == 200, response.text
+    assert captured["base_url"] == "https://provider-b.example/v1"
+    assert captured["api_key"] == "provider-b-secret"
+    assert "provider-b-secret" not in response.text
 
 
 def test_api_key_can_be_cleared_without_echoing_it(
