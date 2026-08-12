@@ -19,27 +19,56 @@ from dosehearth.auth import Principal
 from dosehearth.models import Medication, Profile, Regimen
 
 
+def profile_scope_for_account(
+    session: Session,
+    household_id: UUID,
+    account_id: UUID,
+    role: str,
+) -> tuple[str, tuple[UUID, ...]]:
+    """Return the externally-visible profile scope for an account.
+
+    The mode is deliberately explicit so clients never infer household access
+    from an empty list. Managers receive ``household`` with no enumerated ids;
+    members receive their single linked profile; caregivers/guests receive the
+    exact delegated set. Missing links or grants fail closed as ``none``.
+    """
+
+    if role == "manager":
+        return "household", ()
+    if role == "member":
+        profile_id = session.scalar(
+            select(AccountProfileLink.profile_id).where(
+                AccountProfileLink.household_id == household_id,
+                AccountProfileLink.account_id == account_id,
+            )
+        )
+        return ("self", (profile_id,)) if profile_id is not None else ("none", ())
+
+    profile_ids = tuple(
+        session.scalars(
+            select(ProfileAccessGrant.profile_id)
+            .where(
+                ProfileAccessGrant.household_id == household_id,
+                ProfileAccessGrant.account_id == account_id,
+            )
+            .order_by(ProfileAccessGrant.profile_id)
+        )
+    )
+    return ("delegated", profile_ids) if profile_ids else ("none", ())
+
+
 def accessible_profile_ids(session: Session, principal: Principal) -> set[UUID] | None:
     """Return authorized profile ids, or ``None`` for manager-wide access."""
 
-    if principal.role == "manager":
-        return None
-    if principal.role == "member":
-        profile_id = session.scalar(
-            select(AccountProfileLink.profile_id).where(
-                AccountProfileLink.household_id == principal.household_id,
-                AccountProfileLink.account_id == principal.account_id,
-            )
-        )
-        return {profile_id} if profile_id is not None else set()
-    return set(
-        session.scalars(
-            select(ProfileAccessGrant.profile_id).where(
-                ProfileAccessGrant.household_id == principal.household_id,
-                ProfileAccessGrant.account_id == principal.account_id,
-            )
-        )
+    mode, profile_ids = profile_scope_for_account(
+        session,
+        principal.household_id,
+        principal.account_id,
+        principal.role,
     )
+    if mode == "household":
+        return None
+    return set(profile_ids)
 
 
 def require_profile_access(session: Session, principal: Principal, profile_id: UUID) -> Profile:

@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Literal
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from dosehearth import throttle
+from dosehearth.access import profile_scope_for_account
 from dosehearth.auth import (
     AnyPrincipal,
     authenticate,
@@ -27,6 +32,34 @@ from dosehearth.services import record_audit
 router = APIRouter(prefix="/api/v1", tags=["authentication"])
 
 
+class ProfileScopeResponse(BaseModel):
+    mode: Literal["household", "self", "delegated", "none"]
+    profile_ids: list[UUID]
+
+
+class ScopedSessionResponse(SessionResponse):
+    profile_scope: ProfileScopeResponse
+
+
+class ScopedPrincipalResponse(PrincipalResponse):
+    profile_scope: ProfileScopeResponse
+
+
+def _profile_scope(
+    session: Session,
+    household_id: UUID,
+    account_id: UUID,
+    role: str,
+) -> ProfileScopeResponse:
+    mode, profile_ids = profile_scope_for_account(
+        session,
+        household_id,
+        account_id,
+        role,
+    )
+    return ProfileScopeResponse(mode=mode, profile_ids=list(profile_ids))
+
+
 @router.get("/setup/status")
 def setup_status(session: Session = Depends(get_db)) -> dict[str, bool]:
     """Lets the web shell decide between the setup wizard and the login form."""
@@ -34,8 +67,8 @@ def setup_status(session: Session = Depends(get_db)) -> dict[str, bool]:
     return {"configured": household_exists(session)}
 
 
-@router.post("/setup", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
-def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> SessionResponse:
+@router.post("/setup", response_model=ScopedSessionResponse, status_code=status.HTTP_201_CREATED)
+def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> ScopedSessionResponse:
     """Create the household and its first manager.
 
     Only available while the server is unconfigured. Once a household exists
@@ -93,7 +126,7 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Sess
     )
 
     token, record = issue_session(session, account, membership)
-    return SessionResponse(
+    return ScopedSessionResponse(
         access_token=token,
         expires_at=record.expires_at,
         account_id=account.id,
@@ -101,6 +134,7 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Sess
         role="manager",
         display_name=account.display_name,
         password_reset_required=account.password_reset_required,
+        profile_scope=_profile_scope(session, household.id, account.id, "manager"),
     )
 
 
@@ -118,12 +152,12 @@ def resolve_client_ip(request: Request) -> str | None:
     return request.client.host[:64] if request.client else None
 
 
-@router.post("/auth/login", response_model=SessionResponse)
+@router.post("/auth/login", response_model=ScopedSessionResponse)
 def login(
     payload: LoginRequest,
     request: Request,
     session: Session = Depends(get_db),
-) -> SessionResponse:
+) -> ScopedSessionResponse:
     client_ip = resolve_client_ip(request)
     state = throttle.check(session, payload.login_name, client_ip)
     if state.blocked:
@@ -161,7 +195,7 @@ def login(
         account.id,
         security_mandatory=True,
     )
-    return SessionResponse(
+    return ScopedSessionResponse(
         access_token=token,
         expires_at=record.expires_at,
         account_id=account.id,
@@ -169,6 +203,12 @@ def login(
         role=membership.role,
         display_name=account.display_name,
         password_reset_required=account.password_reset_required,
+        profile_scope=_profile_scope(
+            session,
+            membership.household_id,
+            account.id,
+            membership.role,
+        ),
     )
 
 
@@ -186,16 +226,25 @@ def logout(principal: AnyPrincipal, session: Session = Depends(get_db)) -> None:
     )
 
 
-@router.get("/auth/me", response_model=PrincipalResponse)
-def whoami(principal: AnyPrincipal) -> PrincipalResponse:
+@router.get("/auth/me", response_model=ScopedPrincipalResponse)
+def whoami(
+    principal: AnyPrincipal,
+    session: Session = Depends(get_db),
+) -> ScopedPrincipalResponse:
     """Reachable with a password that still needs replacing, so a client can
     discover that state and send the person to the change-password form."""
 
-    return PrincipalResponse(
+    return ScopedPrincipalResponse(
         account_id=principal.account_id,
         login_name=principal.account.login_name,
         display_name=principal.account.display_name,
         household_id=principal.household_id,
         role=principal.role,
         password_reset_required=principal.must_change_password,
+        profile_scope=_profile_scope(
+            session,
+            principal.household_id,
+            principal.account_id,
+            principal.role,
+        ),
     )
