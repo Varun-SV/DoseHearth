@@ -107,13 +107,41 @@ class NetworkConfig(BaseModel):
 
     @property
     def browser_url(self) -> str:
-        if self.advertised_url:
-            return self.advertised_url
-        scheme = "https" if self.tls_enabled else "http"
-        target = "127.0.0.1" if self.listen_mode in {"local", "all"} else self.bind_host
-        if ":" in target and not target.startswith("["):
-            target = f"[{target}]"
-        return f"{scheme}://{target}:{self.port}"
+        return runtime_browser_url(
+            self,
+            host=self.bind_host,
+            port=self.port,
+            tls_enabled=self.tls_enabled,
+        )
+
+
+def runtime_browser_url(
+    config: NetworkConfig,
+    *,
+    host: str,
+    port: int,
+    tls_enabled: bool,
+) -> str:
+    """Return the client URL for the effective runtime endpoint.
+
+    An explicitly advertised URL remains authoritative because it may point at
+    DNS or a reverse proxy that intentionally differs from the bind socket. If
+    no advertised URL is configured, process-level host, port, and TLS
+    overrides must be reflected so launchers do not publish a stale endpoint.
+    """
+
+    if config.advertised_url:
+        return config.advertised_url
+
+    scheme = "https" if tls_enabled else "http"
+    target = host
+    if target == "0.0.0.0":
+        target = "127.0.0.1"
+    elif target == "::":
+        target = "::1"
+    if ":" in target and not target.startswith("["):
+        target = f"[{target}]"
+    return f"{scheme}://{target}:{port}"
 
 
 def _validate_bind_target(value: str) -> None:
@@ -146,14 +174,27 @@ def admin_url_file_path(data_dir: Path) -> Path:
     return Path(override).expanduser() if override else data_dir / "admin-url.txt"
 
 
-def publish_admin_url(data_dir: Path, config: NetworkConfig) -> Path:
+def publish_admin_url(
+    data_dir: Path,
+    config: NetworkConfig,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    tls_enabled: bool | None = None,
+) -> Path:
     """Publish only the non-sensitive client URL for unprivileged launchers."""
 
+    browser_url = runtime_browser_url(
+        config,
+        host=config.bind_host if host is None else host,
+        port=config.port if port is None else port,
+        tls_enabled=config.tls_enabled if tls_enabled is None else tls_enabled,
+    )
     path = admin_url_file_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        temporary.write_text(config.browser_url + "\n", encoding="utf-8")
+        temporary.write_text(browser_url + "\n", encoding="utf-8")
         os.replace(temporary, path)
         if os.name != "nt":
             path.chmod(0o644)
@@ -164,9 +205,9 @@ def publish_admin_url(data_dir: Path, config: NetworkConfig) -> Path:
 
 def load_network_config(data_dir: Path) -> NetworkConfig:
     path = network_config_path(data_dir)
-    if not path.exists():
-        return NetworkConfig()
     try:
+        if not path.exists():
+            return NetworkConfig()
         payload = json.loads(path.read_text(encoding="utf-8"))
         return NetworkConfig.model_validate(payload)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
