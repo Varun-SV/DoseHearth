@@ -34,8 +34,8 @@ contents:
     dst: /usr/lib/tmpfiles.d/dosehearth.conf
     file_info:
       mode: 0644
-  - src: packaging/README-SETUP.md
-    dst: /usr/share/doc/dosehearth-server/README-SETUP.md
+  - src: packaging/README-NATIVE.md
+    dst: /usr/share/doc/dosehearth-server/README-NATIVE.md
     file_info:
       mode: 0644
   - src: packaging/EARLY-RELEASE-NOTICE.md
@@ -53,3 +53,5 @@ scripts:
 archlinux:
   arch: ${ARCHLINUX_ARCH}
   packager: Varun S V <Varun-SV@users.noreply.github.com>
+  scripts:
+    postupgrade: packaging/arch/postupgrade.sh

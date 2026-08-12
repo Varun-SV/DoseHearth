@@ -17,9 +17,14 @@ ARCH = {
 }
 SUPPORT_FILES = {
     "dosehearth.service": REPO_ROOT / "packaging/linux/dosehearth.service",
-    "dosehearth.install": REPO_ROOT / "packaging/arch/dosehearth.install",
     "dosehearth.sysusers": REPO_ROOT / "packaging/arch/dosehearth.sysusers",
     "dosehearth.tmpfiles": REPO_ROOT / "packaging/arch/dosehearth.tmpfiles",
+}
+HOOK_SCRIPTS = {
+    "post_install": REPO_ROOT / "packaging/arch/postinstall.sh",
+    "post_remove": REPO_ROOT / "packaging/arch/postremove.sh",
+    "post_upgrade": REPO_ROOT / "packaging/arch/postupgrade.sh",
+    "pre_remove": REPO_ROOT / "packaging/arch/preremove.sh",
 }
 
 
@@ -31,10 +36,24 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def pkgver(version: str) -> str:
     # Arch pkgver cannot contain a hyphen. VERSION already enforces SemVer,
     # so replacing the prerelease separator is sufficient and deterministic.
     return version.replace("-", "_")
+
+
+def render_install_script() -> bytes:
+    """Render PKGBUILD's .install file from the same hooks nFPM packages use."""
+
+    chunks: list[str] = []
+    for function_name, path in HOOK_SCRIPTS.items():
+        body = path.read_text(encoding="utf-8").rstrip("\n")
+        chunks.append(f"function {function_name}() {{\n{body}\n}}\n")
+    return "\n".join(chunks).encode("utf-8")
 
 
 def render_pkgbuild(version: str, architecture: str, portable_archive: Path) -> str:
@@ -43,6 +62,7 @@ def render_pkgbuild(version: str, architecture: str, portable_archive: Path) -> 
     if not portable_archive.is_file() or portable_archive.stat().st_size == 0:
         raise ValueError(f"portable archive is missing or empty: {portable_archive}")
 
+    install_script = render_install_script()
     values = {
         "@PKGVER@": pkgver(version),
         "@CARCH@": ARCH[architecture],
@@ -51,7 +71,7 @@ def render_pkgbuild(version: str, architecture: str, portable_archive: Path) -> 
         "@PORTABLE_FILENAME@": portable_archive.name,
         "@PORTABLE_SHA256@": sha256(portable_archive),
         "@SERVICE_SHA256@": sha256(SUPPORT_FILES["dosehearth.service"]),
-        "@INSTALL_SHA256@": sha256(SUPPORT_FILES["dosehearth.install"]),
+        "@INSTALL_SHA256@": sha256_bytes(install_script),
         "@SYSUSERS_SHA256@": sha256(SUPPORT_FILES["dosehearth.sysusers"]),
         "@TMPFILES_SHA256@": sha256(SUPPORT_FILES["dosehearth.tmpfiles"]),
     }
@@ -92,6 +112,7 @@ The package installs `dosehearth.service` but intentionally does not enable it a
     members: dict[str, bytes] = {
         "PKGBUILD": render_pkgbuild(version, architecture, portable_archive).encode(),
         "README.md": readme.encode(),
+        "dosehearth.install": render_install_script(),
     }
     for name, path in SUPPORT_FILES.items():
         members[name] = path.read_bytes()

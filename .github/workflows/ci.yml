@@ -159,6 +159,7 @@ jobs:
           bash -n packaging/linux/preremove.sh
           bash -n packaging/linux/postremove.sh
           bash -n packaging/arch/postinstall.sh
+          bash -n packaging/arch/postupgrade.sh
           bash -n packaging/arch/preremove.sh
           bash -n packaging/arch/postremove.sh
           bash -n packaging/macos/postinstall
@@ -223,7 +224,51 @@ jobs:
           test "$(find "$output" -maxdepth 1 -name '*.pkg.tar.zst' | wc -l)" -eq 1
           test "$(find "$output" -maxdepth 1 -name '*-PKGBUILD.tar' | wc -l)" -eq 1
           test "$(find "$output" -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1
-      - name: Test install, network policy, restart, and data-retaining uninstall
+      - name: Test pacman install, upgrade hooks, and data-retaining uninstall
+        if: matrix.architecture == 'x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="dist/ci-linux-${{ matrix.architecture }}"
+          package=$(find "$output" -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)
+          test -n "$package"
+          package=$(realpath "$package")
+          docker run --rm \
+            -v "$package:/tmp/dosehearth.pkg.tar.zst:ro" \
+            archlinux:base-20260726.0.562117 \
+            bash -euo pipefail -c '
+              pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst | tee /tmp/install.log
+              grep -Fq "DoseHearth Server is installed; Docker is not required." /tmp/install.log
+              test -x /opt/dosehearth/dosehearth-server
+              test -x /usr/bin/dosehearth
+              test -f /usr/lib/systemd/system/dosehearth.service
+              test -f /usr/lib/sysusers.d/dosehearth.conf
+              test -f /usr/lib/tmpfiles.d/dosehearth.conf
+              test -f /usr/share/doc/dosehearth-server/README-NATIVE.md
+              test ! -e /usr/share/doc/dosehearth-server/README-SETUP.md
+              getent passwd dosehearth >/dev/null
+              test "$(stat -c "%U:%G" /var/lib/dosehearth)" = "dosehearth:dosehearth"
+              if pacman -Qo /var/lib/dosehearth >/dev/null 2>&1; then
+                echo "Arch package unexpectedly owns /var/lib/dosehearth." >&2
+                exit 1
+              fi
+              test ! -e /etc/systemd/system/multi-user.target.wants/dosehearth.service
+              touch /var/lib/dosehearth/release-lifecycle-probe
+
+              pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst | tee /tmp/upgrade.log
+              grep -Fq "DoseHearth Server was upgraded." /tmp/upgrade.log
+              if grep -Fq "DoseHearth Server is installed; Docker is not required." /tmp/upgrade.log; then
+                echo "Clean-install messaging was emitted during pacman upgrade." >&2
+                exit 1
+              fi
+
+              pacman -R --noconfirm dosehearth-server | tee /tmp/remove.log
+              grep -Fq "DoseHearth data in /var/lib/dosehearth was intentionally retained." /tmp/remove.log
+              test -f /var/lib/dosehearth/release-lifecycle-probe
+              test ! -e /opt/dosehearth/dosehearth-server
+              test ! -e /usr/bin/dosehearth
+            '
+      - name: Test DEB install, network policy, restart, and data-retaining uninstall
         shell: bash
         run: |
           set -euo pipefail

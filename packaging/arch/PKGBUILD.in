@@ -10,7 +10,6 @@ depends=('glibc' 'systemd')
 optdepends=('xdg-utils: open the web admin with dosehearth open')
 install=dosehearth.install
 
-_release_version='@RELEASE_VERSION@'
 _payload='DoseHearth-Server-@RELEASE_VERSION@-linux-@PRODUCT_ARCH@-UNSIGNED'
 
 source=(
