@@ -38,6 +38,7 @@ void main() {
     expect(find.byKey(const Key('server-url')), findsOneWidget);
     expect(find.textContaining('no client-side role selector'), findsOneWidget);
     expect(find.text('Mockup role preview'), findsNothing);
+    expect(find.byKey(const Key('preview-data-warning')), findsNothing);
   });
 
   testWidgets('member login routes to self-scoped member dashboard',
@@ -49,6 +50,8 @@ void main() {
     expect(find.text('Private member view'), findsOneWidget);
     expect(find.text('My profile only'), findsOneWidget);
     expect(find.text('Family'), findsNothing);
+    expect(find.byKey(const Key('preview-data-warning')), findsOneWidget);
+    expect(find.textContaining('not records from your DoseHearth server'), findsOneWidget);
   });
 
   testWidgets('manager login routes to household-wide dashboard',
@@ -60,6 +63,8 @@ void main() {
     expect(find.text('Household manager · all profiles'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('Amma'), findsWidgets);
+    expect(find.byKey(const Key('preview-data-warning')), findsOneWidget);
+    expect(find.textContaining('not records from your DoseHearth server'), findsOneWidget);
   });
 
   testWidgets('caregiver login never receives the household-wide family shell',
@@ -71,6 +76,7 @@ void main() {
     expect(find.textContaining('1 profile delegated'), findsOneWidget);
     expect(find.text('Family'), findsNothing);
     expect(find.text('Amma'), findsNothing);
+    expect(find.byKey(const Key('preview-data-warning')), findsNothing);
   });
 
   testWidgets('unlinked member fails closed after authentication',
@@ -81,6 +87,7 @@ void main() {
     expect(find.text('No medication profile is assigned'), findsOneWidget);
     expect(find.text('Family'), findsNothing);
     expect(find.text('Amma'), findsNothing);
+    expect(find.byKey(const Key('preview-data-warning')), findsNothing);
   });
 
   testWidgets('manager-issued password forces password replacement',
@@ -90,6 +97,7 @@ void main() {
 
     expect(find.text('Choose your own password'), findsOneWidget);
     expect(find.byKey(const Key('change-password')), findsOneWidget);
+    expect(find.byKey(const Key('preview-data-warning')), findsNothing);
   });
 
   testWidgets('sign out returns to login and clears the active session UI',

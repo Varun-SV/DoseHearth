@@ -61,10 +61,10 @@ String normalizeDoseHearthServerUrl(String value) {
 class IoDoseHearthAuthApi implements DoseHearthAuthApi {
   IoDoseHearthAuthApi(String serverUrl, {HttpClient? httpClient})
       : _serverUrl = normalizeDoseHearthServerUrl(serverUrl),
-        _httpClient = httpClient ?? HttpClient();
+        _httpClient = httpClient;
 
   final String _serverUrl;
-  final HttpClient _httpClient;
+  final HttpClient? _httpClient;
 
   Uri _uri(String path) => Uri.parse('$_serverUrl$path');
 
@@ -137,11 +137,17 @@ class IoDoseHearthAuthApi implements DoseHearthAuthApi {
       accessToken: accessToken,
       body: body,
     );
-    final Object? decoded = jsonDecode(text);
-    if (decoded is! Map) {
-      throw const AuthApiNetworkException('DoseHearth returned an invalid response.');
+    try {
+      final Object? decoded = jsonDecode(text);
+      if (decoded is! Map) {
+        throw const AuthApiNetworkException('DoseHearth returned an invalid response.');
+      }
+      return Map<String, Object?>.from(decoded);
+    } on FormatException {
+      throw const AuthApiNetworkException(
+        'DoseHearth returned an invalid JSON response.',
+      );
     }
-    return Map<String, Object?>.from(decoded);
   }
 
   Future<String> _request({
@@ -150,10 +156,12 @@ class IoDoseHearthAuthApi implements DoseHearthAuthApi {
     String? accessToken,
     Map<String, Object?>? body,
   }) async {
+    final bool ownsClient = _httpClient == null;
+    final HttpClient client = _httpClient ?? HttpClient();
     try {
       final HttpClientRequest request = method == 'GET'
-          ? await _httpClient.getUrl(_uri(path))
-          : await _httpClient.postUrl(_uri(path));
+          ? await client.getUrl(_uri(path))
+          : await client.postUrl(_uri(path));
       request.headers.set(HttpHeaders.acceptHeader, ContentType.json.mimeType);
       if (accessToken != null) {
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $accessToken');
@@ -182,6 +190,10 @@ class IoDoseHearthAuthApi implements DoseHearthAuthApi {
       throw AuthApiNetworkException(error.message);
     } on OSError catch (error) {
       throw AuthApiNetworkException(error.message);
+    } finally {
+      if (ownsClient) {
+        client.close(force: true);
+      }
     }
   }
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dosehearth_mobile/src/auth/auth_api.dart';
 import 'package:dosehearth_mobile/src/auth/auth_controller.dart';
 import 'package:dosehearth_mobile/src/auth/auth_models.dart';
@@ -29,6 +31,46 @@ void main() {
     expect(controller.session, isNull);
     expect(store.values.containsKey('auth.session.v1'), isFalse);
     expect(store.values.containsKey('cache.profile:profile-1:medications'), isFalse);
+  });
+
+  test('persisted session stays booting until online validation resolves', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
+    final AuthSession stored = sessionFor();
+    await persistence.saveServerUrl(stored.serverUrl);
+    await persistence.saveSession(stored);
+
+    final Completer<PrincipalSnapshot> validation = Completer<PrincipalSnapshot>();
+    final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
+      ..principal = const PrincipalSnapshot(
+        accountId: 'account-1',
+        householdId: 'household-1',
+        loginName: 'member',
+        displayName: 'Member',
+        role: 'member',
+        passwordResetRequired: false,
+        profileScope: ProfileScope(
+          mode: ProfileScopeMode.self,
+          profileIds: <String>['profile-1'],
+        ),
+      )
+      ..meFuture = validation.future;
+    final AuthController controller = AuthController(
+      persistence: persistence,
+      cachePruner: SecureProfileCachePruner(store),
+      apiFactory: (_) => api,
+    );
+
+    final Future<void> initialization = controller.initialize();
+    await Future<void>.delayed(Duration.zero);
+
+    expect(controller.phase, AuthPhase.booting);
+
+    validation.complete(api.principal!);
+    await initialization;
+
+    expect(controller.phase, AuthPhase.signedIn);
+    expect(controller.offline, isFalse);
   });
 
   test('network outage keeps a non-expired verified session for offline use', () async {

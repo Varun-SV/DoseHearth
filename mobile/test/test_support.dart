@@ -42,6 +42,7 @@ class ScriptedAuthApi implements DoseHearthAuthApi {
   Object? passwordError;
   Object? logoutError;
   PrincipalSnapshot? principal;
+  Future<PrincipalSnapshot>? meFuture;
   int loginCalls = 0;
   int meCalls = 0;
   int logoutCalls = 0;
@@ -112,6 +113,9 @@ class ScriptedAuthApi implements DoseHearthAuthApi {
     meCalls += 1;
     if (meError case final Object error) {
       throw error;
+    }
+    if (meFuture case final Future<PrincipalSnapshot> pending) {
+      return pending;
     }
     final PrincipalSnapshot? value = principal;
     if (value == null) {

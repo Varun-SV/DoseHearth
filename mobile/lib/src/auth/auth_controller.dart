@@ -52,12 +52,16 @@ class AuthController extends ChangeNotifier {
       return;
     }
     if (_session!.isExpired) {
-      await _clearLocalSession(message: 'Your DoseHearth session expired. Sign in again.');
+      await _clearLocalSession(
+        message: 'Your DoseHearth session expired. Sign in again.',
+      );
       return;
     }
 
-    _setPhaseForSession();
-    notifyListeners();
+    // Keep the UI at the boot gate until the stored authorization has had one
+    // chance to revalidate. A network failure may still fall back to the last
+    // non-expired verified session, but a revoked online session never flashes
+    // a medication dashboard before the 401/403 is processed.
     await refreshAuthorization();
   }
 
@@ -129,8 +133,11 @@ class AuthController extends ChangeNotifier {
       _offline = false;
       _setPhaseForSession();
     } on AuthApiHttpException catch (error) {
-      if (error.statusCode == 401 || error.statusCode == 403 && error.message.contains('membership')) {
-        await _clearLocalSession(message: 'Your session is no longer valid. Sign in again.');
+      if (error.statusCode == 401 ||
+          error.statusCode == 403 && error.message.contains('membership')) {
+        await _clearLocalSession(
+          message: 'Your session is no longer valid. Sign in again.',
+        );
       } else {
         _message = error.message;
       }
@@ -148,7 +155,9 @@ class AuthController extends ChangeNotifier {
       return;
     }
     if (current.isExpired) {
-      await _clearLocalSession(message: 'Your DoseHearth session expired. Sign in again.');
+      await _clearLocalSession(
+        message: 'Your DoseHearth session expired. Sign in again.',
+      );
       return;
     }
 
@@ -183,6 +192,9 @@ class AuthController extends ChangeNotifier {
       _offline = true;
       _message = null;
     } finally {
+      if (_phase == AuthPhase.booting && _session != null) {
+        _setPhaseForSession();
+      }
       _refreshing = false;
       notifyListeners();
     }
