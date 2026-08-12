@@ -237,36 +237,49 @@ jobs:
             -v "$package:/tmp/dosehearth.pkg.tar.zst:ro" \
             archlinux:base-20260726.0.562117 \
             bash -euo pipefail -c '
-              pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst | tee /tmp/install.log
-              grep -Fq "DoseHearth Server is installed; Docker is not required." /tmp/install.log
-              test -x /opt/dosehearth/dosehearth-server
-              test -x /usr/bin/dosehearth
-              test -f /usr/lib/systemd/system/dosehearth.service
-              test -f /usr/lib/sysusers.d/dosehearth.conf
-              test -f /usr/lib/tmpfiles.d/dosehearth.conf
-              test -f /usr/share/doc/dosehearth-server/README-NATIVE.md
-              test ! -e /usr/share/doc/dosehearth-server/README-SETUP.md
-              getent passwd dosehearth >/dev/null
-              test "$(stat -c "%U:%G" /var/lib/dosehearth)" = "dosehearth:dosehearth"
-              if pacman -Qo /var/lib/dosehearth >/dev/null 2>&1; then
-                echo "Arch package unexpectedly owns /var/lib/dosehearth." >&2
+              check() {
+                message=$1
+                shift
+                if ! "$@"; then
+                  echo "Pacman lifecycle assertion failed: $message" >&2
+                  exit 1
+                fi
+              }
+
+              pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst 2>&1 | tee /tmp/install.log
+              check "clean-install hook output" grep -Fq "DoseHearth Server is installed; Docker is not required." /tmp/install.log
+              check "native runtime installed" test -x /opt/dosehearth/dosehearth-server
+              check "launcher installed" test -x /usr/bin/dosehearth
+              check "systemd service installed" test -f /usr/lib/systemd/system/dosehearth.service
+              check "sysusers definition installed" test -f /usr/lib/sysusers.d/dosehearth.conf
+              check "tmpfiles definition installed" test -f /usr/lib/tmpfiles.d/dosehearth.conf
+              check "native README installed" test -f /usr/share/doc/dosehearth-server/README-NATIVE.md
+              check "Docker setup README absent" test ! -e /usr/share/doc/dosehearth-server/README-SETUP.md
+              check "dosehearth service user created" getent passwd dosehearth
+              owner=$(stat -c "%U:%G" /var/lib/dosehearth)
+              if [ "$owner" != "dosehearth:dosehearth" ]; then
+                echo "Pacman lifecycle assertion failed: data directory owner is $owner" >&2
                 exit 1
               fi
-              test ! -e /etc/systemd/system/multi-user.target.wants/dosehearth.service
+              if pacman -Qo /var/lib/dosehearth >/dev/null 2>&1; then
+                echo "Pacman lifecycle assertion failed: package unexpectedly owns /var/lib/dosehearth" >&2
+                exit 1
+              fi
+              check "service remains disabled after install" test ! -e /etc/systemd/system/multi-user.target.wants/dosehearth.service
               touch /var/lib/dosehearth/release-lifecycle-probe
 
-              pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst | tee /tmp/upgrade.log
-              grep -Fq "DoseHearth Server was upgraded." /tmp/upgrade.log
+              pacman -U --noconfirm /tmp/dosehearth.pkg.tar.zst 2>&1 | tee /tmp/upgrade.log
+              check "upgrade hook output" grep -Fq "DoseHearth Server was upgraded." /tmp/upgrade.log
               if grep -Fq "DoseHearth Server is installed; Docker is not required." /tmp/upgrade.log; then
-                echo "Clean-install messaging was emitted during pacman upgrade." >&2
+                echo "Pacman lifecycle assertion failed: clean-install messaging was emitted during upgrade" >&2
                 exit 1
               fi
 
-              pacman -R --noconfirm dosehearth-server | tee /tmp/remove.log
-              grep -Fq "DoseHearth data in /var/lib/dosehearth was intentionally retained." /tmp/remove.log
-              test -f /var/lib/dosehearth/release-lifecycle-probe
-              test ! -e /opt/dosehearth/dosehearth-server
-              test ! -e /usr/bin/dosehearth
+              pacman -R --noconfirm dosehearth-server 2>&1 | tee /tmp/remove.log
+              check "removal retention hook output" grep -Fq "DoseHearth data in /var/lib/dosehearth was intentionally retained." /tmp/remove.log
+              check "household data retained" test -f /var/lib/dosehearth/release-lifecycle-probe
+              check "native runtime removed" test ! -e /opt/dosehearth/dosehearth-server
+              check "launcher removed" test ! -e /usr/bin/dosehearth
             '
       - name: Test DEB install, network policy, restart, and data-retaining uninstall
         shell: bash
