@@ -61,7 +61,11 @@ def _effective_network(
     config = load_network_config(data_dir)
     host = host_override or os.getenv("DOSEHEARTH_HOST") or config.bind_host
     env_port = os.getenv("DOSEHEARTH_PORT")
-    port = port_override if port_override is not None else int(env_port) if env_port else config.port
+    port = (
+        port_override
+        if port_override is not None
+        else int(env_port) if env_port else config.port
+    )
 
     cert = os.getenv("DOSEHEARTH_TLS_CERTIFICATE") or config.tls_certificate
     key = os.getenv("DOSEHEARTH_TLS_PRIVATE_KEY") or config.tls_private_key
