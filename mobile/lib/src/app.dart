@@ -1,10 +1,19 @@
 import 'package:flutter/material.dart';
 
-import 'presentation/role_preview.dart';
+import 'auth/auth_api.dart';
+import 'platform/secure_local_store.dart';
+import 'presentation/auth_flow.dart';
 import 'presentation/ui.dart';
 
 class DoseHearthApp extends StatelessWidget {
-  const DoseHearthApp({super.key});
+  const DoseHearthApp({
+    super.key,
+    this.secureStore,
+    this.apiFactory,
+  });
+
+  final SecureKeyValueStore? secureStore;
+  final DoseHearthAuthApiFactory? apiFactory;
 
   @override
   Widget build(BuildContext context) {
@@ -87,7 +96,10 @@ class DoseHearthApp extends StatelessWidget {
           ),
         ),
       ),
-      home: const RoleAwareLoginPage(),
+      home: AuthGate(
+        secureStore: secureStore,
+        apiFactory: apiFactory,
+      ),
     );
   }
 }

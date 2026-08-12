@@ -2,79 +2,111 @@ import 'package:dosehearth_mobile/src/app.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-Future<void> _openManagerDashboard(WidgetTester tester) async {
-  final Finder scrollable = find.byType(Scrollable).first;
-  final Finder manager = find.text('Manager');
-  await tester.scrollUntilVisible(manager, 240, scrollable: scrollable);
-  await tester.tap(manager);
-  await tester.pump();
+import 'test_support.dart';
 
-  final Finder signIn = find.text('Sign in');
-  await tester.scrollUntilVisible(signIn, -240, scrollable: scrollable);
-  await tester.tap(signIn);
+Future<(FakeSecureStore, ScriptedAuthApi)> _pumpAuthApp(WidgetTester tester) async {
+  final FakeSecureStore store = FakeSecureStore();
+  final ScriptedAuthApi api = ScriptedAuthApi('https://dosehearth.test');
+  await tester.pumpWidget(
+    DoseHearthApp(
+      secureStore: store,
+      apiFactory: (_) => api,
+    ),
+  );
+  await tester.pumpAndSettle();
+  return (store, api);
+}
+
+Future<void> _signIn(WidgetTester tester, String loginName) async {
+  await tester.enterText(find.byKey(const Key('server-url')), 'https://dosehearth.test');
+  await tester.enterText(find.byKey(const Key('login-name')), loginName);
+  await tester.enterText(find.byKey(const Key('login-password')), 'password');
+  await tester.tap(find.byKey(const Key('sign-in')));
   await tester.pumpAndSettle();
 }
 
 void main() {
-  testWidgets('app starts at the role-aware household login mockup',
+  testWidgets('app starts at real server-backed login with no role selector',
       (WidgetTester tester) async {
-    await tester.pumpWidget(const DoseHearthApp());
+    await _pumpAuthApp(tester);
 
     expect(find.text('DoseHearth'), findsOneWidget);
     expect(find.text('Sign in to your household'), findsOneWidget);
-    expect(find.textContaining('Connected securely'), findsOneWidget);
-    expect(find.textContaining('Profile access is enforced'), findsOneWidget);
+    expect(find.byKey(const Key('server-url')), findsOneWidget);
+    expect(find.textContaining('no client-side role selector'), findsOneWidget);
+    expect(find.text('Mockup role preview'), findsNothing);
   });
 
-  testWidgets('member preview contains only self-scoped navigation and data',
+  testWidgets('member login routes to self-scoped member dashboard',
       (WidgetTester tester) async {
-    await tester.pumpWidget(const DoseHearthApp());
+    await _pumpAuthApp(tester);
+    await _signIn(tester, 'member');
 
-    // Family member is the default design-preview role.
-    await tester.tap(find.text('Sign in'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('Varun · Member · self profile only'), findsOneWidget);
+    expect(find.textContaining('Authenticated as Member · member'), findsOneWidget);
     expect(find.text('Private member view'), findsOneWidget);
     expect(find.text('My profile only'), findsOneWidget);
     expect(find.text('Family'), findsNothing);
-    expect(find.text('Amma'), findsNothing);
-    expect(find.text('Achan'), findsNothing);
-
-    await tester.tap(find.text('Medicines'));
-    await tester.pump();
-    expect(find.text('My medicines'), findsOneWidget);
-    expect(find.textContaining('Only medicines assigned to Varun'),
-        findsOneWidget);
   });
 
-  testWidgets('manager preview keeps the household-wide dashboard',
+  testWidgets('manager login routes to household-wide dashboard',
       (WidgetTester tester) async {
-    await tester.pumpWidget(const DoseHearthApp());
-    await _openManagerDashboard(tester);
+    await _pumpAuthApp(tester);
+    await _signIn(tester, 'manager');
 
+    expect(find.textContaining('Authenticated as Manager · manager'), findsOneWidget);
     expect(find.text('Household manager · all profiles'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('Amma'), findsWidgets);
-    expect(find.text('Add'), findsOneWidget);
   });
 
-  testWidgets('server connection foundation is reachable from login',
+  testWidgets('caregiver login never receives the household-wide family shell',
       (WidgetTester tester) async {
-    await tester.pumpWidget(const DoseHearthApp());
+    await _pumpAuthApp(tester);
+    await _signIn(tester, 'caregiver');
 
-    await tester.tap(find.text('Change'));
+    expect(find.text('Caregiver access'), findsOneWidget);
+    expect(find.textContaining('1 profile delegated'), findsOneWidget);
+    expect(find.text('Family'), findsNothing);
+    expect(find.text('Amma'), findsNothing);
+  });
+
+  testWidgets('unlinked member fails closed after authentication',
+      (WidgetTester tester) async {
+    await _pumpAuthApp(tester);
+    await _signIn(tester, 'unlinked');
+
+    expect(find.text('No medication profile is assigned'), findsOneWidget);
+    expect(find.text('Family'), findsNothing);
+    expect(find.text('Amma'), findsNothing);
+  });
+
+  testWidgets('manager-issued password forces password replacement',
+      (WidgetTester tester) async {
+    await _pumpAuthApp(tester);
+    await _signIn(tester, 'reset-member');
+
+    expect(find.text('Choose your own password'), findsOneWidget);
+    expect(find.byKey(const Key('change-password')), findsOneWidget);
+  });
+
+  testWidgets('sign out returns to login and clears the active session UI',
+      (WidgetTester tester) async {
+    final (FakeSecureStore store, _) = await _pumpAuthApp(tester);
+    await _signIn(tester, 'member');
+
+    await tester.tap(find.byTooltip('Session'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('sign-out')));
     await tester.pumpAndSettle();
 
-    expect(find.text('Welcome to DoseHearth'), findsOneWidget);
-    expect(find.text('Connect securely'), findsOneWidget);
-    expect(find.text('Scan QR instead'), findsOneWidget);
+    expect(find.text('Sign in to your household'), findsOneWidget);
+    expect(store.values.containsKey('auth.session.v1'), isFalse);
   });
 
-  testWidgets('manager dose reminder still exposes resolution actions',
+  testWidgets('manager reminder flow remains reachable after real login',
       (WidgetTester tester) async {
-    await tester.pumpWidget(const DoseHearthApp());
-    await _openManagerDashboard(tester);
+    await _pumpAuthApp(tester);
+    await _signIn(tester, 'manager');
 
     final Finder openReminder = find.text('Open reminder');
     await tester.ensureVisible(openReminder);
