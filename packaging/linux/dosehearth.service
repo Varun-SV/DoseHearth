@@ -9,8 +9,6 @@ Type=simple
 User=dosehearth
 Group=dosehearth
 Environment=DOSEHEARTH_DATA_DIR=/var/lib/dosehearth
-Environment=DOSEHEARTH_HOST=127.0.0.1
-Environment=DOSEHEARTH_PORT=8765
 ExecStart=/opt/dosehearth/dosehearth-server serve
 Restart=on-failure
 RestartSec=5

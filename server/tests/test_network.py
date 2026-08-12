@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from dosehearth.native import main
+from dosehearth.network import NetworkConfig, load_network_config, save_network_config
+
+
+def test_network_defaults_are_loopback_only() -> None:
+    config = NetworkConfig()
+    assert config.listen_mode == "local"
+    assert config.bind_host == "127.0.0.1"
+    assert config.port == 8765
+    assert config.browser_url == "http://127.0.0.1:8765"
+
+
+def test_all_interfaces_is_vendor_neutral() -> None:
+    config = NetworkConfig(
+        listen_mode="all",
+        advertised_url="https://dosehearth.private.example",
+    )
+    assert config.bind_host == "0.0.0.0"
+    assert config.browser_url == "https://dosehearth.private.example"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "192.168.50.20",
+        "10.7.0.4",
+        "100.64.1.2",
+        "fd7a:115c:a1e0::10",
+        "dosehearth.home.arpa",
+        "dosehearth.vpn.internal",
+    ],
+)
+def test_specific_bind_accepts_ip_or_hostname(target: str) -> None:
+    config = NetworkConfig(listen_mode="address", listen_address=target)
+    assert config.bind_host == target
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["", "-bad.example", "bad-.example", "bad name", "https://example.com"],
+)
+def test_specific_bind_rejects_invalid_host_targets(target: str) -> None:
+    with pytest.raises(ValidationError):
+        NetworkConfig(listen_mode="address", listen_address=target)
+
+
+def test_advertised_url_is_separate_from_bind_target() -> None:
+    config = NetworkConfig(
+        listen_mode="address",
+        listen_address="10.20.30.40",
+        advertised_url="https://meds.example.internal:9443/",
+    )
+    assert config.bind_host == "10.20.30.40"
+    assert config.advertised_url == "https://meds.example.internal:9443"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "meds.example.internal",
+        "ftp://meds.example.internal",
+        "https://user:secret@meds.example.internal",
+        "https://meds.example.internal/path",
+        "https://meds.example.internal/?token=secret",
+    ],
+)
+def test_invalid_advertised_urls_fail_closed(url: str) -> None:
+    with pytest.raises(ValidationError):
+        NetworkConfig(advertised_url=url)
+
+
+def test_tls_certificate_and_key_are_atomic_pair() -> None:
+    with pytest.raises(ValidationError):
+        NetworkConfig(tls_certificate="server.crt")
+    with pytest.raises(ValidationError):
+        NetworkConfig(tls_private_key="server.key")
+
+
+def test_network_configuration_round_trips_atomically(tmp_path: Path) -> None:
+    config = NetworkConfig(
+        listen_mode="address",
+        listen_address="dosehearth.home.arpa",
+        port=9443,
+        advertised_url="https://dosehearth.home.arpa:9443",
+    )
+    path = save_network_config(tmp_path, config)
+    assert path == tmp_path / "network.json"
+    assert load_network_config(tmp_path) == config
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["listen_mode"] == "address"
+    assert payload["advertised_url"] == "https://dosehearth.home.arpa:9443"
+
+
+def test_network_cli_persists_generic_configuration(tmp_path: Path, capsys) -> None:
+    result = main(
+        [
+            "network",
+            "set",
+            "--data-dir",
+            str(tmp_path),
+            "--listen-mode",
+            "all",
+            "--port",
+            "8765",
+            "--advertised-url",
+            "https://dosehearth.private.example",
+        ]
+    )
+    assert result == 0
+    written = json.loads(capsys.readouterr().out)
+    assert written["restart_required"] is True
+    assert written["config"]["listen_mode"] == "all"
+    assert load_network_config(tmp_path).advertised_url == "https://dosehearth.private.example"
+
+
+def test_network_url_command_prints_advertised_url(tmp_path: Path, capsys) -> None:
+    save_network_config(
+        tmp_path,
+        NetworkConfig(
+            listen_mode="all",
+            advertised_url="https://dosehearth.vpn.internal",
+        ),
+    )
+    assert main(["network", "url", "--data-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.strip() == "https://dosehearth.vpn.internal"

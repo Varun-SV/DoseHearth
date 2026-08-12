@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from dosehearth.native import doctor, parse_args, serve
+from dosehearth.network import NetworkConfig, save_network_config
 
 
 def test_doctor_initializes_private_runtime_layout(tmp_path: Path) -> None:
@@ -12,35 +13,71 @@ def test_doctor_initializes_private_runtime_layout(tmp_path: Path) -> None:
     assert result["status"] == "ok"
     assert (tmp_path / "backups").is_dir()
     assert (tmp_path / "documents").is_dir()
+    assert (tmp_path / "network.json").is_file()
     marker = json.loads((tmp_path / "runtime.json").read_text(encoding="utf-8"))
     assert marker["medical_capability"] == "administrative_only"
+    assert result["network"]["listen_mode"] == "local"
+    assert result["network"]["effective_host"] == "127.0.0.1"
 
 
-def test_native_cli_defaults_to_loopback() -> None:
+def test_native_cli_defers_network_defaults_to_stored_configuration() -> None:
     args = parse_args([])
     assert args.command == "serve"
-    assert args.host == "127.0.0.1"
-    assert args.port == 8765
+    assert args.host is None
+    assert args.port is None
+
+
+def test_serve_uses_stored_network_configuration(tmp_path: Path, monkeypatch) -> None:
+    save_network_config(tmp_path, NetworkConfig(listen_mode="all", port=9123))
+    recorded: dict[str, object] = {}
+
+    def fake_run(app: str, **kwargs: object) -> None:
+        recorded["app"] = app
+        recorded.update(kwargs)
+
+    monkeypatch.delenv("DOSEHEARTH_HOST", raising=False)
+    monkeypatch.delenv("DOSEHEARTH_PORT", raising=False)
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    serve(tmp_path)
+
+    assert recorded["app"] == "dosehearth.api:app"
+    assert recorded["host"] == "0.0.0.0"
+    assert recorded["port"] == 9123
+
+
+def test_explicit_environment_overrides_stored_network_configuration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    save_network_config(tmp_path, NetworkConfig(listen_mode="all", port=9123))
+    recorded: dict[str, object] = {}
+
+    def fake_run(app: str, **kwargs: object) -> None:
+        recorded.update(kwargs)
+
+    monkeypatch.setenv("DOSEHEARTH_HOST", "127.0.0.2")
+    monkeypatch.setenv("DOSEHEARTH_PORT", "9876")
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    serve(tmp_path)
+
+    assert recorded["host"] == "127.0.0.2"
+    assert recorded["port"] == 9876
 
 
 def test_serve_points_the_database_at_the_installed_data_directory(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """dosehearth.db resolves the embedded SQLite path from DOSEHEARTH_STATE_DIR.
-
-    If serve() does not set it, the native package writes the household's
-    records into the invoking user's home directory instead of the data
-    directory the installer created and the uninstaller preserves.
-    """
+    """Native packages must keep the SQLite database in the retained data directory."""
 
     monkeypatch.delenv("DOSEHEARTH_STATE_DIR", raising=False)
+    monkeypatch.delenv("DOSEHEARTH_HOST", raising=False)
+    monkeypatch.delenv("DOSEHEARTH_PORT", raising=False)
     recorded: dict[str, object] = {}
 
     def fake_run(app: str, **kwargs: object) -> None:
         recorded["app"] = app
 
     monkeypatch.setattr("uvicorn.run", fake_run)
-    serve("127.0.0.1", 8765, tmp_path)
+    serve(tmp_path)
 
     assert recorded["app"] == "dosehearth.api:app"
     assert os.environ["DOSEHEARTH_STATE_DIR"] == str(tmp_path)

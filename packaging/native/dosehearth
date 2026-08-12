@@ -20,7 +20,6 @@ fi
 runtime_dir=${DOSEHEARTH_RUNTIME_DIR:-$runtime_default}
 data_dir=${DOSEHEARTH_DATA_DIR:-$data_default}
 server="$runtime_dir/dosehearth-server"
-admin_url=${DOSEHEARTH_ADMIN_URL:-http://127.0.0.1:8765}
 
 fail() {
   printf 'DoseHearth error: %s\n' "$*" >&2
@@ -59,10 +58,27 @@ case "$command_name" in
     require_runtime
     exec "$server" serve --data-dir "$data_dir" "$@"
     ;;
+  network)
+    require_runtime
+    network_action=${1:-show}
+    if [ "$#" -gt 0 ]; then
+      shift
+    fi
+    case "$network_action" in
+      show|url|set)
+        exec "$server" network "$network_action" --data-dir "$data_dir" "$@"
+        ;;
+      *)
+        fail "unsupported network action: $network_action"
+        ;;
+    esac
+    ;;
   start|stop|restart|status|logs)
     service "$command_name"
     ;;
   open)
+    require_runtime
+    admin_url=${DOSEHEARTH_ADMIN_URL:-$("$server" network url --data-dir "$data_dir")}
     if [ "$system_name" = "Darwin" ]; then
       open "$admin_url"
     else
@@ -75,7 +91,8 @@ case "$command_name" in
     ;;
   help|-h|--help)
     printf '%s\n' \
-      'Usage: dosehearth {doctor|serve|start|stop|restart|status|logs|open|version}' \
+      'Usage: dosehearth {doctor|serve|network|start|stop|restart|status|logs|open|version}' \
+      'Network: dosehearth network {show|url|set} [options]' \
       'The native installer includes its runtime; Docker is not required.'
     ;;
   *)
