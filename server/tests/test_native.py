@@ -49,6 +49,7 @@ def test_explicit_environment_overrides_stored_network_configuration(
     tmp_path: Path, monkeypatch
 ) -> None:
     save_network_config(tmp_path, NetworkConfig(listen_mode="all", port=9123))
+    marker = tmp_path / "public-admin-url"
     recorded: dict[str, object] = {}
 
     def fake_run(app: str, **kwargs: object) -> None:
@@ -56,11 +57,13 @@ def test_explicit_environment_overrides_stored_network_configuration(
 
     monkeypatch.setenv("DOSEHEARTH_HOST", "127.0.0.2")
     monkeypatch.setenv("DOSEHEARTH_PORT", "9876")
+    monkeypatch.setenv("DOSEHEARTH_ADMIN_URL_FILE", str(marker))
     monkeypatch.setattr("uvicorn.run", fake_run)
     serve(tmp_path)
 
     assert recorded["host"] == "127.0.0.2"
     assert recorded["port"] == 9876
+    assert marker.read_text(encoding="utf-8") == "http://127.0.0.2:9876\n"
 
 
 def test_serve_points_the_database_at_the_installed_data_directory(
