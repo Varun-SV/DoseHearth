@@ -5,6 +5,7 @@ import {
   type AiModelCatalogue,
   type AiSettings,
 } from "./api";
+import { hasUnsavedAiSettings } from "./aiSettingsState";
 import "./settings.css";
 
 type TaskKey = "ocr_model" | "vision_model" | "text_model";
@@ -71,6 +72,30 @@ export function Settings() {
   }, []);
 
   const modelOptions = useMemo(() => catalogue?.models ?? [], [catalogue]);
+  const hasUnsavedChanges = useMemo(
+    () => settings
+      ? hasUnsavedAiSettings(settings, {
+        baseUrl,
+        apiKey,
+        clearApiKey,
+        ocrModel,
+        visionModel,
+        textModel,
+        timeoutSeconds,
+      })
+      : true,
+    [
+      apiKey,
+      baseUrl,
+      clearApiKey,
+      ocrModel,
+      settings,
+      textModel,
+      timeoutSeconds,
+      visionModel,
+    ],
+  );
+  const canProbeSavedConfiguration = settings?.configured === true && !hasUnsavedChanges;
 
   function modelValue(key: TaskKey): string {
     if (key === "ocr_model") return ocrModel;
@@ -110,6 +135,7 @@ export function Settings() {
   }
 
   async function testConnection() {
+    if (!canProbeSavedConfiguration) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -126,6 +152,7 @@ export function Settings() {
   }
 
   async function discoverModels() {
+    if (!canProbeSavedConfiguration) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -147,6 +174,10 @@ export function Settings() {
   if (!settings) {
     return <section className="settings-page"><p>{error ?? "Loading settings…"}</p></section>;
   }
+
+  const connectionStatus = hasUnsavedChanges && settings.configured
+    ? "Unsaved changes — save configuration before testing or refreshing models"
+    : connection;
 
   return (
     <section className="settings-page">
@@ -201,6 +232,7 @@ export function Settings() {
             />
             <small>
               The key is stored on the server and is never returned to the browser after saving.
+              Changing the Base URL without entering a replacement key removes the stored key.
             </small>
           </label>
 
@@ -236,14 +268,14 @@ export function Settings() {
             <button className="primary-button" type="button" disabled={busy} onClick={() => void save()}>
               Save configuration
             </button>
-            <button className="secondary-button" type="button" disabled={busy || !settings.configured} onClick={() => void testConnection()}>
+            <button className="secondary-button" type="button" disabled={busy || !canProbeSavedConfiguration} onClick={() => void testConnection()}>
               Test connection
             </button>
-            <button className="secondary-button" type="button" disabled={busy || !settings.configured} onClick={() => void discoverModels()}>
+            <button className="secondary-button" type="button" disabled={busy || !canProbeSavedConfiguration} onClick={() => void discoverModels()}>
               Refresh models
             </button>
           </div>
-          <p className="connection-status"><strong>Status:</strong> {connection}</p>
+          <p className="connection-status"><strong>Status:</strong> {connectionStatus}</p>
         </section>
 
         <aside className="settings-card settings-boundary">
