@@ -67,6 +67,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: "3.44.9"
           channel: stable
           cache: true
       - name: Resolve Flutter dependencies
@@ -75,6 +76,53 @@ jobs:
         run: flutter analyze
       - name: Test mobile application
         run: flutter test
+
+  mobile-android:
+    name: Android APK/AAB build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Build development-signed release-mode APK
+        run: flutter build apk --release
+      - name: Build development-signed release-mode AAB
+        run: flutter build appbundle --release
+      - name: Verify Android artifacts and development signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          aab=build/app/outputs/bundle/release/app-release.aab
+          test -s "$apk"
+          test -s "$aab"
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -1)
+          test -n "$apksigner"
+          "$apksigner" verify --verbose "$apk"
+          jarsigner -verify "$aab"
+          mkdir -p dist/android
+          cp "$apk" dist/android/DoseHearth-Android-CI-development-signed.apk
+          cp "$aab" dist/android/DoseHearth-Android-CI-development-signed.aab
+      - name: Upload installable Android CI artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: DoseHearth-Android-CI
+          path: mobile/dist/android/*
+          if-no-files-found: error
+          retention-days: 14
 
   containers:
     runs-on: ubuntu-latest
@@ -226,6 +274,7 @@ jobs:
       - server
       - web
       - mobile
+      - mobile-android
       - containers
       - release-engineering
       - linux-installer-packaging
@@ -238,18 +287,21 @@ jobs:
           SERVER_RESULT: ${{ needs.server.result }}
           WEB_RESULT: ${{ needs.web.result }}
           MOBILE_RESULT: ${{ needs.mobile.result }}
+          MOBILE_ANDROID_RESULT: ${{ needs.mobile-android.result }}
           CONTAINERS_RESULT: ${{ needs.containers.result }}
           RELEASE_ENGINEERING_RESULT: ${{ needs.release-engineering.result }}
           LINUX_INSTALLER_RESULT: ${{ needs.linux-installer-packaging.result }}
           WINDOWS_INSTALLER_RESULT: ${{ needs.windows-installer-packaging.result }}
         run: |
-          printf 'server=%s\nweb=%s\nmobile=%s\ncontainers=%s\nrelease-engineering=%s\nlinux-installer=%s\nwindows-installer=%s\n' \
-            "$SERVER_RESULT" "$WEB_RESULT" "$MOBILE_RESULT" "$CONTAINERS_RESULT" \
-            "$RELEASE_ENGINEERING_RESULT" "$LINUX_INSTALLER_RESULT" "$WINDOWS_INSTALLER_RESULT"
+          printf 'server=%s\nweb=%s\nmobile=%s\nmobile-android=%s\ncontainers=%s\nrelease-engineering=%s\nlinux-installer=%s\nwindows-installer=%s\n' \
+            "$SERVER_RESULT" "$WEB_RESULT" "$MOBILE_RESULT" "$MOBILE_ANDROID_RESULT" \
+            "$CONTAINERS_RESULT" "$RELEASE_ENGINEERING_RESULT" "$LINUX_INSTALLER_RESULT" \
+            "$WINDOWS_INSTALLER_RESULT"
           for result in \
             "$SERVER_RESULT" \
             "$WEB_RESULT" \
             "$MOBILE_RESULT" \
+            "$MOBILE_ANDROID_RESULT" \
             "$CONTAINERS_RESULT" \
             "$RELEASE_ENGINEERING_RESULT" \
             "$LINUX_INSTALLER_RESULT" \

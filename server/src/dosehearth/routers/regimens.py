@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen
@@ -52,7 +53,14 @@ def list_regimens(
 ) -> list[RegimenResponse]:
     statement = select(Regimen).where(Regimen.household_id == principal.household_id)
     if profile_id is not None:
+        require_profile_access(session, principal, profile_id)
         statement = statement.where(Regimen.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(Regimen.profile_id.in_(scope))
     if not include_stopped:
         statement = statement.where(Regimen.status == "active")
     return [_to_response(item) for item in session.scalars(statement.order_by(Regimen.start_at))]
@@ -122,9 +130,7 @@ def create_regimen(
     return _to_response(regimen)
 
 
-def _resolve_supersession(
-    payload: RegimenCreate, conflicting: list[Regimen]
-) -> Regimen | None:
+def _resolve_supersession(payload: RegimenCreate, conflicting: list[Regimen]) -> Regimen | None:
     if not conflicting:
         return None
 

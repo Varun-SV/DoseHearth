@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal
 from dosehearth.db import get_db
 from dosehearth.domain.scheduling import (
@@ -64,16 +65,20 @@ def get_schedule(
     if window_end <= window_start:
         raise HTTPException(status_code=422, detail="window_end must be after window_start")
     if window_end - window_start > MAX_WINDOW:
-        raise HTTPException(
-            status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days"
-        )
+        raise HTTPException(status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days")
     try:
+        if profile_id is not None:
+            require_profile_access(session, principal, profile_id)
+            scope = None
+        else:
+            scope = accessible_profile_ids(session, principal)
         scheduled = build_schedule(
             session,
             principal.household_id,
             window_start,
             window_end,
             profile_id=profile_id,
+            profile_ids=scope,
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
@@ -90,9 +95,7 @@ def preview(
     if payload.window_end <= payload.window_start:
         raise HTTPException(status_code=422, detail="window_end must be after window_start")
     if payload.window_end - payload.window_start > MAX_WINDOW:
-        raise HTTPException(
-            status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days"
-        )
+        raise HTTPException(status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days")
 
     rule = payload.schedule_rule
     if isinstance(rule, PrnScheduleRule):
@@ -139,12 +142,18 @@ def get_today(
 
     now = datetime.now(UTC)
     try:
+        if profile_id is not None:
+            require_profile_access(session, principal, profile_id)
+            scope = None
+        else:
+            scope = accessible_profile_ids(session, principal)
         scheduled = build_schedule(
             session,
             principal.household_id,
             now - timedelta(hours=12),
             now + timedelta(hours=24),
             profile_id=profile_id,
+            profile_ids=scope,
             now=now,
         )
     except ServiceError as error:
