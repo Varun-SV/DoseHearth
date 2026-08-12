@@ -7,9 +7,9 @@ intelligence remains a separate, human-reviewed pipeline.
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit, urlunsplit
-
 import httpx
+
+from dosehearth.url_validation import normalize_http_url
 
 MAX_MODELS = 2000
 
@@ -19,20 +19,11 @@ class AIProviderError(RuntimeError):
 
 
 def normalize_base_url(value: str) -> str:
-    raw = value.strip()
-    if not raw:
-        raise ValueError("base URL is required")
-    parsed = urlsplit(raw)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("base URL must use http or https")
-    if not parsed.hostname:
-        raise ValueError("base URL must include a hostname or IP address")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("base URL must not contain embedded credentials")
-    if parsed.query or parsed.fragment:
-        raise ValueError("base URL must not contain a query string or fragment")
-    path = parsed.path.rstrip("/")
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    return normalize_http_url(
+        value,
+        field_name="base URL",
+        allow_path=True,
+    )
 
 
 def discover_models(
