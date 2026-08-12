@@ -9,14 +9,18 @@ import platform
 import sys
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from dosehearth import __version__
 from dosehearth.network import (
     NetworkConfig,
+    NetworkConfigurationError,
     detected_addresses,
     ensure_network_config,
     load_network_config,
     network_config_path,
     publish_admin_url,
+    runtime_browser_url,
     save_network_config,
 )
 
@@ -62,11 +66,15 @@ def _effective_network(
     config = load_network_config(data_dir)
     host = host_override or os.getenv("DOSEHEARTH_HOST") or config.bind_host
     env_port = os.getenv("DOSEHEARTH_PORT")
-    port = (
-        port_override
-        if port_override is not None
-        else int(env_port) if env_port else config.port
-    )
+    if port_override is not None:
+        port = port_override
+    elif env_port:
+        try:
+            port = int(env_port)
+        except ValueError:
+            raise SystemExit("DOSEHEARTH_PORT must be an integer") from None
+    else:
+        port = config.port
 
     cert = os.getenv("DOSEHEARTH_TLS_CERTIFICATE") or config.tls_certificate
     key = os.getenv("DOSEHEARTH_TLS_PRIVATE_KEY") or config.tls_private_key
@@ -85,6 +93,12 @@ def doctor(data_dir: Path) -> dict[str, object]:
     probe.write_text("ok\n", encoding="utf-8")
     probe.unlink()
     config, host, port, cert, _ = _effective_network(data_dir)
+    browser_url = runtime_browser_url(
+        config,
+        host=host,
+        port=port,
+        tls_enabled=bool(cert),
+    )
     return {
         "status": "ok",
         "version": __version__,
@@ -97,7 +111,7 @@ def doctor(data_dir: Path) -> dict[str, object]:
             "effective_host": host,
             "port": port,
             "advertised_url": config.advertised_url,
-            "browser_url": config.browser_url,
+            "browser_url": browser_url,
             "tls_enabled": bool(cert),
             "detected_addresses": detected_addresses(),
         },
@@ -125,7 +139,13 @@ def serve(
     )
     if not 1 <= port <= 65535:
         raise SystemExit("port must be between 1 and 65535")
-    publish_admin_url(data_dir, config)
+    publish_admin_url(
+        data_dir,
+        config,
+        host=host,
+        port=port,
+        tls_enabled=bool(cert),
+    )
     uvicorn.run(
         "dosehearth.api:app",
         host=host,
@@ -139,14 +159,18 @@ def serve(
 
 def _network_set(args: argparse.Namespace) -> dict[str, object]:
     initialize_layout(args.data_dir)
-    config = NetworkConfig(
-        listen_mode=args.listen_mode,
-        listen_address=args.listen_address,
-        port=args.port,
-        advertised_url=args.advertised_url,
-        tls_certificate=args.tls_certificate,
-        tls_private_key=args.tls_private_key,
-    )
+    try:
+        config = NetworkConfig(
+            listen_mode=args.listen_mode,
+            listen_address=args.listen_address,
+            port=args.port,
+            advertised_url=args.advertised_url,
+            tls_certificate=args.tls_certificate,
+            tls_private_key=args.tls_private_key,
+        )
+    except ValidationError as exc:
+        details = "; ".join(str(error["msg"]) for error in exc.errors())
+        raise SystemExit(f"invalid network configuration: {details}") from None
     path = save_network_config(args.data_dir, config)
     return {
         "status": "saved",
@@ -224,26 +248,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    command = args.command
-    if command == "serve":
-        serve(args.data_dir, host_override=args.host, port_override=args.port)
-        return 0
-    if command == "doctor":
-        print(json.dumps(doctor(args.data_dir), sort_keys=True))
-        return 0
-    if command == "network":
-        if args.network_command == "show":
-            print(json.dumps(_network_show(args.data_dir), sort_keys=True))
+    try:
+        args = parse_args(argv)
+        command = args.command
+        if command == "serve":
+            serve(args.data_dir, host_override=args.host, port_override=args.port)
             return 0
-        if args.network_command == "url":
-            print(load_network_config(args.data_dir).browser_url)
+        if command == "doctor":
+            print(json.dumps(doctor(args.data_dir), sort_keys=True))
             return 0
-        if args.network_command == "set":
-            print(json.dumps(_network_set(args), sort_keys=True))
-            return 0
-        raise SystemExit("network requires show, url, or set")
-    raise SystemExit(f"unknown command: {command}")
+        if command == "network":
+            if args.network_command == "show":
+                print(json.dumps(_network_show(args.data_dir), sort_keys=True))
+                return 0
+            if args.network_command == "url":
+                print(load_network_config(args.data_dir).browser_url)
+                return 0
+            if args.network_command == "set":
+                print(json.dumps(_network_set(args), sort_keys=True))
+                return 0
+            raise SystemExit("network requires show, url, or set")
+        raise SystemExit(f"unknown command: {command}")
+    except NetworkConfigurationError as exc:
+        raise SystemExit(f"DoseHearth network error: {exc}") from None
 
 
 if __name__ == "__main__":
