@@ -27,6 +27,20 @@ jobs:
       - name: Normalize generated server code
         working-directory: server
         run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("src/dosehearth/routers/profile_access.py")
+          text = path.read_text()
+          old = '            detail="caregiver and guest accounts use delegated profile grants, not a self-profile link",'
+          new = '''            detail=(
+                "caregiver and guest accounts use delegated profile grants, "
+                "not a self-profile link"
+            ),'''
+          if text.count(old) != 1:
+              raise SystemExit("expected caregiver/guest diagnostic exactly once")
+          path.write_text(text.replace(old, new, 1))
+          PY
           ruff check src tests --fix || true
           ruff format src tests
       - name: Run server tests
