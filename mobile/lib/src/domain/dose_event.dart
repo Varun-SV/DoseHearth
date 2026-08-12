@@ -22,6 +22,21 @@ class DoseEvent {
     this.reason,
   });
 
+  factory DoseEvent.fromJson(Map<String, Object?> json) {
+    final String resolutionName = json['resolution'] as String;
+    return DoseEvent(
+      eventId: json['event_id'] as String,
+      deviceId: json['device_id'] as String,
+      deviceSequence: json['device_sequence'] as int,
+      occurrenceId: json['occurrence_id'] as String,
+      resolution: DoseResolution.values.firstWhere(
+        (DoseResolution value) => value.name == resolutionName,
+      ),
+      occurredAt: DateTime.parse(json['occurred_at'] as String),
+      reason: json['reason'] as String?,
+    );
+  }
+
   final String eventId;
   final String deviceId;
   final int deviceSequence;

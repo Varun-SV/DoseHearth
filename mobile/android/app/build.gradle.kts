@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "in.varunsv.dosehearth_mobile"
+    namespace = "in.varunsv.dosehearth"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -15,11 +15,9 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "in.varunsv.dosehearth_mobile"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        applicationId = "in.varunsv.dosehearth"
+        // Android Keystore AES-GCM support is part of the local privacy boundary.
+        minSdk = 24
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -27,8 +25,9 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
+            // Early CI artifacts are intentionally development-signed. Production
+            // Android signing will be injected from repository secrets in the
+            // coordinated release pipeline once the permanent key is configured.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

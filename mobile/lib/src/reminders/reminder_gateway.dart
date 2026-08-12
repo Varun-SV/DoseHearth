@@ -24,5 +24,11 @@ abstract interface class ReminderGateway {
 
   Future<bool> get exactSchedulingAvailable;
 
+  Future<bool> get notificationAuthorizationGranted;
+
+  Future<bool> requestNotificationAuthorization();
+
+  Future<bool> get fullScreenReminderAvailable;
+
   Future<void> openPlatformPermissionSettings();
 }
