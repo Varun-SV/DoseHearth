@@ -141,6 +141,27 @@ def network_config_path(data_dir: Path) -> Path:
     return Path(override).expanduser() if override else data_dir / "network.json"
 
 
+def admin_url_file_path(data_dir: Path) -> Path:
+    override = os.getenv("DOSEHEARTH_ADMIN_URL_FILE")
+    return Path(override).expanduser() if override else data_dir / "admin-url.txt"
+
+
+def publish_admin_url(data_dir: Path, config: NetworkConfig) -> Path:
+    """Publish only the non-sensitive client URL for unprivileged launchers."""
+
+    path = admin_url_file_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(config.browser_url + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+        if os.name != "nt":
+            path.chmod(0o644)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
+
 def load_network_config(data_dir: Path) -> NetworkConfig:
     path = network_config_path(data_dir)
     if not path.exists():
@@ -156,12 +177,21 @@ def save_network_config(data_dir: Path, config: NetworkConfig) -> Path:
     data_dir.mkdir(parents=True, exist_ok=True)
     path = network_config_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
+    owner = None
+    if os.name != "nt":
+        owner_source = path if path.exists() else data_dir
+        stat = owner_source.stat()
+        owner = (stat.st_uid, stat.st_gid)
+
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     payload = config.model_dump(mode="json")
     try:
         temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, path)
-        if os.name != "nt":
+        if owner is not None:
+            current = path.stat()
+            if (current.st_uid, current.st_gid) != owner:
+                os.chown(path, *owner)
             path.chmod(0o640)
     finally:
         temporary.unlink(missing_ok=True)
