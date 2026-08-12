@@ -24,12 +24,19 @@ jobs:
         run: python scripts/dev/prepare_profile_access.py
       - name: Install server development dependencies
         run: python -m pip install -e "./server[dev]"
+      - name: Normalize generated server code
+        working-directory: server
+        run: |
+          ruff check src tests --fix
+          ruff format src tests
       - name: Run server tests
         working-directory: server
         run: pytest -q
       - name: Lint server
         working-directory: server
-        run: ruff check src tests
+        run: |
+          ruff check src tests
+          ruff format --check src tests
       - name: Commit prepared code
         shell: bash
         run: |
