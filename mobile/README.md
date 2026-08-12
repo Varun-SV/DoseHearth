@@ -1,6 +1,6 @@
 # DoseHearth mobile
 
-This directory contains the shared Flutter application, domain contracts, reminder abstractions, and offline-sync foundation for the DoseHearth Android and iOS clients.
+This directory contains the shared Flutter application plus the retained Android host for the DoseHearth mobile client.
 
 The current UI implements the approved pre-alpha product direction for:
 
@@ -10,29 +10,53 @@ The current UI implements the approved pre-alpha product direction for:
 - records and household profile foundations; and
 - household-server enrollment / connection UI.
 
-The screens still use synthetic records. Server enrollment, durable encrypted storage, and native platform capabilities are intentionally represented as UI/behavioral foundations until the corresponding APIs and bridges are implemented.
+The screens still use synthetic records. Real household data must not be connected to the mobile UI until account-to-profile authorization is enforced by the server and the role-specific manager/member experience is reviewed.
 
-## Running the shared Flutter app
+## Android host
 
-Native Android/iOS project files are not committed yet. For local UI development, generate them from the pinned Flutter toolchain without overwriting the tracked shared files:
+The Android project is committed under `mobile/android` with the stable application ID `in.varunsv.dosehearth`. It is generated from and pinned to Flutter 3.44.9's Android template.
+
+Native foundations now include:
+
+- exact `AlarmManager` scheduling when Android grants exact-alarm special access, with an inexact `setAndAllowWhileIdle` fallback;
+- reboot / exact-alarm-permission-change rescheduling;
+- high-importance private reminder notifications and capability-checked full-screen intents;
+- Android 13+ notification-permission bridging;
+- notification/full-screen actions bridged back into Dart rather than silently recording a medical action natively; and
+- AES-GCM encrypted SQLite records with a non-exportable Android Keystore key for reminders and durable offline data.
+
+Cloud backup is disabled for the Android application and cleartext network traffic is rejected. DoseHearth expects HTTPS or a private VPN path to the household server.
+
+## Running Android locally
+
+Use Flutter 3.44.9 (the same version pinned by CI), then:
 
 ```bash
 cd mobile
-flutter create --platforms=android,ios --org in.varunsv --project-name dosehearth_mobile .
+flutter pub get
+flutter analyze
 flutter test
 flutter run
 ```
 
-Review generated native changes before committing. Keystores, provisioning profiles, certificates, and generated `key.properties` files must never be committed.
+Keystores, certificates, provisioning profiles, and generated `key.properties` files must never be committed.
 
-The next mobile engineering phase is to retain and customize the Android project for DoseHearth-specific native behavior, then add APK/AAB build and release automation. The coordinated release workflow does not publish mobile artifacts yet.
+## Android CI artifacts
 
-## Native bridges still required
+Pull-request CI builds a release-mode APK and AAB using Flutter 3.44.9 and uploads them as a **development-signed CI artifact**. This is a compile/installability gate and a convenient preview artifact; it is not a DoseHearth product release and is not published to GitHub Releases.
 
-- Android exact-alarm permission, reboot rescheduling, notification actions, and policy-compliant full-screen intent fallback.
+Production APK/AAB publication remains a later release-engineering step. The permanent Android signing key will be supplied through GitHub secrets and retained offline once configured.
+
+## Role-aware data access before real-data integration
+
+The server already authenticates `manager`, `member`, `caregiver`, and `guest` memberships, but profiles are not yet linked to accounts and several read APIs are household-scoped. Before the mobile client requests real medication data we must add an explicit account-to-profile/access-grant model and enforce it server-side.
+
+The corresponding mobile design pass should include separate login, manager household overview, and normal-member self-only experiences. Caregiver and guest views should be permission-scoped variants rather than aliases of the normal member view.
+
+## Native work still required
+
 - iOS local notifications, background reconciliation, notification categories, and optional Critical Alerts entitlement handling.
-- Encrypted SQLite using an OS-keystore-wrapped database key.
 - Camera/document picker, on-device OCR adapter, barcode scanning, HealthKit, and Health Connect.
 - Secure device enrollment, certificate trust guidance, and VPN/direct-HTTPS connection setup.
-
-The current outbox is an in-memory contract and test fixture. It must be replaced by encrypted durable storage before device testing with real household data.
+- Server-backed role/profile authorization and real-data synchronization.
+- Production Android signing and coordinated APK/AAB release publication.
