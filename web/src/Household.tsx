@@ -16,6 +16,8 @@ import {
   type Role,
 } from "./api";
 import { Dialog } from "./forms";
+import type { Profile } from "./api";
+import { AccessAssignments, ProfilesPanel } from "./ProfileAccessAdmin";
 
 const MINIMUM_PASSWORD_LENGTH = 12;
 
@@ -39,13 +41,18 @@ function formatWhen(iso: string | null): string {
 export function Household({
   role,
   accountId,
+  profiles,
+  onProfilesChanged,
   onSignedOut,
 }: {
   role: string;
   accountId: string;
+  profiles: Profile[];
+  onProfilesChanged: () => void;
   onSignedOut: () => void;
 }) {
   const [tab, setTab] = useState<Tab>(role === "manager" ? "members" : "security");
+  const [accessRevision, setAccessRevision] = useState(0);
   const isManager = role === "manager";
 
   return (
@@ -57,7 +64,7 @@ export function Household({
             className={tab === "members" ? "active" : ""}
             onClick={() => setTab("members")}
           >
-            People
+            Profiles & access
           </button>
         )}
         <button
@@ -78,14 +85,29 @@ export function Household({
         )}
       </nav>
 
-      {tab === "members" && isManager && <Members currentAccountId={accountId} />}
+      {tab === "members" && isManager && (
+        <>
+          <ProfilesPanel profiles={profiles} onChanged={onProfilesChanged} />
+          <Members
+            currentAccountId={accountId}
+            onAccountsChanged={() => setAccessRevision((value) => value + 1)}
+          />
+          <AccessAssignments profiles={profiles} refreshKey={accessRevision} />
+        </>
+      )}
       {tab === "security" && <YourAccount onSignedOut={onSignedOut} />}
       {tab === "activity" && isManager && <Activity />}
     </section>
   );
 }
 
-function Members({ currentAccountId }: { currentAccountId: string }) {
+function Members({
+  currentAccountId,
+  onAccountsChanged,
+}: {
+  currentAccountId: string;
+  onAccountsChanged: () => void;
+}) {
   const [members, setMembers] = useState<Member[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -120,11 +142,12 @@ function Members({ currentAccountId }: { currentAccountId: string }) {
     <>
       <div className="panel-heading standalone">
         <div>
-          <p className="eyebrow">Household</p>
-          <h2>People</h2>
+          <p className="eyebrow">Authentication</p>
+          <h2>Sign-in accounts</h2>
+          <p className="section-copy">Accounts control who can sign in; they are not medication profiles.</p>
         </div>
         <button className="primary-button" type="button" onClick={() => setInviting(true)}>
-          ＋ Add someone
+          ＋ Create sign-in account
         </button>
       </div>
 
@@ -207,6 +230,7 @@ function Members({ currentAccountId }: { currentAccountId: string }) {
                 "They will be asked to choose their own before they can do anything else.",
             );
             void load();
+            onAccountsChanged();
           }}
         />
       )}
@@ -286,7 +310,7 @@ function InviteDialog({
   }
 
   return (
-    <Dialog title="Add someone to the household" onClose={onClose}>
+    <Dialog title="Create a sign-in account" onClose={onClose}>
       <form className="dialog-form" onSubmit={submit}>
         <label htmlFor="member-name">Their name</label>
         <input
@@ -347,7 +371,7 @@ function InviteDialog({
         <div className="dialog-actions">
           <button type="button" onClick={onClose}>Cancel</button>
           <button className="primary-button" type="submit" disabled={busy}>
-            {busy ? "Adding…" : "Add person"}
+            {busy ? "Creating…" : "Create account"}
           </button>
         </div>
       </form>

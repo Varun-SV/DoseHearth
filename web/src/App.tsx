@@ -28,9 +28,9 @@ import {
   AddMedicationDialog,
   AddProfileDialog,
   AddRegimenDialog,
-  AddStockDialog,
 } from "./forms";
 import { ChangePasswordForm, Household } from "./Household";
+import { Inventory } from "./Inventory";
 import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
 
@@ -41,8 +41,8 @@ type Boot =
   | "must-change-password"
   | "ready"
   | "unreachable";
-type View = "overview" | "household" | "settings";
-type DialogName = "profile" | "medication" | "stock" | "regimen" | null;
+type View = "overview" | "inventory" | "household" | "settings";
+type DialogName = "profile" | "medication" | "regimen" | null;
 
 type HouseholdData = {
   profiles: Profile[];
@@ -371,7 +371,8 @@ export function App() {
             icon="◫"
             label="Inventory"
             count={data.lots.length}
-            onClick={() => setDialog("stock")}
+            active={view === "inventory"}
+            onClick={() => setView("inventory")}
           />
           <p className="nav-heading">Administration</p>
           <NavItem
@@ -411,9 +412,11 @@ export function App() {
             <h1>
               {view === "household"
                 ? "People and security"
-                : view === "settings"
-                  ? "Settings"
-                  : "Household overview"}
+                : view === "inventory"
+                  ? "Inventory"
+                  : view === "settings"
+                    ? "Settings"
+                    : "Household overview"}
             </h1>
           </div>
           <div className="topbar-actions">
@@ -423,7 +426,20 @@ export function App() {
         </header>
 
         {view === "household" ? (
-          <Household role={role} accountId={accountId} onSignedOut={() => void signOut()} />
+          <Household
+            role={role}
+            accountId={accountId}
+            profiles={data.profiles}
+            onProfilesChanged={() => void load()}
+            onSignedOut={() => void signOut()}
+          />
+        ) : view === "inventory" ? (
+          <Inventory
+            medications={data.medications}
+            lots={data.lots}
+            canManage={role === "manager" || role === "member"}
+            onChanged={load}
+          />
         ) : view === "settings" && canManage ? (
           <Settings />
         ) : (
@@ -519,7 +535,7 @@ export function App() {
                 <strong>{lowCount === 0 ? "OK" : `${lowCount} low`}</strong>
                 <small>{pluralize(data.medications.length, "medication")} tracked</small>
               </div>
-              <button type="button" onClick={() => setDialog("stock")}>
+              <button type="button" onClick={() => setView("inventory")}>
                 Add stock
               </button>
             </article>
@@ -655,7 +671,7 @@ export function App() {
                   <button
                     className="primary-button"
                     type="button"
-                    onClick={() => setDialog("stock")}
+                    onClick={() => setView("inventory")}
                   >
                     ＋ Add stock
                   </button>
@@ -732,16 +748,6 @@ export function App() {
       )}
       {dialog === "medication" && (
         <AddMedicationDialog
-          onClose={() => setDialog(null)}
-          onDone={() => {
-            setDialog(null);
-            void load();
-          }}
-        />
-      )}
-      {dialog === "stock" && (
-        <AddStockDialog
-          medications={data.medications}
           onClose={() => setDialog(null)}
           onDone={() => {
             setDialog(null);

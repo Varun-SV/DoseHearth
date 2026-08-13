@@ -158,6 +158,44 @@ def set_self_profile(
     return _response(session, account, membership)
 
 
+@router.delete(
+    "/members/{account_id}/profile-link",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def clear_self_profile(
+    account_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> None:
+    account, membership = _membership(session, principal.household_id, account_id)
+    if membership.role not in {"manager", "member"}:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "caregiver and guest accounts use delegated profile grants, not a self-profile link"
+            ),
+        )
+    link = session.scalar(
+        select(AccountProfileLink).where(
+            AccountProfileLink.household_id == principal.household_id,
+            AccountProfileLink.account_id == account.id,
+        )
+    )
+    if link is not None:
+        previous_profile_id = link.profile_id
+        session.delete(link)
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "profile_access.self_unlinked",
+            "account",
+            account.id,
+            {"profile_id": str(previous_profile_id)},
+            security_mandatory=True,
+        )
+
+
 @router.post("/members/{account_id}/profile-grants", response_model=ProfileAccessResponse)
 def grant_profile(
     account_id: UUID,

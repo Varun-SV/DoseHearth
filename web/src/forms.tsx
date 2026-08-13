@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ApiError, api, type Medication, type Profile } from "./api";
+import { ApiError, api, type Medication, type Profile, type StockLot } from "./api";
 
 function browserTimezone(): string {
   try {
@@ -228,7 +228,15 @@ export function AddStockDialog({
   const [medicationId, setMedicationId] = useState(medications[0]?.id ?? "");
   const [quantity, setQuantity] = useState("");
   const [unit, setUnit] = useState(medications[0]?.canonical_unit ?? "");
+  const [batchNumber, setBatchNumber] = useState("");
+  const [expiresOn, setExpiresOn] = useState("");
+  const [acquiredOn, setAcquiredOn] = useState("");
+  const [location, setLocation] = useState("");
+  const [note, setNote] = useState("");
   const { error, busy, run } = useSubmit(onDone);
+
+  const asUtcDate = (value: string): string | null =>
+    value ? `${value}T00:00:00.000Z` : null;
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -237,6 +245,11 @@ export function AddStockDialog({
         medication_id: medicationId,
         quantity: quantity.trim(),
         canonical_unit: unit.trim(),
+        batch_number: batchNumber.trim() || null,
+        expires_on: asUtcDate(expiresOn),
+        acquired_on: asUtcDate(acquiredOn),
+        location: location.trim() || null,
+        note: note.trim() || null,
       }),
     );
   }
@@ -282,11 +295,145 @@ export function AddStockDialog({
           Use the packaging unit if you entered one, for example 3 strips.
         </small>
 
+        <div className="field-row two-column">
+          <label>
+            Batch / lot number
+            <input value={batchNumber} onChange={(event) => setBatchNumber(event.target.value)} />
+          </label>
+          <label>
+            Location
+            <input
+              value={location}
+              onChange={(event) => setLocation(event.target.value)}
+              placeholder="Kitchen cabinet"
+            />
+          </label>
+        </div>
+        <div className="field-row two-column">
+          <label>
+            Acquired on
+            <input
+              type="date"
+              value={acquiredOn}
+              onChange={(event) => setAcquiredOn(event.target.value)}
+            />
+          </label>
+          <label>
+            Expires on
+            <input
+              type="date"
+              value={expiresOn}
+              onChange={(event) => setExpiresOn(event.target.value)}
+            />
+          </label>
+        </div>
+
+        <label htmlFor="stock-note">Note (optional)</label>
+        <textarea
+          id="stock-note"
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          maxLength={500}
+          placeholder="Where this stock came from or anything useful for reconciliation"
+        />
+
         {error && <p className="form-error" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" onClick={onClose}>Cancel</button>
           <button className="primary-button" type="submit" disabled={busy}>
             {busy ? "Saving…" : "Add stock"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+
+export function AdjustStockDialog({
+  lot,
+  medication,
+  onClose,
+  onDone,
+}: {
+  lot: StockLot;
+  medication: Medication;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [kind, setKind] = useState<"purchase" | "discard" | "expire" | "correction" | "adjust">(
+    "correction",
+  );
+  const [quantity, setQuantity] = useState("");
+  const [note, setNote] = useState("");
+  const { error, busy, run } = useSubmit(onDone);
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const parsed = Number.parseFloat(quantity);
+    if (!Number.isFinite(parsed) || parsed === 0) return;
+    const delta = kind === "discard" || kind === "expire" ? -Math.abs(parsed) : kind === "purchase" ? Math.abs(parsed) : parsed;
+    void run(() =>
+      api.adjustLot(lot.id, {
+        quantity_delta: String(delta),
+        transaction_type: kind,
+        note: note.trim() || null,
+      }),
+    );
+  }
+
+  return (
+    <Dialog title={`Adjust stock · ${medication.exact_wording}`} onClose={onClose}>
+      <form className="dialog-form" onSubmit={submit}>
+        <p className="welcome-lead">
+          Recorded now: <strong>{lot.quantity} {lot.canonical_unit}</strong>. Every change is kept
+          in the inventory history; the previous count is never silently overwritten.
+        </p>
+
+        <label htmlFor="adjust-reason">Reason</label>
+        <select id="adjust-reason" value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}>
+          <option value="purchase">Received more stock</option>
+          <option value="discard">Discarded / damaged</option>
+          <option value="expire">Expired</option>
+          <option value="correction">Count correction</option>
+          <option value="adjust">Other adjustment</option>
+        </select>
+
+        <label htmlFor="adjust-quantity">
+          {kind === "correction" || kind === "adjust" ? "Change (+ to add, − to remove)" : "Quantity"}
+        </label>
+        <div className="field-row">
+          <input
+            id="adjust-quantity"
+            value={quantity}
+            onChange={(event) => setQuantity(event.target.value)}
+            inputMode="decimal"
+            required
+          />
+          <span>{lot.canonical_unit}</span>
+        </div>
+        <small className="field-hint">
+          {kind === "discard" || kind === "expire"
+            ? "Enter a positive amount; DoseHearth records it as stock removed."
+            : kind === "purchase"
+              ? "Enter the amount received; DoseHearth records it as stock added."
+              : "Use a signed change, for example +2 or -1.5."}
+        </small>
+
+        <label htmlFor="adjust-note">Note (optional)</label>
+        <textarea
+          id="adjust-note"
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          maxLength={500}
+          placeholder="Why the count changed"
+        />
+
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="dialog-actions">
+          <button type="button" onClick={onClose}>Cancel</button>
+          <button className="primary-button" type="submit" disabled={busy}>
+            {busy ? "Saving…" : "Record adjustment"}
           </button>
         </div>
       </form>
