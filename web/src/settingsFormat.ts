@@ -66,6 +66,11 @@ export function isNetworkExposed(network: NetworkStatus): boolean {
  */
 export function reachableEndpoint(network: NetworkStatus): string | null {
   if (!network.available) return null;
+  if (network.advertised_url) return network.advertised_url;
+  // runtime_browser_url() intentionally maps wildcard binds to loopback so the
+  // host launcher can open a local browser. That URL is not reachable from a
+  // phone or another family device, so do not present it as a client endpoint.
+  if (network.listen_mode === "all" || network.listen_mode === "local") return null;
   return network.browser_url ?? null;
 }
 
@@ -87,6 +92,48 @@ export function formatMinutes(minutes: number): string {
   return `${rounded} minute${rounded === 1 ? "" : "s"}`;
 }
 
+function normalizeProviderBaseUrlForComparison(value: string): string {
+  const raw = value.trim();
+  const match = /^(https?):\/\/([^/?#]+)([^?#]*)$/i.exec(raw);
+  if (!match) return raw;
+
+  const scheme = match[1].toLowerCase();
+  const authority = match[2];
+  if (authority.includes("@")) return raw;
+
+  let host: string;
+  let port: string | null = null;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    if (close < 0) return raw;
+    host = authority.slice(0, close + 1).toLowerCase();
+    const suffix = authority.slice(close + 1);
+    if (suffix) {
+      if (!/^:\d+$/.test(suffix)) return raw;
+      const parsedPort = Number.parseInt(suffix.slice(1), 10);
+      if (parsedPort < 0 || parsedPort > 65535) return raw;
+      port = String(parsedPort);
+    }
+  } else {
+    const colon = authority.lastIndexOf(":");
+    if (colon >= 0) {
+      if (authority.indexOf(":") !== colon) return raw;
+      const rawPort = authority.slice(colon + 1);
+      if (!/^\d+$/.test(rawPort)) return raw;
+      const parsedPort = Number.parseInt(rawPort, 10);
+      if (parsedPort < 0 || parsedPort > 65535) return raw;
+      host = authority.slice(0, colon).toLowerCase();
+      port = String(parsedPort);
+    } else {
+      host = authority.toLowerCase();
+    }
+  }
+  if (!host) return raw;
+
+  const path = match[3].replace(/\/+$/, "");
+  return `${scheme}://${host}${port === null ? "" : `:${port}`}${path}`;
+}
+
 /**
  * Whether saving would silently drop the stored provider credential.
  *
@@ -105,9 +152,9 @@ export function willDropStoredApiKey(input: {
   if (!input.apiKeyConfigured) return false;
   if (input.clearApiKey) return false;
   if (input.replacementApiKey.trim()) return false;
-  const saved = (input.savedBaseUrl ?? "").trim();
-  const draft = input.draftBaseUrl.trim();
-  if (!draft) return false;
+  const saved = normalizeProviderBaseUrlForComparison(input.savedBaseUrl ?? "");
+  const draft = normalizeProviderBaseUrlForComparison(input.draftBaseUrl);
+  if (!draft) return Boolean(saved);
   return Boolean(saved) && saved !== draft;
 }
 

@@ -62,8 +62,46 @@ describe("isNetworkExposed", () => {
 });
 
 describe("reachableEndpoint", () => {
-  it("reports the resolved client endpoint", () => {
-    expect(reachableEndpoint(network())).toBe("http://127.0.0.1:8765");
+  it("reports a specific network endpoint", () => {
+    expect(
+      reachableEndpoint(
+        network({
+          listen_mode: "address",
+          listen_address: "192.168.1.50",
+          effective_host: "192.168.1.50",
+          browser_url: "http://192.168.1.50:8765",
+        }),
+      ),
+    ).toBe("http://192.168.1.50:8765");
+  });
+
+  it("does not advertise loopback as a family-device endpoint", () => {
+    expect(reachableEndpoint(network({ listen_mode: "local" }))).toBeNull();
+  });
+
+  it("does not expose the local wildcard fallback as a family-device endpoint", () => {
+    expect(
+      reachableEndpoint(
+        network({
+          listen_mode: "all",
+          effective_host: "0.0.0.0",
+          browser_url: "http://127.0.0.1:8765",
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps an advertised URL authoritative on an all-interface bind", () => {
+    expect(
+      reachableEndpoint(
+        network({
+          listen_mode: "all",
+          effective_host: "0.0.0.0",
+          advertised_url: "https://dosehearth.home.example",
+          browser_url: "https://dosehearth.home.example",
+        }),
+      ),
+    ).toBe("https://dosehearth.home.example");
   });
 
   it("returns null rather than a placeholder when unavailable", () => {
@@ -154,9 +192,18 @@ describe("willDropStoredApiKey", () => {
     ).toBe(false);
   });
 
-  it("ignores whitespace-only differences and an empty draft", () => {
-    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "  https://provider-a.example/v1  " }))
+  it("normalizes syntax the same way as the server before warning", () => {
+    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "  https://Provider-A.example/v1/  " }))
       .toBe(false);
-    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "" })).toBe(false);
+  });
+
+  it("still distinguishes an explicit port because the server preserves it", () => {
+    expect(
+      willDropStoredApiKey({ ...base, draftBaseUrl: "https://provider-a.example:443/v1" }),
+    ).toBe(true);
+  });
+
+  it("warns when clearing a configured endpoint would destroy the stored key", () => {
+    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "" })).toBe(true);
   });
 });

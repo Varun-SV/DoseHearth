@@ -87,29 +87,31 @@ export function Settings({ onOpenPeople }: { onOpenPeople?: () => void } = {}) {
       </nav>
 
       <div className="set-content">
-        {section === "ai" ? (
+        <div hidden={section !== "ai"}>
           <AiProviderSection />
-        ) : error ? (
-          <p className="set-alert error" role="alert">
-            {error}
-          </p>
-        ) : !status ? (
-          <p className="set-loading">Loading server status…</p>
-        ) : section === "general" ? (
-          <GeneralSection status={status} />
-        ) : section === "network" ? (
-          <ServerNetworkSection status={status} />
-        ) : section === "household" ? (
-          <HouseholdSection status={status} onOpenPeople={openPeople} />
-        ) : section === "security" ? (
-          <SecuritySection status={status} onOpenPeople={openPeople} />
-        ) : section === "backups" ? (
-          <BackupsSection status={status} />
-        ) : section === "integrations" ? (
-          <IntegrationsSection status={status} onOpenAi={openAi} />
-        ) : (
-          <AboutSection status={status} />
-        )}
+        </div>
+        {section !== "ai" &&
+          (error ? (
+            <p className="set-alert error" role="alert">
+              {error}
+            </p>
+          ) : !status ? (
+            <p className="set-loading">Loading server status…</p>
+          ) : section === "general" ? (
+            <GeneralSection status={status} />
+          ) : section === "network" ? (
+            <ServerNetworkSection status={status} />
+          ) : section === "household" ? (
+            <HouseholdSection status={status} onOpenPeople={openPeople} />
+          ) : section === "security" ? (
+            <SecuritySection status={status} onOpenPeople={openPeople} />
+          ) : section === "backups" ? (
+            <BackupsSection status={status} />
+          ) : section === "integrations" ? (
+            <IntegrationsSection status={status} onOpenAi={openAi} />
+          ) : (
+            <AboutSection status={status} />
+          ))}
       </div>
     </div>
   );

@@ -105,6 +105,8 @@ export function AiProviderSection() {
   );
   const canProbeSavedConfiguration = settings?.configured === true && !hasUnsavedChanges;
 
+  const endpointWillBeCleared = Boolean(settings?.base_url && !baseUrl.trim());
+
   const keyWillBeDropped = settings
     ? willDropStoredApiKey({
         savedBaseUrl: settings.base_url,
@@ -259,7 +261,14 @@ export function AiProviderSection() {
             <input
               type="password"
               value={apiKey}
-              onChange={(event) => setApiKey(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setApiKey(next);
+                if (next.trim()) {
+                  setClearApiKey(false);
+                  setConfirmingClear(false);
+                }
+              }}
               placeholder={
                 settings.api_key_configured
                   ? "Stored on server — enter only to replace"
@@ -273,14 +282,17 @@ export function AiProviderSection() {
             </small>
           </label>
 
-          {keyWillBeDropped && (
+          {(endpointWillBeCleared || keyWillBeDropped) && (
             <div className="set-consequence" role="alert">
-              <strong>Saving now will remove the stored API key.</strong>
+              <strong>
+                {endpointWillBeCleared
+                  ? "Saving now will remove the AI endpoint configuration."
+                  : "Saving now will remove the stored API key."}
+              </strong>
               <p>
-                A credential belongs to the endpoint it was issued for, so DoseHearth will not
-                carry the existing key over to a different base URL. Enter a replacement key
-                above if the new endpoint needs one, or the provider will start failing
-                authentication after you save.
+                {endpointWillBeCleared
+                  ? "Clearing the base URL also removes the stored API key and all OCR, vision, and text model assignments. A stored key cannot be recovered from DoseHearth afterwards."
+                  : "A credential belongs to the endpoint it was issued for, so DoseHearth will not carry the existing key over to a different base URL. Enter a replacement key above if the new endpoint needs one, or the provider will start failing authentication after you save."}
               </p>
             </div>
           )}

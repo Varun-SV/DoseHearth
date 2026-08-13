@@ -16,10 +16,12 @@ The web UI therefore shows the effective policy and explains where to change it.
 
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import sys
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -32,16 +34,20 @@ from dosehearth.auth import RequireManager, session_lifetime
 from dosehearth.db import get_db
 from dosehearth.models import Household, Medication, Profile, Regimen
 from dosehearth.network import (
+    NetworkConfig,
     NetworkConfigurationError,
     detected_addresses,
     load_network_config,
     runtime_browser_url,
 )
+from dosehearth.runtime_state import current_runtime_endpoint, current_runtime_tls_enabled
 from dosehearth.throttle import (
     max_attempts_per_account,
     max_attempts_per_address,
     window,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
@@ -129,6 +135,36 @@ def _data_dir() -> Path | None:
     return path if path.is_dir() else None
 
 
+def _effective_listen_policy(config: NetworkConfig, host: str) -> tuple[str, str | None]:
+    """Classify the socket this process actually bound, not only stored policy."""
+
+    target = host.strip()
+    candidate = target[1:-1] if target.startswith("[") and target.endswith("]") else target
+    if candidate.lower() == "localhost":
+        return "local", None
+    try:
+        address = ip_address(candidate)
+    except ValueError:
+        # A non-loopback hostname is a specific bind target. Resolving it here
+        # would make status depend on DNS availability after the server is up.
+        return "address", target
+    if address.is_unspecified:
+        return "all", None
+    if address.is_loopback:
+        return "local", None
+    return "address", target
+
+
+def _serves_web_ui() -> bool:
+    """Mirror api._web_root() without importing api and creating a cycle."""
+
+    configured = os.getenv("DOSEHEARTH_WEB_ROOT")
+    if configured and Path(configured).is_dir():
+        return True
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    return bool(bundle_root and (Path(bundle_root) / "dosehearth_web").is_dir())
+
+
 def _network_status() -> NetworkStatus:
     data_dir = _data_dir()
     if data_dir is None:
@@ -147,32 +183,49 @@ def _network_status() -> NetworkStatus:
     try:
         config = load_network_config(data_dir)
     except NetworkConfigurationError as exc:
+        logger.warning("Invalid host network configuration: %s", exc)
         return NetworkStatus(
             available=False,
-            unavailable_reason=str(exc),
+            unavailable_reason=(
+                "The stored host network configuration is invalid. Check the server log "
+                "or run `dosehearth network show` on the host."
+            ),
             detected_addresses=detected_addresses(),
         )
 
-    # Report what this process is really doing, not only what is stored: the
-    # host operator may have started it with --host/--port or the documented
-    # environment overrides.
-    host = os.getenv("DOSEHEARTH_HOST") or config.bind_host
-    env_port = os.getenv("DOSEHEARTH_PORT")
-    port = config.port
-    if env_port:
-        try:
-            port = int(env_port)
-        except ValueError:
-            port = config.port
+    # Report what this process is really doing, not only what is stored.
+    # Native serve() retains resolved CLI overrides for its lifetime; direct
+    # deployments can still use the documented HOST/PORT environment values.
+    runtime_endpoint = current_runtime_endpoint()
+    if runtime_endpoint is not None:
+        host, port = runtime_endpoint
+        # Stored host configuration may be edited while uvicorn is still
+        # running. Report the TLS mode chosen at startup, not the next-restart
+        # configuration from disk.
+        tls_enabled = bool(current_runtime_tls_enabled())
+        certificate_configured = tls_enabled
+        private_key_configured = tls_enabled
+    else:
+        host = os.getenv("DOSEHEARTH_HOST") or config.bind_host
+        env_port = os.getenv("DOSEHEARTH_PORT")
+        port = config.port
+        if env_port:
+            try:
+                port = int(env_port)
+            except ValueError:
+                port = config.port
+        certificate = os.getenv("DOSEHEARTH_TLS_CERTIFICATE") or config.tls_certificate
+        private_key = os.getenv("DOSEHEARTH_TLS_PRIVATE_KEY") or config.tls_private_key
+        tls_enabled = bool(certificate and private_key)
+        certificate_configured = bool(certificate)
+        private_key_configured = bool(private_key)
 
-    certificate = os.getenv("DOSEHEARTH_TLS_CERTIFICATE") or config.tls_certificate
-    private_key = os.getenv("DOSEHEARTH_TLS_PRIVATE_KEY") or config.tls_private_key
-    tls_enabled = bool(certificate and private_key)
+    listen_mode, listen_address = _effective_listen_policy(config, host)
 
     return NetworkStatus(
         available=True,
-        listen_mode=config.listen_mode,
-        listen_address=config.listen_address,
+        listen_mode=listen_mode,
+        listen_address=listen_address,
         effective_host=host,
         port=port,
         advertised_url=config.advertised_url,
@@ -183,8 +236,8 @@ def _network_status() -> NetworkStatus:
             tls_enabled=tls_enabled,
         ),
         tls_enabled=tls_enabled,
-        tls_certificate_configured=bool(certificate),
-        tls_private_key_configured=bool(private_key),
+        tls_certificate_configured=certificate_configured,
+        tls_private_key_configured=private_key_configured,
         detected_addresses=detected_addresses(),
     )
 
@@ -199,7 +252,7 @@ def _runtime_status(session: Session) -> RuntimeStatus:
         python_version=platform.python_version(),
         deployment_mode=os.getenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household"),
         packaged_runtime=hasattr(sys, "_MEIPASS"),
-        serves_web_ui=bool(os.getenv("DOSEHEARTH_WEB_ROOT")) or hasattr(sys, "_MEIPASS"),
+        serves_web_ui=_serves_web_ui(),
         database_backend=backend,
         auto_migrate=os.getenv("DOSEHEARTH_AUTO_MIGRATE", "true").lower() != "false",
         allowed_origins=[origin.strip() for origin in raw_origins.split(",") if origin.strip()],

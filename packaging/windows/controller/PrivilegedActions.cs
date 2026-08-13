@@ -38,15 +38,29 @@ internal static class PrivilegedActions
                 arguments.Add("--advertised-url");
                 arguments.Add(config.AdvertisedUrl);
             }
-            if (!string.IsNullOrWhiteSpace(config.TlsCertificate))
+            else
+            {
+                arguments.Add("--clear-advertised-url");
+            }
+
+            bool hasCertificate = !string.IsNullOrWhiteSpace(config.TlsCertificate);
+            bool hasPrivateKey = !string.IsNullOrWhiteSpace(config.TlsPrivateKey);
+            if (hasCertificate != hasPrivateKey)
+            {
+                throw new InvalidOperationException(
+                    "TLS certificate and TLS private key must be configured together."
+                );
+            }
+            if (hasCertificate)
             {
                 arguments.Add("--tls-certificate");
-                arguments.Add(config.TlsCertificate);
-            }
-            if (!string.IsNullOrWhiteSpace(config.TlsPrivateKey))
-            {
+                arguments.Add(config.TlsCertificate!);
                 arguments.Add("--tls-private-key");
-                arguments.Add(config.TlsPrivateKey);
+                arguments.Add(config.TlsPrivateKey!);
+            }
+            else
+            {
+                arguments.Add("--clear-tls");
             }
 
             ProcessStartInfo start = new(Paths.ServerExecutable)

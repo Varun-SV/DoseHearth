@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from dosehearth import __version__
+from dosehearth import __version__, runtime_state
 from dosehearth.network import (
     NetworkConfig,
     NetworkConfigurationError,
@@ -139,34 +139,83 @@ def serve(
     )
     if not 1 <= port <= 65535:
         raise SystemExit("port must be between 1 and 65535")
-    publish_admin_url(
-        data_dir,
-        config,
-        host=host,
-        port=port,
-        tls_enabled=bool(cert),
-    )
-    uvicorn.run(
-        "dosehearth.api:app",
-        host=host,
-        port=port,
-        log_level=os.getenv("DOSEHEARTH_LOG_LEVEL", "info").lower(),
-        access_log=os.getenv("DOSEHEARTH_ACCESS_LOG", "false").lower() == "true",
-        ssl_certfile=str(Path(cert).expanduser()) if cert else None,
-        ssl_keyfile=str(Path(key).expanduser()) if key else None,
-    )
+
+    # Keep the resolved endpoint visible only while this native server is
+    # running. The state lives in a dedicated package module so PyInstaller's
+    # ``__main__`` entrypoint and ``dosehearth.routers.system`` share it.
+    with runtime_state.active_runtime_network((host, port), tls_enabled=bool(cert)):
+        publish_admin_url(
+            data_dir,
+            config,
+            host=host,
+            port=port,
+            tls_enabled=bool(cert),
+        )
+        uvicorn.run(
+            "dosehearth.api:app",
+            host=host,
+            port=port,
+            log_level=os.getenv("DOSEHEARTH_LOG_LEVEL", "info").lower(),
+            access_log=os.getenv("DOSEHEARTH_ACCESS_LOG", "false").lower() == "true",
+            ssl_certfile=str(Path(cert).expanduser()) if cert else None,
+            ssl_keyfile=str(Path(key).expanduser()) if key else None,
+        )
 
 
 def _network_set(args: argparse.Namespace) -> dict[str, object]:
     initialize_layout(args.data_dir)
+    current = load_network_config(args.data_dir)
+
+    if args.clear_tls and (
+        args.tls_certificate is not None or args.tls_private_key is not None
+    ):
+        raise SystemExit("--clear-tls cannot be combined with TLS certificate/key options")
+
+    if args.listen_mode == "address":
+        listen_address = args.listen_address
+        if listen_address is None and current.listen_mode == "address":
+            listen_address = current.listen_address
+    else:
+        if args.listen_address is not None:
+            raise SystemExit("--listen-address can only be used with --listen-mode address")
+        # A loopback/all-interface policy has no specific address. Clearing this
+        # prevents a stale stored address from making the resulting model invalid.
+        listen_address = None
+
+    advertised_url = (
+        None
+        if args.clear_advertised_url
+        else current.advertised_url
+        if args.advertised_url is None
+        else args.advertised_url
+    )
+
+    tls_option_supplied = (
+        args.tls_certificate is not None or args.tls_private_key is not None
+    )
+    if args.clear_tls:
+        tls_certificate = None
+        tls_private_key = None
+    elif tls_option_supplied:
+        if not args.tls_certificate or not args.tls_private_key:
+            raise SystemExit(
+                "TLS certificate and private key must be supplied together; "
+                "use --clear-tls to remove both"
+            )
+        tls_certificate = args.tls_certificate
+        tls_private_key = args.tls_private_key
+    else:
+        tls_certificate = current.tls_certificate
+        tls_private_key = current.tls_private_key
+
     try:
         config = NetworkConfig(
             listen_mode=args.listen_mode,
-            listen_address=args.listen_address,
-            port=args.port,
-            advertised_url=args.advertised_url,
-            tls_certificate=args.tls_certificate,
-            tls_private_key=args.tls_private_key,
+            listen_address=listen_address,
+            port=current.port if args.port is None else args.port,
+            advertised_url=advertised_url,
+            tls_certificate=tls_certificate,
+            tls_private_key=tls_private_key,
         )
     except ValidationError as exc:
         details = "; ".join(str(error["msg"]) for error in exc.errors())
@@ -229,7 +278,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     url_parser = network_subparsers.add_parser("url", help="print the preferred browser/client URL")
     url_parser.add_argument("--data-dir", type=Path, default=default_data_dir())
 
-    set_parser = network_subparsers.add_parser("set", help="replace stored network configuration")
+    set_parser = network_subparsers.add_parser(
+        "set",
+        help="update stored network configuration; omitted values are preserved",
+    )
     set_parser.add_argument("--data-dir", type=Path, default=default_data_dir())
     set_parser.add_argument(
         "--listen-mode",
@@ -237,11 +289,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
         help="local=loopback only, all=all interfaces, address=specific IP or hostname",
     )
-    set_parser.add_argument("--listen-address")
-    set_parser.add_argument("--port", type=int, default=8765)
-    set_parser.add_argument("--advertised-url")
-    set_parser.add_argument("--tls-certificate")
-    set_parser.add_argument("--tls-private-key")
+    set_parser.add_argument(
+        "--listen-address",
+        help="specific bind target for address mode; preserves the current address when possible",
+    )
+    set_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="listen port; preserves the current port when omitted",
+    )
+    advertised_group = set_parser.add_mutually_exclusive_group()
+    advertised_group.add_argument(
+        "--advertised-url",
+        help="set the client-facing root URL; preserves the current URL when omitted",
+    )
+    advertised_group.add_argument(
+        "--clear-advertised-url",
+        action="store_true",
+        help="remove the stored advertised URL",
+    )
+    set_parser.add_argument(
+        "--tls-certificate",
+        help="replace the TLS certificate path; must be supplied with --tls-private-key",
+    )
+    set_parser.add_argument(
+        "--tls-private-key",
+        help="replace the TLS private-key path; must be supplied with --tls-certificate",
+    )
+    set_parser.add_argument(
+        "--clear-tls",
+        action="store_true",
+        help="remove the stored TLS certificate/private-key pair",
+    )
 
     arguments = list(sys.argv[1:] if argv is None else argv)
     return parser.parse_args(arguments or ["serve"])

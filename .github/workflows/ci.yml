@@ -309,7 +309,7 @@ jobs:
           sudo -u dosehearth test -r /var/lib/dosehearth/network.json
           test "$(sudo stat -c '%U:%G' /var/lib/dosehearth/network.json)" = 'dosehearth:dosehearth'
 
-          sudo dosehearth network set --listen-mode local --port 8765
+          sudo dosehearth network set --listen-mode local --port 8765 --clear-advertised-url
           sudo systemctl restart dosehearth.service
           curl --fail --retry 10 --retry-connrefused --retry-delay 2 \
             http://127.0.0.1:8765/healthz
