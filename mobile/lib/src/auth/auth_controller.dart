@@ -129,7 +129,7 @@ class AuthController extends ChangeNotifier {
     required String newPassword,
   }) async {
     final AuthSession? current = _session;
-    if (current == null || _busy) return;
+    if (current == null || _busy || _refreshing) return;
     final int operationGeneration = _authorizationGeneration;
     _busy = true;
     _message = null;
@@ -174,7 +174,7 @@ class AuthController extends ChangeNotifier {
 
   Future<void> refreshAuthorization() async {
     final AuthSession? current = _session;
-    if (current == null || _refreshing) return;
+    if (current == null || _refreshing || _busy) return;
     if (current.isExpired) {
       await _clearLocalSession(
         message: 'Your DoseHearth session expired. Sign in again.',
@@ -231,16 +231,26 @@ class AuthController extends ChangeNotifier {
     if (_busy) return;
     final AuthSession? current = _session;
     _busy = true;
-    await _clearLocalSession();
     try {
-      if (current != null) {
-        await _apiFactory(current.serverUrl).logout(current.accessToken);
-      }
-    } on Object {
-      // Local logout already succeeded. Server-side expiry is the fallback.
+      await _clearLocalSession();
     } finally {
+      // Local logout owns the UI boundary. Do not keep the signed-out login
+      // form disabled while a best-effort server revocation is still pending.
       _busy = false;
       notifyListeners();
+    }
+    if (current != null) {
+      unawaited(_revokeRemoteSession(current));
+    }
+  }
+
+  Future<void> _revokeRemoteSession(AuthSession session) async {
+    try {
+      await _apiFactory(session.serverUrl)
+          .logout(session.accessToken)
+          .timeout(const Duration(seconds: 10));
+    } on Object {
+      // Local logout already succeeded. Server-side expiry is the fallback.
     }
   }
 

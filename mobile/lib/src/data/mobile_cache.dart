@@ -24,13 +24,21 @@ class MobileSnapshotCache {
     final List<MobileSnapshot> snapshots = <MobileSnapshot>[];
     for (final String key in keys) {
       if (!key.endsWith(_suffix)) continue;
-      final String? encoded = await _store.get(key);
-      if (encoded == null || encoded.isEmpty) continue;
       try {
+        // Secure storage may fail before it returns ciphertext/plaintext (for
+        // example an Android AES-GCM authentication failure). Treat a broken
+        // cache row like malformed JSON: discard that row and keep loading so
+        // the controller can fall through to a live server refresh.
+        final String? encoded = await _store.get(key);
+        if (encoded == null || encoded.isEmpty) continue;
         final MobileSnapshot snapshot = MobileSnapshot.decode(encoded);
         if (snapshot.householdId == session.householdId) snapshots.add(snapshot);
       } on Object {
-        await _store.delete(key);
+        try {
+          await _store.delete(key);
+        } on Object {
+          // Cache cleanup is best effort. A live refresh can still proceed.
+        }
       }
     }
     if (snapshots.isEmpty) return null;

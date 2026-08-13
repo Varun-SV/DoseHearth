@@ -78,7 +78,11 @@ class MobileSnapshot {
   }
 
   static MobileSnapshot merge(Iterable<MobileSnapshot> snapshots) {
-    final List<MobileSnapshot> values = snapshots.toList(growable: false);
+    // Cache writes for delegated profiles are sequential, so a partial write
+    // can leave copies from different sync generations. Sort oldest -> newest
+    // because _dedupe intentionally lets the last copy win for each record id.
+    final List<MobileSnapshot> values = snapshots.toList()
+      ..sort((MobileSnapshot left, MobileSnapshot right) => left.syncedAt.compareTo(right.syncedAt));
     if (values.isEmpty) {
       return MobileSnapshot(
         householdId: '',
@@ -91,11 +95,9 @@ class MobileSnapshot {
         stockLots: const <MobileStockLot>[],
       );
     }
-    final DateTime syncedAt = values
-        .map((MobileSnapshot item) => item.syncedAt)
-        .reduce((DateTime left, DateTime right) => left.isAfter(right) ? left : right);
+    final DateTime syncedAt = values.last.syncedAt;
     return MobileSnapshot(
-      householdId: values.first.householdId,
+      householdId: values.last.householdId,
       syncedAt: syncedAt,
       profiles: _dedupe(values.expand((MobileSnapshot item) => item.profiles), (MobileProfile item) => item.id),
       medications: _dedupe(values.expand((MobileSnapshot item) => item.medications), (MobileMedication item) => item.id),
