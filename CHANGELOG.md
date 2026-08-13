@@ -6,6 +6,20 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.5 - 2026-08-13
+
+### Added
+
+- Native installs now support vendor-neutral local/all/specific-address network exposure, an advertised client URL, optional native TLS, and a Windows notification-area controller for opening and managing the installed server.
+- Household managers can configure a generic OpenAI-compatible AI provider with separate OCR-assistance, vision/document-understanding, and text/normalization model assignments, model discovery, connection testing, and write-only API-key handling.
+- Coordinated Linux releases now include native Arch/pacman `.pkg.tar.zst` packages and reproducible architecture-specific PKGBUILD bundles for x64 and ARM64 alongside the existing DEB, RPM, and portable archives.
+
+### Changed
+
+- Linux/macOS native networking uses protected retained configuration plus a non-sensitive preferred-URL marker, while service launchers open the configured canonical endpoint instead of assuming localhost.
+- The coordinated release asset matrix and permanent CI coverage now validate Arch package metadata, lifecycle hooks, real pacman install/upgrade/removal behavior, and retained household data.
+
+
 ## 0.1.4 - 2026-08-12
 
 ### Added
