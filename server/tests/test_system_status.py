@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import dosehearth.runtime_state as runtime_state
+
 STRONG = "a-sufficiently-long-password"
 OWN = "another-sufficiently-long-one"
 
@@ -120,6 +122,28 @@ def test_network_degrades_honestly_without_a_data_directory(
     assert network["unavailable_reason"]
 
 
+def test_network_reports_effective_runtime_override(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "network.json").write_text(
+        json.dumps({"schema_version": 1, "listen_mode": "local", "port": 8765}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOSEHEARTH_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(runtime_state, "_runtime_endpoint", ("0.0.0.0", 9444))
+
+    network = client.get("/api/v1/system/server-status", headers=manager).json()["network"]
+
+    assert network["available"] is True
+    assert network["listen_mode"] == "all"
+    assert network["listen_address"] is None
+    assert network["effective_host"] == "0.0.0.0"
+    assert network["port"] == 9444
+
+
 def test_network_reports_host_policy_when_available(
     client: TestClient,
     manager: dict[str, str],
@@ -164,7 +188,7 @@ def test_invalid_network_configuration_is_reported_not_raised(
     assert response.status_code == 200, response.text
     network = response.json()["network"]
     assert network["available"] is False
-    assert "invalid network configuration" in network["unavailable_reason"]
+    assert "network configuration is invalid" in network["unavailable_reason"]
 
 
 def test_status_never_exposes_tls_paths_or_secrets(
@@ -204,6 +228,19 @@ def test_status_never_exposes_tls_paths_or_secrets(
     assert "privkey" not in response.text
 
 
+def test_runtime_does_not_claim_a_missing_web_root(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DOSEHEARTH_WEB_ROOT", str(tmp_path / "missing-web-root"))
+
+    runtime = client.get("/api/v1/system/server-status", headers=manager).json()["runtime"]
+
+    assert runtime["serves_web_ui"] is False
+
+
 def test_status_never_exposes_the_ai_provider_key(
     client: TestClient, manager: dict[str, str]
 ) -> None:
@@ -227,3 +264,104 @@ def test_status_has_no_write_surface(client: TestClient, manager: dict[str, str]
 
     for method in (client.post, client.put, client.patch, client.delete):
         assert method("/api/v1/system/server-status", headers=manager).status_code == 405
+
+
+@pytest.mark.parametrize(
+    ("listen_address", "expected_mode", "expected_address"),
+    [
+        ("127.0.0.1", "local", None),
+        ("::1", "local", None),
+        ("0.0.0.0", "all", None),
+        ("::", "all", None),
+        ("192.168.1.50", "address", "192.168.1.50"),
+    ],
+)
+def test_address_mode_is_classified_by_effective_scope(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    listen_address: str,
+    expected_mode: str,
+    expected_address: str | None,
+) -> None:
+    (tmp_path / "network.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "listen_mode": "address",
+                "listen_address": listen_address,
+                "port": 8765,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOSEHEARTH_DATA_DIR", str(tmp_path))
+
+    network = client.get("/api/v1/system/server-status", headers=manager).json()["network"]
+
+    assert network["listen_mode"] == expected_mode
+    assert network["listen_address"] == expected_address
+
+
+def test_runtime_tls_state_does_not_follow_unapplied_config_edits(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    certificate = tmp_path / "next-fullchain.pem"
+    private_key = tmp_path / "next-privkey.pem"
+    (tmp_path / "network.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "listen_mode": "all",
+                "port": 8765,
+                "tls_certificate": str(certificate),
+                "tls_private_key": str(private_key),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOSEHEARTH_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(runtime_state, "_runtime_endpoint", ("0.0.0.0", 8765))
+    monkeypatch.setattr(runtime_state, "_runtime_tls_enabled", False)
+
+    response = client.get("/api/v1/system/server-status", headers=manager)
+    network = response.json()["network"]
+
+    assert network["tls_enabled"] is False
+    assert network["tls_certificate_configured"] is False
+    assert network["tls_private_key_configured"] is False
+    assert str(certificate) not in response.text
+    assert str(private_key) not in response.text
+
+
+def test_invalid_network_configuration_error_is_sanitized(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secret_path = tmp_path / "certificates" / "private-key.pem"
+    (tmp_path / "network.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "listen_mode": "all",
+                "tls_certificate": str(secret_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOSEHEARTH_DATA_DIR", str(tmp_path))
+
+    response = client.get("/api/v1/system/server-status", headers=manager)
+    network = response.json()["network"]
+
+    assert response.status_code == 200
+    assert network["available"] is False
+    assert "network configuration is invalid" in network["unavailable_reason"]
+    assert str(tmp_path) not in response.text
+    assert str(secret_path) not in response.text

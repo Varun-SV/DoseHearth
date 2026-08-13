@@ -6,6 +6,7 @@ import {
   describeTls,
   formatHours,
   formatMinutes,
+  isClientTransportUnencrypted,
   isNetworkExposed,
   reachableEndpoint,
   willDropStoredApiKey,
@@ -61,9 +62,73 @@ describe("isNetworkExposed", () => {
   });
 });
 
+describe("isClientTransportUnencrypted", () => {
+  it("warns for an advertised HTTP endpoint even when the native socket is loopback-only", () => {
+    expect(
+      isClientTransportUnencrypted(
+        network({
+          listen_mode: "local",
+          advertised_url: "http://dosehearth.home.example",
+          browser_url: "http://dosehearth.home.example",
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("does not treat advertised HTTPS over a loopback native socket as cleartext", () => {
+    expect(
+      isClientTransportUnencrypted(
+        network({
+          listen_mode: "local",
+          advertised_url: "https://dosehearth.home.example",
+          browser_url: "https://dosehearth.home.example",
+        }),
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("reachableEndpoint", () => {
-  it("reports the resolved client endpoint", () => {
-    expect(reachableEndpoint(network())).toBe("http://127.0.0.1:8765");
+  it("reports a specific network endpoint", () => {
+    expect(
+      reachableEndpoint(
+        network({
+          listen_mode: "address",
+          listen_address: "192.168.1.50",
+          effective_host: "192.168.1.50",
+          browser_url: "http://192.168.1.50:8765",
+        }),
+      ),
+    ).toBe("http://192.168.1.50:8765");
+  });
+
+  it("does not advertise loopback as a family-device endpoint", () => {
+    expect(reachableEndpoint(network({ listen_mode: "local" }))).toBeNull();
+  });
+
+  it("does not expose the local wildcard fallback as a family-device endpoint", () => {
+    expect(
+      reachableEndpoint(
+        network({
+          listen_mode: "all",
+          effective_host: "0.0.0.0",
+          browser_url: "http://127.0.0.1:8765",
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps an advertised URL authoritative on an all-interface bind", () => {
+    expect(
+      reachableEndpoint(
+        network({
+          listen_mode: "all",
+          effective_host: "0.0.0.0",
+          advertised_url: "https://dosehearth.home.example",
+          browser_url: "https://dosehearth.home.example",
+        }),
+      ),
+    ).toBe("https://dosehearth.home.example");
   });
 
   it("returns null rather than a placeholder when unavailable", () => {
@@ -82,6 +147,32 @@ describe("describeTls", () => {
     const result = describeTls(network({ listen_mode: "all", tls_enabled: false }));
     expect(result.warn).toBe(true);
     expect(result.label).toMatch(/unencrypted/i);
+  });
+
+  it("warns when the family-device endpoint is explicitly advertised over HTTP", () => {
+    const result = describeTls(
+      network({
+        listen_mode: "local",
+        tls_enabled: false,
+        advertised_url: "http://dosehearth.home.example",
+        browser_url: "http://dosehearth.home.example",
+      }),
+    );
+    expect(result.warn).toBe(true);
+    expect(result.label).toMatch(/advertised endpoint uses http/i);
+  });
+
+  it("accepts an advertised HTTPS endpoint over a loopback native socket", () => {
+    const result = describeTls(
+      network({
+        listen_mode: "local",
+        tls_enabled: false,
+        advertised_url: "https://dosehearth.home.example",
+        browser_url: "https://dosehearth.home.example",
+      }),
+    );
+    expect(result.warn).toBe(false);
+    expect(result.label).toMatch(/advertised endpoint uses https/i);
   });
 
   it("reports enabled TLS without a warning", () => {
@@ -154,9 +245,18 @@ describe("willDropStoredApiKey", () => {
     ).toBe(false);
   });
 
-  it("ignores whitespace-only differences and an empty draft", () => {
-    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "  https://provider-a.example/v1  " }))
+  it("normalizes syntax the same way as the server before warning", () => {
+    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "  https://Provider-A.example/v1/  " }))
       .toBe(false);
-    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "" })).toBe(false);
+  });
+
+  it("still distinguishes an explicit port because the server preserves it", () => {
+    expect(
+      willDropStoredApiKey({ ...base, draftBaseUrl: "https://provider-a.example:443/v1" }),
+    ).toBe(true);
+  });
+
+  it("warns when clearing a configured endpoint would destroy the stored key", () => {
+    expect(willDropStoredApiKey({ ...base, draftBaseUrl: "" })).toBe(true);
   });
 });

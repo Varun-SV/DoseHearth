@@ -1,6 +1,27 @@
 :root {
 
 
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #272936;
+  background: #f4f4f7;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --violet: #6953d8;
+  --violet-dark: #513db8;
+  --violet-soft: #eeeafd;
+  --orange: #e67c3c;
+  --orange-soft: #fff0e6;
+  --mint: #2d9a7a;
+  --mint-soft: #e4f6ef;
+  --blue: #3977bd;
+  --blue-soft: #e9f2fb;
+  --ink: #20212b;
+  --muted: #747786;
+  --line: #e7e7ed;
+  --panel: #ffffff;
+  --sidebar: #191b24;
+}
+
 /* Household/profile and inventory completeness */
 .admin-subsection + .admin-subsection,
 .admin-subsection + .panel,
@@ -88,27 +109,6 @@
     grid-template-columns: 1fr;
   }
 }
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #272936;
-  background: #f4f4f7;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  --violet: #6953d8;
-  --violet-dark: #513db8;
-  --violet-soft: #eeeafd;
-  --orange: #e67c3c;
-  --orange-soft: #fff0e6;
-  --mint: #2d9a7a;
-  --mint-soft: #e4f6ef;
-  --blue: #3977bd;
-  --blue-soft: #e9f2fb;
-  --ink: #20212b;
-  --muted: #747786;
-  --line: #e7e7ed;
-  --panel: #ffffff;
-  --sidebar: #191b24;
-}
-
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; min-height: 100vh; }
 button { font: inherit; }

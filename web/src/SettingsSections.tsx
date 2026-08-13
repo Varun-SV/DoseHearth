@@ -22,6 +22,7 @@ import {
   describeTls,
   formatHours,
   formatMinutes,
+  isClientTransportUnencrypted,
   isNetworkExposed,
   reachableEndpoint,
 } from "./settingsFormat";
@@ -167,9 +168,15 @@ export function ServerNetworkSection({ status }: { status: ServerStatus }) {
           >
             <FactGrid>
               <Fact
-                label="Client endpoint"
-                value={endpoint ? <code>{endpoint}</code> : "—"}
-                hint="An advertised URL, when configured, takes precedence over the bind address because DNS or a reverse proxy may intentionally differ from the socket."
+                label="Family-device endpoint"
+                value={endpoint ? <code>{endpoint}</code> : "Not advertised"}
+                hint={
+                  endpoint
+                    ? "An advertised URL, when configured, takes precedence because DNS or a reverse proxy may intentionally differ from the socket."
+                    : network.listen_mode === "local"
+                      ? "This server is loopback-only, so another family device cannot reach it. Change the host network policy first, or use an advertised URL backed by a reachable reverse proxy."
+                      : "There is no single remote URL to invent for this bind. Use an appropriate detected host address below, or configure an advertised URL on the host."
+                }
               />
               <Fact
                 label="Advertised URL"
@@ -209,24 +216,44 @@ export function ServerNetworkSection({ status }: { status: ServerStatus }) {
           deliberately provides no way to change it from a signed-in browser session — a manager
           account is not the same trust level as a host administrator.
         </p>
-        <HostInstruction title="On Linux and macOS, as an administrator:">
-          <pre className="set-code">
-            <code>
-              {"dosehearth network show\n"}
-              {"dosehearth network url\n"}
-              {"sudo dosehearth network set --listen-mode local\n"}
-              {"sudo dosehearth network set --listen-mode all --advertised-url https://home.example\n"}
-              {"sudo dosehearth network set --listen-mode address --listen-address 192.168.1.50"}
-            </code>
-          </pre>
-        </HostInstruction>
-        <HostInstruction title="On Windows:">
-          <p className="set-prose">
-            Use the DoseHearth controller in the notification area (<em>Show hidden icons</em>).
-            It shows service status, lists active adapters, and saves host settings through a
-            UAC-elevated helper before restarting the Windows service.
-          </p>
-        </HostInstruction>
+        {network.managed_by === "host_administrator" ? (
+          <>
+            <HostInstruction title="On Linux and macOS native installs, as an administrator:">
+              <p className="set-prose">
+                <code>network set</code> patches the stored policy: values you omit are preserved,
+                so changing only the listen mode cannot silently reset an existing port,
+                advertised URL, or TLS certificate/key pair. Destructive removal requires
+                <code> --clear-advertised-url</code> or <code> --clear-tls</code> explicitly.
+              </p>
+              <pre className="set-code">
+                <code>
+                  {"sudo dosehearth network show\n"}
+                  {"dosehearth network url\n"}
+                  {"sudo dosehearth network set --listen-mode local\n"}
+                  {"sudo dosehearth network set --listen-mode all --advertised-url https://home.example\n"}
+                  {"sudo dosehearth network set --listen-mode address --listen-address 192.168.1.50"}
+                </code>
+              </pre>
+            </HostInstruction>
+            <HostInstruction title="On Windows native installs:">
+              <p className="set-prose">
+                Use the DoseHearth controller in the notification area (<em>Show hidden icons</em>).
+                It shows service status, lists active adapters, and saves host settings through a
+                UAC-elevated helper before restarting the Windows service.
+              </p>
+            </HostInstruction>
+          </>
+        ) : (
+          <HostInstruction title="This deployment owns networking outside the native server:">
+            <p className="set-prose">
+              Do not run <code>dosehearth network</code> commands for this deployment. Change the
+              listening/public URL and TLS policy in the surrounding deployment instead. For the
+              shipped Docker Compose route, that means the Compose/Caddy configuration (including
+              the gateway host in <code>.env</code>) and then recreating the affected services. For
+              another reverse proxy or service manager, change that layer's configuration.
+            </p>
+          </HostInstruction>
+        )}
         <p className="set-fact-hint">
           The server must be restarted for a changed listening policy to take effect. DoseHearth
           does not open host firewall rules.
@@ -317,7 +344,8 @@ export function SecuritySection({
   onOpenPeople: () => void;
 }) {
   const { security, network } = status;
-  const unencryptedOnNetwork = isNetworkExposed(network) && !security.transport_encrypted;
+  const transport = describeTls(network);
+  const unencryptedClientTransport = isClientTransportUnencrypted(network);
 
   return (
     <div className="set-section">
@@ -328,13 +356,13 @@ export function SecuritySection({
         description="The authentication policy this server is enforcing right now."
       />
 
-      {unencryptedOnNetwork && (
+      {unencryptedClientTransport && (
         <div className="set-consequence standalone" role="status">
           <strong>Sign-in traffic is not encrypted.</strong>
           <p>
-            This server accepts connections from the network without TLS, so passwords and
-            session tokens cross it in the clear. Configure native HTTPS or put a trusted
-            reverse proxy in front before using it beyond a trusted local network.
+            At least one client-facing path reported by this server uses HTTP without TLS, so
+            passwords and session tokens can cross that path in the clear. Configure HTTPS at the
+            native server or advertised reverse proxy before using that endpoint.
           </p>
         </div>
       )}
@@ -350,11 +378,7 @@ export function SecuritySection({
             value={formatHours(security.session_lifetime_hours)}
             hint="Set with DOSEHEARTH_SESSION_HOURS on the host process."
           />
-          <Fact
-            label="Transport encryption"
-            value={security.transport_encrypted ? "TLS enabled" : "Not encrypted by this server"}
-            warn={unencryptedOnNetwork}
-          />
+          <Fact label="Transport encryption" value={transport.label} warn={transport.warn} />
         </FactGrid>
       </SettingsCard>
 
@@ -455,10 +479,46 @@ export function BackupsSection({ status }: { status: ServerStatus }) {
           it did.
         </p>
         <NotImplementedNote>
-          Until it exists, back up the installed data directory with the host's own tooling
-          while the service is stopped, and test a restore before relying on it. A verified
-          backup-and-restore workflow is planned server-side work.
+          Until the automated workflow exists, use a backup procedure appropriate to the live
+          database backend and test a restore before relying on it.
         </NotImplementedNote>
+        {runtime.database_backend === "postgresql" ? (
+          <HostInstruction title="Manual PostgreSQL backup:">
+            <p className="set-prose">
+              Household database records live in PostgreSQL, not in the native application data
+              directory. If this is the shipped Compose deployment, run the following from the
+              Compose project directory; it uses the database identity already configured inside
+              the PostgreSQL container:
+            </p>
+            <pre className="set-code">
+              <code>
+                {"docker compose exec -T postgres sh -c 'pg_dump -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" --format=custom' > dosehearth-postgres.dump"}
+              </code>
+            </pre>
+            <p className="set-fact-hint">
+              If PostgreSQL is hosted externally instead, use that server or provider's supported
+              <code> pg_dump</code>, snapshot, or backup workflow rather than this Compose command.
+              Store the result securely, back up operator-owned configuration separately, and test
+              a restore into a disposable database before treating the backup as usable.
+            </p>
+          </HostInstruction>
+        ) : runtime.database_backend === "sqlite" ? (
+          <HostInstruction title="Manual backup for this SQLite/native backend:">
+            <p className="set-prose">
+              Stop the DoseHearth service, copy the retained installed data directory with the
+              host's own backup tooling, restart the service, and verify restoration using a
+              separate test location before relying on the backup.
+            </p>
+          </HostInstruction>
+        ) : (
+          <HostInstruction title={`Manual backup for ${runtime.database_backend}:`}>
+            <p className="set-prose">
+              Use that database engine's supported consistent backup/export procedure. Do not
+              assume that copying the native DoseHearth data directory captures an external
+              database, and verify a restore independently.
+            </p>
+          </HostInstruction>
+        )}
       </SettingsCard>
     </div>
   );
@@ -504,8 +564,12 @@ export function IntegrationsSection({
         <FactGrid>
           <Fact
             label="Relay state"
-            value={household.push_relay_enabled ? "Enabled" : "Disabled"}
-            hint="Off by default. A household server does not send reminders through a third-party relay unless that is deliberately built and enabled."
+            value={
+              household.push_relay_enabled
+                ? "Preference recorded: enabled"
+                : "Preference recorded: disabled"
+            }
+            hint="This stored preference has no delivery effect yet because the push relay itself is not implemented."
           />
         </FactGrid>
         <NotImplementedNote>
