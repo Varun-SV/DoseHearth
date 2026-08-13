@@ -86,6 +86,20 @@ describe("isClientTransportUnencrypted", () => {
       ),
     ).toBe(false);
   });
+
+  it("still warns when native HTTP is network-exposed behind an advertised HTTPS proxy", () => {
+    expect(
+      isClientTransportUnencrypted(
+        network({
+          listen_mode: "all",
+          effective_host: "0.0.0.0",
+          advertised_url: "https://dosehearth.home.example",
+          browser_url: "https://dosehearth.home.example",
+          tls_enabled: false,
+        }),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("reachableEndpoint", () => {
@@ -175,6 +189,20 @@ describe("describeTls", () => {
     expect(result.label).toMatch(/advertised endpoint uses https/i);
   });
 
+  it("does not let advertised HTTPS hide a network-exposed native HTTP socket", () => {
+    const result = describeTls(
+      network({
+        listen_mode: "all",
+        effective_host: "0.0.0.0",
+        tls_enabled: false,
+        advertised_url: "https://dosehearth.home.example",
+        browser_url: "https://dosehearth.home.example",
+      }),
+    );
+    expect(result.warn).toBe(true);
+    expect(result.label).toMatch(/unencrypted/i);
+  });
+
   it("reports enabled TLS without a warning", () => {
     const result = describeTls(network({ listen_mode: "all", tls_enabled: true }));
     expect(result.warn).toBe(false);
@@ -207,8 +235,6 @@ describe("willDropStoredApiKey", () => {
   };
 
   it("warns when the endpoint changes and no replacement key is supplied", () => {
-    // The server drops a stored credential rather than carrying it to a new
-    // host; the manager has to be told that before saving, not after.
     expect(
       willDropStoredApiKey({ ...base, draftBaseUrl: "http://192.168.1.50:8000/v1" }),
     ).toBe(true);
