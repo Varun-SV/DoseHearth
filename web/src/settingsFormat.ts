@@ -183,15 +183,14 @@ export function describeTls(network: NetworkStatus): { label: string; warn: bool
   if (advertisedEndpointUsesHttp(network)) {
     return { label: "Advertised endpoint uses HTTP — client traffic is unencrypted", warn: true };
   }
+  if (isNetworkExposed(network) && !network.tls_enabled) {
+    return { label: "Not configured — traffic is unencrypted", warn: true };
+  }
   if (network.tls_enabled) {
     return { label: "Enabled — native HTTPS", warn: false };
   }
   if (network.advertised_url?.trim().toLowerCase().startsWith("https://")) {
     return { label: "Native TLS not configured — advertised endpoint uses HTTPS", warn: false };
   }
-  // Plain HTTP is fine on loopback and a real risk once the socket is open to
-  // a network, so the same fact is framed by its actual consequence.
-  return isNetworkExposed(network)
-    ? { label: "Not configured — traffic is unencrypted", warn: true }
-    : { label: "Not configured — loopback only", warn: false };
+  return { label: "Not configured — loopback only", warn: false };
 }
