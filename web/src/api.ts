@@ -202,6 +202,64 @@ export type AiModelCatalogue = {
   checked_at: string;
 };
 
+/**
+ * Read-only server administration status.
+ *
+ * Host networking is reported, never set, from the browser: that policy is
+ * written by a host administrator (`dosehearth network set` under sudo, or the
+ * Windows controller behind UAC). `network.available` is false wherever this
+ * server process does not own the host network policy, and the UI must say so
+ * rather than render defaults as if they were live.
+ */
+export type ServerStatus = {
+  runtime: {
+    version: string;
+    platform: string;
+    architecture: string;
+    python_version: string;
+    deployment_mode: string;
+    packaged_runtime: boolean;
+    serves_web_ui: boolean;
+    database_backend: string;
+    auto_migrate: boolean;
+    allowed_origins: string[];
+  };
+  network: {
+    available: boolean;
+    unavailable_reason: string | null;
+    managed_by: string;
+    listen_mode: "local" | "all" | "address" | null;
+    listen_address: string | null;
+    effective_host: string | null;
+    port: number | null;
+    advertised_url: string | null;
+    browser_url: string | null;
+    tls_enabled: boolean | null;
+    tls_certificate_configured: boolean | null;
+    tls_private_key_configured: boolean | null;
+    detected_addresses: string[];
+  };
+  security: {
+    session_lifetime_hours: number;
+    login_max_attempts_per_account: number;
+    login_max_attempts_per_address: number;
+    login_window_minutes: number;
+    password_hash_algorithm: string;
+    transport_encrypted: boolean;
+  };
+  household: {
+    name: string;
+    default_timezone: string;
+    default_locale: string;
+    created_at: string;
+    profile_count: number;
+    active_profile_count: number;
+    medication_count: number;
+    active_regimen_count: number;
+    push_relay_enabled: boolean;
+  };
+};
+
 export type Regimen = {
   id: string;
   profile_id: string;
@@ -504,6 +562,8 @@ export const api = {
 
   discoverAiModels: () =>
     request<AiModelCatalogue>("/api/v1/settings/ai/models", { method: "POST" }),
+
+  serverStatus: () => request<ServerStatus>("/api/v1/system/server-status"),
 
   health: () => request<{ status: string; version: string }>("/healthz"),
 };

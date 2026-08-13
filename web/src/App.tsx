@@ -441,7 +441,7 @@ export function App() {
             onChanged={load}
           />
         ) : view === "settings" && canManage ? (
-          <Settings />
+          <Settings onOpenPeople={() => setView("household")} />
         ) : (
         <section className="content">
           <div className="prealpha-banner" role="status">
