@@ -28,6 +28,7 @@ from dosehearth.routers import (
     regimens,
     schedule,
     sessions,
+    system,
 )
 
 
@@ -96,6 +97,7 @@ app.include_router(regimens.router)
 app.include_router(schedule.router)
 app.include_router(doses.router)
 app.include_router(inventory.router)
+app.include_router(system.router)
 
 
 @app.get("/healthz", tags=["system"])

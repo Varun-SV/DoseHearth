@@ -72,6 +72,8 @@ The stored native policy supports:
 
 Installed service networking is host-level configuration. The Windows controller requests UAC when applying it. On Linux and macOS, use administrator privileges for `network set` and `network show`; ordinary users can still use `dosehearth network url` and `dosehearth open` because the service publishes only the preferred non-sensitive URL separately from the protected configuration.
 
+`network set` updates the existing native policy rather than replacing unspecified fields. Omitting `--port`, `--advertised-url`, or the TLS certificate/key pair preserves the stored value, so a listen-mode-only change cannot accidentally reset a custom port or downgrade HTTPS. Use `--clear-advertised-url` or `--clear-tls` only when you intentionally want to remove those values.
+
 Examples for Linux/macOS native installs:
 
 ```bash

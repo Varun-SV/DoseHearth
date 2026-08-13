@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from dosehearth.native import main
+import dosehearth.runtime_state as runtime_state
+from dosehearth.native import main, serve
 from dosehearth.network import (
     NetworkConfig,
     NetworkConfigurationError,
@@ -143,6 +144,141 @@ def test_network_cli_persists_generic_configuration(tmp_path: Path, capsys) -> N
     assert load_network_config(tmp_path).advertised_url == "https://dosehearth.private.example"
 
 
+def test_network_set_preserves_omitted_port_url_and_tls(tmp_path: Path, capsys) -> None:
+    save_network_config(
+        tmp_path,
+        NetworkConfig(
+            listen_mode="all",
+            port=9443,
+            advertised_url="https://dosehearth.home.example",
+            tls_certificate="/etc/dosehearth/server.crt",
+            tls_private_key="/etc/dosehearth/server.key",
+        ),
+    )
+
+    assert (
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                "local",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    stored = load_network_config(tmp_path)
+    assert stored.listen_mode == "local"
+    assert stored.listen_address is None
+    assert stored.port == 9443
+    assert stored.advertised_url == "https://dosehearth.home.example"
+    assert stored.tls_certificate == "/etc/dosehearth/server.crt"
+    assert stored.tls_private_key == "/etc/dosehearth/server.key"
+
+
+def test_network_set_requires_explicit_flags_to_clear_url_and_tls(
+    tmp_path: Path, capsys
+) -> None:
+    save_network_config(
+        tmp_path,
+        NetworkConfig(
+            listen_mode="all",
+            port=9443,
+            advertised_url="https://dosehearth.home.example",
+            tls_certificate="/etc/dosehearth/server.crt",
+            tls_private_key="/etc/dosehearth/server.key",
+        ),
+    )
+
+    assert (
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                "all",
+                "--clear-advertised-url",
+                "--clear-tls",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    stored = load_network_config(tmp_path)
+    assert stored.port == 9443
+    assert stored.advertised_url is None
+    assert stored.tls_certificate is None
+    assert stored.tls_private_key is None
+
+
+@pytest.mark.parametrize("listen_mode", ["local", "all"])
+def test_network_set_rejects_listen_address_outside_address_mode(
+    tmp_path: Path, listen_mode: str
+) -> None:
+    with pytest.raises(
+        SystemExit, match="--listen-address can only be used with --listen-mode address"
+    ):
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                listen_mode,
+                "--listen-address",
+                "10.0.0.4",
+            ]
+        )
+
+
+def test_network_set_clears_stale_address_when_switching_modes(
+    tmp_path: Path, capsys
+) -> None:
+    save_network_config(
+        tmp_path,
+        NetworkConfig(listen_mode="address", listen_address="10.0.0.4"),
+    )
+    assert (
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                "all",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    stored = load_network_config(tmp_path)
+    assert stored.listen_mode == "all"
+    assert stored.listen_address is None
+
+
+def test_network_set_rejects_partial_tls_replacement(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="certificate and private key must be supplied together"):
+        main(
+            [
+                "network",
+                "set",
+                "--data-dir",
+                str(tmp_path),
+                "--listen-mode",
+                "local",
+                "--tls-certificate",
+                "/tmp/server.crt",
+            ]
+        )
+
+
 def test_network_set_validation_is_reported_without_pydantic_traceback(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(
@@ -209,6 +345,35 @@ def test_network_save_preserves_existing_posix_owner(tmp_path: Path) -> None:
     save_network_config(tmp_path, NetworkConfig(listen_mode="all"))
     after = path.stat()
     assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+
+
+def test_serve_exposes_effective_runtime_endpoint_only_while_running(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import uvicorn
+
+    observed: dict[str, object] = {}
+    certificate = tmp_path / "server.crt"
+    private_key = tmp_path / "server.key"
+    certificate.write_text("certificate", encoding="utf-8")
+    private_key.write_text("key", encoding="utf-8")
+
+    def fake_run(*args, **kwargs) -> None:
+        observed["endpoint"] = runtime_state.current_runtime_endpoint()
+        observed["tls_enabled"] = runtime_state.current_runtime_tls_enabled()
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setenv("DOSEHEARTH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DOSEHEARTH_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DOSEHEARTH_TLS_CERTIFICATE", str(certificate))
+    monkeypatch.setenv("DOSEHEARTH_TLS_PRIVATE_KEY", str(private_key))
+
+    serve(tmp_path, host_override="0.0.0.0", port_override=9444)
+
+    assert observed["endpoint"] == ("0.0.0.0", 9444)
+    assert observed["tls_enabled"] is True
+    assert runtime_state.current_runtime_endpoint() is None
+    assert runtime_state.current_runtime_tls_enabled() is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="native launcher is a POSIX shell script")
