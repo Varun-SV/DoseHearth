@@ -1,125 +1,107 @@
 import 'package:flutter/material.dart';
 
-import 'connection_page.dart';
-import 'medicines_page.dart';
-import 'support_pages.dart';
-import 'today_page.dart';
+import '../auth/auth_models.dart';
+import '../data/mobile_api.dart';
+import '../data/mobile_cache.dart';
+import '../data/mobile_data_controller.dart';
+import '../data/mobile_models.dart';
+import '../platform/secure_local_store.dart';
 import 'ui.dart';
 
-class HouseholdHomeShell extends StatefulWidget {
-  const HouseholdHomeShell({super.key});
-
+class ServerDrivenHome extends StatefulWidget {
+  const ServerDrivenHome({super.key, required this.session, required this.secureStore, required this.dataApiFactory, required this.authorizationOffline, required this.onAuthorizationRejected});
+  final AuthSession session;
+  final SecureKeyValueStore secureStore;
+  final DoseHearthDataApiFactory dataApiFactory;
+  final bool authorizationOffline;
+  final Future<void> Function() onAuthorizationRejected;
   @override
-  State<HouseholdHomeShell> createState() => _HouseholdHomeShellState();
+  State<ServerDrivenHome> createState() => _ServerDrivenHomeState();
 }
 
-class _HouseholdHomeShellState extends State<HouseholdHomeShell> {
-  int _selectedIndex = 0;
+class _ServerDrivenHomeState extends State<ServerDrivenHome> {
+  late final MobileDataController _controller;
 
-  void _openConnection() {
-    Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(builder: (_) => const ConnectionPage()),
+  @override
+  void initState() {
+    super.initState();
+    _controller = MobileDataController(
+      session: widget.session,
+      cache: MobileSnapshotCache(widget.secureStore),
+      apiFactory: widget.dataApiFactory,
+      authorizationOffline: widget.authorizationOffline,
+      onAuthorizationRejected: widget.onAuthorizationRejected,
     );
+    _controller.initialize();
   }
 
   @override
-  Widget build(BuildContext context) {
-    const List<Widget> pages = <Widget>[
-      TodayPage(),
-      MedicinesPage(),
-      RecordsPage(),
-      FamilyPage(),
-    ];
+  void didUpdateWidget(covariant ServerDrivenHome oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.authorizationOffline != widget.authorizationOffline) {
+      _controller.updateAuthorizationOffline(widget.authorizationOffline);
+    }
+  }
 
-    return Scaffold(
-      appBar: AppBar(
-        toolbarHeight: 82,
-        titleSpacing: 18,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            const DoseHearthLogo(compact: true),
-            const SizedBox(height: 3),
-            InkWell(
-              borderRadius: BorderRadius.circular(999),
-              onTap: _openConnection,
-              child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 1, vertical: 3),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(Icons.admin_panel_settings_outlined,
-                        color: AppPalette.violet, size: 13),
-                    SizedBox(width: 5),
-                    Text(
-                      'Household manager · all profiles',
-                      style: TextStyle(
-                        color: AppPalette.muted,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: _controller,
+        builder: (BuildContext context, Widget? child) {
+          final MobileSnapshot? data = _controller.snapshot;
+          final int totalRecords = data == null
+              ? 0
+              : data.profiles.length + data.medications.length + data.regimens.length + data.today.length + data.doseHistory.length + data.stockLots.length;
+          return Scaffold(
+            appBar: AppBar(
+              title: const DoseHearthLogo(compact: true),
+              actions: <Widget>[
+                IconButton(
+                  key: const Key('refresh-server-data'),
+                  tooltip: 'Refresh server data',
+                  onPressed: widget.authorizationOffline || _controller.syncing ? null : _controller.refresh,
+                  icon: const Icon(Icons.sync_rounded),
+                ),
+              ],
+            ),
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: SoftCard(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const Icon(Icons.cloud_done_outlined, size: 38, color: AppPalette.violet),
+                      const SizedBox(height: 10),
+                      Text('$totalRecords authorized server records', key: const Key('server-record-count'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+                      const SizedBox(height: 6),
+                      Text(
+                        data == null
+                            ? 'No previous server snapshot is available for this verified scope.'
+                            : _controller.usingCachedData || widget.authorizationOffline
+                                ? 'Showing the last successful encrypted snapshot.'
+                                : 'The signed-in view is populated from the household server.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: AppPalette.muted),
                       ),
-                    ),
-                    SizedBox(width: 3),
-                    Icon(Icons.chevron_right, size: 14, color: AppPalette.muted),
-                  ],
+                      if (_controller.message != null) ...<Widget>[const SizedBox(height: 8), Text(_controller.message!, textAlign: TextAlign.center)],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ],
-        ),
-        actions: <Widget>[
-          IconButton(
-            tooltip: 'Notifications',
-            onPressed: () {},
-            icon: const Badge(
-              label: Text('3'),
-              backgroundColor: AppPalette.orange,
-              child: Icon(Icons.notifications_none_rounded),
+            bottomNavigationBar: Container(
+              key: const Key('data-provenance'),
+              padding: const EdgeInsets.all(8),
+              color: _controller.usingCachedData || widget.authorizationOffline ? AppPalette.orangeSoft : AppPalette.greenSoft,
+              child: Text(data == null ? 'No synthetic fallback' : _controller.usingCachedData || widget.authorizationOffline ? 'Encrypted offline cache' : 'Live server-backed data', textAlign: TextAlign.center),
             ),
-          ),
-          const SizedBox(width: 8),
-        ],
-      ),
-      body: Column(
-        children: <Widget>[
-          Expanded(
-            child: IndexedStack(
-              index: _selectedIndex,
-              children: pages,
-            ),
-          ),
-          const OfflinePrivacyBar(),
-        ],
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
-        onDestinationSelected: (int index) {
-          setState(() => _selectedIndex = index);
+          );
         },
-        destinations: const <NavigationDestination>[
-          NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            selectedIcon: Icon(Icons.home_rounded),
-            label: 'Today',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.medication_outlined),
-            selectedIcon: Icon(Icons.medication_rounded),
-            label: 'Medicines',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.description_outlined),
-            selectedIcon: Icon(Icons.description_rounded),
-            label: 'Records',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.people_outline_rounded),
-            selectedIcon: Icon(Icons.people_rounded),
-            label: 'Family',
-          ),
-        ],
-      ),
-    );
-  }
+      );
 }

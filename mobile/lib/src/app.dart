@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'auth/auth_api.dart';
+import 'data/mobile_api.dart';
 import 'platform/secure_local_store.dart';
 import 'presentation/auth_flow.dart';
 import 'presentation/ui.dart';
@@ -10,10 +11,12 @@ class DoseHearthApp extends StatelessWidget {
     super.key,
     this.secureStore,
     this.apiFactory,
+    this.dataApiFactory,
   });
 
   final SecureKeyValueStore? secureStore;
   final DoseHearthAuthApiFactory? apiFactory;
+  final DoseHearthDataApiFactory? dataApiFactory;
 
   @override
   Widget build(BuildContext context) {
@@ -99,6 +102,7 @@ class DoseHearthApp extends StatelessWidget {
       home: AuthGate(
         secureStore: secureStore,
         apiFactory: apiFactory,
+        dataApiFactory: dataApiFactory,
       ),
     );
   }

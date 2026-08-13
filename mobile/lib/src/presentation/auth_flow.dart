@@ -4,48 +4,42 @@ import '../auth/auth_api.dart';
 import '../auth/auth_controller.dart';
 import '../auth/auth_models.dart';
 import '../auth/auth_storage.dart';
+import '../data/mobile_api.dart';
 import '../platform/secure_local_store.dart';
-import 'home_shell.dart';
-import 'role_preview.dart';
+import 'server_driven_home.dart';
 import 'ui.dart';
 
 class AuthGate extends StatefulWidget {
-  const AuthGate({
-    super.key,
-    this.secureStore,
-    this.apiFactory,
-  });
-
+  const AuthGate({super.key, this.secureStore, this.apiFactory, this.dataApiFactory});
   final SecureKeyValueStore? secureStore;
   final DoseHearthAuthApiFactory? apiFactory;
-
+  final DoseHearthDataApiFactory? dataApiFactory;
   @override
   State<AuthGate> createState() => _AuthGateState();
 }
 
 class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
   late final AuthController _controller;
+  late final SecureKeyValueStore _store;
+  late final DoseHearthDataApiFactory _dataApiFactory;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    final SecureKeyValueStore store =
-        widget.secureStore ?? MethodChannelSecureKeyValueStore();
+    _store = widget.secureStore ?? MethodChannelSecureKeyValueStore();
+    _dataApiFactory = widget.dataApiFactory ?? (String url) => IoDoseHearthDataApi(url);
     _controller = AuthController(
-      persistence: SecureAuthSessionPersistence(store),
-      cachePruner: SecureProfileCachePruner(store),
-      apiFactory: widget.apiFactory ??
-          (String serverUrl) => IoDoseHearthAuthApi(serverUrl),
+      persistence: SecureAuthSessionPersistence(_store),
+      cachePruner: SecureProfileCachePruner(_store),
+      apiFactory: widget.apiFactory ?? (String url) => IoDoseHearthAuthApi(url),
     );
     _controller.initialize();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _controller.refreshAuthorization();
-    }
+    if (state == AppLifecycleState.resumed) _controller.refreshAuthorization();
   }
 
   @override
@@ -56,281 +50,118 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: _controller,
-      builder: (BuildContext context, Widget? child) {
-        return switch (_controller.phase) {
-          AuthPhase.booting => const _AuthBootPage(),
-          AuthPhase.signedOut => RealLoginPage(controller: _controller),
-          AuthPhase.passwordChangeRequired =>
-            PasswordChangePage(controller: _controller),
-          AuthPhase.signedIn => _SessionRouter(controller: _controller),
-        };
-      },
-    );
-  }
-}
-
-class _AuthBootPage extends StatelessWidget {
-  const _AuthBootPage();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Scaffold(
-      body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            DoseHearthLogo(),
-            SizedBox(height: 18),
-            CircularProgressIndicator(),
-            SizedBox(height: 10),
-            Text(
-              'Checking encrypted session…',
-              style: TextStyle(color: AppPalette.muted, fontSize: 11),
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: _controller,
+        builder: (BuildContext context, Widget? child) => switch (_controller.phase) {
+          AuthPhase.booting => const Scaffold(body: Center(child: CircularProgressIndicator())),
+          AuthPhase.signedOut => _LoginPage(controller: _controller),
+          AuthPhase.passwordChangeRequired => _PasswordPage(controller: _controller),
+          AuthPhase.signedIn => _SessionRouter(
+              controller: _controller,
+              store: _store,
+              dataApiFactory: _dataApiFactory,
             ),
-          ],
-        ),
-      ),
-    );
-  }
+        },
+      );
 }
 
-class RealLoginPage extends StatefulWidget {
-  const RealLoginPage({super.key, required this.controller});
-
+class _LoginPage extends StatefulWidget {
+  const _LoginPage({required this.controller});
   final AuthController controller;
-
   @override
-  State<RealLoginPage> createState() => _RealLoginPageState();
+  State<_LoginPage> createState() => _LoginPageState();
 }
 
-class _RealLoginPageState extends State<RealLoginPage> {
-  late final TextEditingController _serverController;
-  final TextEditingController _loginController = TextEditingController();
-  final TextEditingController _passwordController = TextEditingController();
-  bool _obscurePassword = true;
+class _LoginPageState extends State<_LoginPage> {
+  late final TextEditingController _server;
+  final TextEditingController _login = TextEditingController();
+  final TextEditingController _password = TextEditingController();
+  bool _obscure = true;
 
   @override
   void initState() {
     super.initState();
-    _serverController = TextEditingController(
-      text: widget.controller.serverUrl ?? 'https://',
-    );
+    _server = TextEditingController(text: widget.controller.serverUrl ?? 'https://');
   }
 
   @override
   void dispose() {
-    _serverController.dispose();
-    _loginController.dispose();
-    _passwordController.dispose();
+    _server.dispose();
+    _login.dispose();
+    _password.dispose();
     super.dispose();
   }
 
-  Future<void> _signIn() async {
-    FocusScope.of(context).unfocus();
-    if (_loginController.text.trim().isEmpty ||
-        _passwordController.text.isEmpty) {
-      return;
-    }
+  Future<void> _submit() async {
+    if (_login.text.trim().isEmpty || _password.text.isEmpty) return;
     await widget.controller.login(
-      serverUrl: _serverController.text,
-      loginName: _loginController.text,
-      password: _passwordController.text,
+      serverUrl: _server.text,
+      loginName: _login.text,
+      password: _password.text,
     );
-    if (mounted && widget.controller.phase != AuthPhase.signedOut) {
-      _passwordController.clear();
-    }
+    if (mounted && widget.controller.phase != AuthPhase.signedOut) _password.clear();
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        toolbarHeight: 72,
-        titleSpacing: 18,
-        title: const DoseHearthLogo(compact: true),
-      ),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(18, 18, 18, 30),
-          children: <Widget>[
-            const Text(
-              'Sign in to your household',
-              style: TextStyle(
-                color: AppPalette.violetDark,
-                fontSize: 29,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-            const SizedBox(height: 7),
-            const Text(
-              'DoseHearth asks the server for your role and exact profile scope. There is no client-side role selector.',
-              style: TextStyle(color: AppPalette.muted, fontSize: 13, height: 1.35),
-            ),
-            const SizedBox(height: 18),
-            SoftCard(
-              background: const Color(0xFFF8F6FF),
-              borderColor: const Color(0xFFE2DAFF),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  const Row(
-                    children: <Widget>[
-                      Icon(Icons.dns_outlined, color: AppPalette.violetDark),
-                      SizedBox(width: 9),
-                      Text(
-                        'Household server',
-                        style: TextStyle(
-                          color: AppPalette.ink,
-                          fontWeight: FontWeight.w900,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    key: const Key('server-url'),
-                    controller: _serverController,
-                    keyboardType: TextInputType.url,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    decoration: const InputDecoration(
-                      labelText: 'HTTPS server URL',
-                      hintText: 'https://dosehearth.example.com',
-                      prefixIcon: Icon(Icons.lock_outline_rounded),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'TLS certificates are verified normally. The app does not bypass certificate errors or accept clear-text HTTP.',
-                    style: TextStyle(color: AppPalette.muted, fontSize: 9, height: 1.35),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 14),
-            SoftCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  const Text(
-                    'Account',
-                    style: TextStyle(
-                      color: AppPalette.ink,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  TextField(
-                    key: const Key('login-name'),
-                    controller: _loginController,
-                    textInputAction: TextInputAction.next,
-                    autocorrect: false,
-                    decoration: const InputDecoration(
-                      labelText: 'Login name',
-                      prefixIcon: Icon(Icons.person_outline_rounded),
-                    ),
-                  ),
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const DoseHearthLogo(compact: true)),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(18),
+            children: <Widget>[
+              const Text('Sign in to your household', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w900, color: AppPalette.violetDark)),
+              const SizedBox(height: 6),
+              const Text('The server decides your role and exact profile scope. There is no client-side role selector.', style: TextStyle(color: AppPalette.muted)),
+              const SizedBox(height: 18),
+              SoftCard(
+                child: Column(children: <Widget>[
+                  TextField(key: const Key('server-url'), controller: _server, keyboardType: TextInputType.url, autocorrect: false, decoration: const InputDecoration(labelText: 'HTTPS server URL', prefixIcon: Icon(Icons.lock_outline_rounded))),
+                  const SizedBox(height: 10),
+                  TextField(key: const Key('login-name'), controller: _login, autocorrect: false, decoration: const InputDecoration(labelText: 'Login name', prefixIcon: Icon(Icons.person_outline_rounded))),
                   const SizedBox(height: 10),
                   TextField(
                     key: const Key('login-password'),
-                    controller: _passwordController,
-                    obscureText: _obscurePassword,
-                    onSubmitted: (_) => _signIn(),
+                    controller: _password,
+                    obscureText: _obscure,
+                    onSubmitted: (_) => _submit(),
                     decoration: InputDecoration(
                       labelText: 'Password',
                       prefixIcon: const Icon(Icons.password_rounded),
-                      suffixIcon: IconButton(
-                        tooltip: _obscurePassword ? 'Show password' : 'Hide password',
-                        onPressed: () {
-                          setState(() => _obscurePassword = !_obscurePassword);
-                        },
-                        icon: Icon(
-                          _obscurePassword
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                        ),
-                      ),
+                      suffixIcon: IconButton(onPressed: () => setState(() => _obscure = !_obscure), icon: Icon(_obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined)),
                     ),
                   ),
-                  const SizedBox(height: 14),
-                  const _AccessScopeCallout(),
                   if (widget.controller.message != null) ...<Widget>[
-                    const SizedBox(height: 12),
-                    _InlineMessage(widget.controller.message!),
+                    const SizedBox(height: 10),
+                    _Message(widget.controller.message!),
                   ],
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 14),
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton.icon(
                       key: const Key('sign-in'),
-                      onPressed: widget.controller.busy ? null : _signIn,
-                      icon: widget.controller.busy
-                          ? const SizedBox.square(
-                              dimension: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.login_rounded),
+                      onPressed: widget.controller.busy ? null : _submit,
+                      icon: const Icon(Icons.login_rounded),
                       label: Text(widget.controller.busy ? 'Signing in…' : 'Sign in'),
                     ),
                   ),
-                ],
+                ]),
               ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _AccessScopeCallout extends StatelessWidget {
-  const _AccessScopeCallout();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF2FAF7),
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: const Color(0xFFCDEBE1)),
-      ),
-      child: const Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Icon(Icons.shield_outlined, color: AppPalette.green, size: 19),
-          SizedBox(width: 9),
-          Expanded(
-            child: Text(
-              'The server enforces profile access. A normal member receives only their linked profile; caregiver and guest accounts receive only explicit grants.',
-              style: TextStyle(
-                color: AppPalette.ink,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                height: 1.35,
-              ),
-            ),
+              const SizedBox(height: 10),
+              const Text('HTTPS certificate verification remains enabled. Explicit insecure HTTP consent is a separate transport change.', style: TextStyle(color: AppPalette.muted, fontSize: 10)),
+            ],
           ),
-        ],
-      ),
-    );
-  }
+        ),
+      );
 }
 
-class PasswordChangePage extends StatefulWidget {
-  const PasswordChangePage({super.key, required this.controller});
-
+class _PasswordPage extends StatefulWidget {
+  const _PasswordPage({required this.controller});
   final AuthController controller;
-
   @override
-  State<PasswordChangePage> createState() => _PasswordChangePageState();
+  State<_PasswordPage> createState() => _PasswordPageState();
 }
 
-class _PasswordChangePageState extends State<PasswordChangePage> {
+class _PasswordPageState extends State<_PasswordPage> {
   final TextEditingController _current = TextEditingController();
   final TextEditingController _next = TextEditingController();
   final TextEditingController _confirm = TextEditingController();
@@ -345,364 +176,156 @@ class _PasswordChangePageState extends State<PasswordChangePage> {
   }
 
   Future<void> _submit() async {
-    final String next = _next.text;
-    if (next.length < 12) {
-      setState(() => _localMessage = 'Use at least 12 characters for the new password.');
+    if (_next.text.length < 12) {
+      setState(() => _localMessage = 'Use at least 12 characters.');
       return;
     }
-    if (next != _confirm.text) {
+    if (_next.text != _confirm.text) {
       setState(() => _localMessage = 'The new passwords do not match.');
       return;
     }
-    if (_current.text == next) {
-      setState(() => _localMessage = 'The new password must be different.');
-      return;
-    }
     setState(() => _localMessage = null);
-    await widget.controller.changePassword(
-      currentPassword: _current.text,
-      newPassword: next,
-    );
-    if (mounted && widget.controller.phase == AuthPhase.signedIn) {
-      _current.clear();
-      _next.clear();
-      _confirm.clear();
-    }
+    await widget.controller.changePassword(currentPassword: _current.text, newPassword: _next.text);
   }
 
   @override
-  Widget build(BuildContext context) {
-    final AuthSession? session = widget.controller.session;
-    return Scaffold(
-      appBar: AppBar(title: const DoseHearthLogo(compact: true)),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(18),
-          children: <Widget>[
-            const Text(
-              'Choose your own password',
-              style: TextStyle(
-                color: AppPalette.violetDark,
-                fontSize: 27,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-            const SizedBox(height: 7),
-            Text(
-              '${session?.displayName ?? 'This account'} is using a manager-issued handover password. Medication data stays locked until you replace it.',
-              style: const TextStyle(color: AppPalette.muted, fontSize: 12, height: 1.4),
-            ),
-            const SizedBox(height: 18),
-            SoftCard(
-              child: Column(
-                children: <Widget>[
-                  TextField(
-                    key: const Key('current-password'),
-                    controller: _current,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Current password'),
-                  ),
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const DoseHearthLogo(compact: true)),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(18),
+            children: <Widget>[
+              const Text('Choose your own password', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: AppPalette.violetDark)),
+              const SizedBox(height: 12),
+              SoftCard(child: Column(children: <Widget>[
+                TextField(key: const Key('current-password'), controller: _current, obscureText: true, decoration: const InputDecoration(labelText: 'Current password')),
+                const SizedBox(height: 10),
+                TextField(key: const Key('new-password'), controller: _next, obscureText: true, decoration: const InputDecoration(labelText: 'New password')),
+                const SizedBox(height: 10),
+                TextField(key: const Key('confirm-password'), controller: _confirm, obscureText: true, decoration: const InputDecoration(labelText: 'Confirm new password')),
+                if (_localMessage != null || widget.controller.message != null) ...<Widget>[
                   const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('new-password'),
-                    controller: _next,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'New password'),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('confirm-password'),
-                    controller: _confirm,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Confirm new password'),
-                  ),
-                  if (_localMessage != null || widget.controller.message != null) ...<Widget>[
-                    const SizedBox(height: 12),
-                    _InlineMessage(_localMessage ?? widget.controller.message!),
-                  ],
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      key: const Key('change-password'),
-                      onPressed: widget.controller.busy ? null : _submit,
-                      child: Text(widget.controller.busy ? 'Updating…' : 'Update password'),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextButton(
-                    onPressed: widget.controller.busy ? null : widget.controller.logout,
-                    child: const Text('Sign out instead'),
-                  ),
+                  _Message(_localMessage ?? widget.controller.message!),
                 ],
-              ),
-            ),
-          ],
+                const SizedBox(height: 14),
+                SizedBox(width: double.infinity, child: FilledButton(key: const Key('change-password'), onPressed: widget.controller.busy ? null : _submit, child: const Text('Update password'))),
+                TextButton(onPressed: widget.controller.busy ? null : widget.controller.logout, child: const Text('Sign out instead')),
+              ])),
+            ],
+          ),
         ),
-      ),
-    );
-  }
+      );
 }
 
 class _SessionRouter extends StatelessWidget {
-  const _SessionRouter({required this.controller});
-
+  const _SessionRouter({required this.controller, required this.store, required this.dataApiFactory});
   final AuthController controller;
+  final SecureKeyValueStore store;
+  final DoseHearthDataApiFactory dataApiFactory;
 
   @override
   Widget build(BuildContext context) {
     final AuthSession session = controller.session!;
-    final Widget dashboard = switch (session.role) {
-      'manager' when session.profileScope.householdWide => const HouseholdHomeShell(),
-      'member'
-          when session.profileScope.mode == ProfileScopeMode.self &&
-              session.profileScope.profileIds.length == 1 =>
-        const MemberHomeShell(),
-      'caregiver' || 'guest'
-          when session.profileScope.mode == ProfileScopeMode.delegated &&
-              session.profileScope.profileIds.isNotEmpty =>
-        _DelegatedAccessPage(session: session),
-      _ => _NoProfileAccessPage(session: session),
+    final bool allowed = switch (session.role) {
+      'manager' => session.profileScope.householdWide,
+      'member' => session.profileScope.mode == ProfileScopeMode.self && session.profileScope.profileIds.length == 1,
+      'caregiver' || 'guest' => session.profileScope.mode == ProfileScopeMode.delegated && session.profileScope.profileIds.isNotEmpty,
+      _ => false,
     };
-
-    return Stack(
-      children: <Widget>[
-        Column(
-          children: <Widget>[
-            _AuthenticatedStatusStrip(session: session, offline: controller.offline),
-            Expanded(child: dashboard),
-          ],
-        ),
+    final Widget content = allowed
+        ? ServerDrivenHome(
+            key: ValueKey<String>(_scopeKey(session)),
+            session: session,
+            secureStore: store,
+            dataApiFactory: dataApiFactory,
+            authorizationOffline: controller.offline,
+            onAuthorizationRejected: controller.refreshAuthorization,
+          )
+        : _NoProfileAccess(session: session);
+    return Column(children: <Widget>[
+      _StatusStrip(session: session, offline: controller.offline),
+      Expanded(child: Stack(children: <Widget>[
+        Positioned.fill(child: content),
         Positioned(
           right: 14,
-          bottom: 88,
-          child: SafeArea(
-            child: FloatingActionButton.small(
-              heroTag: 'dosehearth-session-menu',
-              tooltip: 'Session',
-              onPressed: () => _showSessionSheet(context, session),
-              child: const Icon(Icons.manage_accounts_outlined),
-            ),
+          bottom: 14,
+          child: FloatingActionButton.small(
+            key: const Key('session-menu'),
+            tooltip: 'Session',
+            onPressed: () => _showSession(context, session),
+            child: const Icon(Icons.manage_accounts_outlined),
           ),
         ),
-      ],
-    );
+      ])),
+    ]);
   }
 
-  Future<void> _showSessionSheet(BuildContext context, AuthSession session) async {
+  Future<void> _showSession(BuildContext context, AuthSession session) async {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (BuildContext context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(
-                session.displayName,
-                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '${session.role} · ${session.profileScope.mode.wireName}',
-                style: const TextStyle(color: AppPalette.muted),
-              ),
-              const SizedBox(height: 3),
-              Text(
-                session.serverUrl,
-                style: const TextStyle(color: AppPalette.muted, fontSize: 11),
-              ),
-              const SizedBox(height: 14),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.sync_rounded),
-                title: const Text('Refresh access'),
-                subtitle: const Text('Re-check role and delegated profiles now.'),
-                onTap: () {
-                  Navigator.of(context).pop();
-                  controller.refreshAuthorization();
-                },
-              ),
-              ListTile(
-                key: const Key('sign-out'),
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.logout_rounded),
-                title: const Text('Sign out'),
-                subtitle: const Text('Clears the encrypted session and profile-scoped cache.'),
-                onTap: () {
-                  Navigator.of(context).pop();
-                  controller.logout();
-                },
-              ),
-            ],
-          ),
-        ),
+      builder: (BuildContext sheetContext) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+          ListTile(title: Text(session.displayName), subtitle: Text('${session.role} · ${session.profileScope.mode.wireName}')),
+          ListTile(leading: const Icon(Icons.sync), title: const Text('Refresh access'), onTap: () { Navigator.pop(sheetContext); controller.refreshAuthorization(); }),
+          ListTile(key: const Key('sign-out'), leading: const Icon(Icons.logout), title: const Text('Sign out'), onTap: () { Navigator.pop(sheetContext); controller.logout(); }),
+        ]),
       ),
     );
   }
 }
 
-class _AuthenticatedStatusStrip extends StatelessWidget {
-  const _AuthenticatedStatusStrip({required this.session, required this.offline});
-
+class _StatusStrip extends StatelessWidget {
+  const _StatusStrip({required this.session, required this.offline});
   final AuthSession session;
   final bool offline;
-
   @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: offline ? AppPalette.orangeSoft : const Color(0xFFF2FAF7),
-      child: SafeArea(
-        bottom: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Row(
-            children: <Widget>[
-              Icon(
-                offline ? Icons.cloud_off_outlined : Icons.verified_user_outlined,
-                size: 15,
-                color: offline ? AppPalette.orange : AppPalette.green,
-              ),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  offline
-                      ? 'Offline · using the last non-expired verified scope for ${session.displayName}'
-                      : 'Authenticated as ${session.displayName} · ${session.role} · server-enforced scope',
-                  style: const TextStyle(
-                    color: AppPalette.ink,
-                    fontSize: 9,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ],
+  Widget build(BuildContext context) => Material(
+        color: offline ? AppPalette.orangeSoft : AppPalette.greenSoft,
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Text(
+              offline ? 'Offline · verified cached scope for ${session.displayName}' : 'Authenticated as ${session.displayName} · ${session.role} · server-enforced scope',
+              style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: AppPalette.ink),
+            ),
           ),
         ),
-      ),
-    );
-  }
+      );
 }
 
-class _DelegatedAccessPage extends StatelessWidget {
-  const _DelegatedAccessPage({required this.session});
-
+class _NoProfileAccess extends StatelessWidget {
+  const _NoProfileAccess({required this.session});
   final AuthSession session;
-
   @override
-  Widget build(BuildContext context) {
-    final bool caregiver = session.role == 'caregiver';
-    return Scaffold(
-      appBar: AppBar(title: const DoseHearthLogo(compact: true)),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(18),
-          children: <Widget>[
-            Text(
-              caregiver ? 'Caregiver access' : 'Guest access',
-              style: const TextStyle(
-                color: AppPalette.violetDark,
-                fontSize: 26,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              '${session.profileScope.profileIds.length} profile${session.profileScope.profileIds.length == 1 ? '' : 's'} delegated by the household manager.',
-              style: const TextStyle(color: AppPalette.muted, fontSize: 12),
-            ),
-            const SizedBox(height: 16),
-            SoftCard(
-              background: const Color(0xFFF2FAF7),
-              borderColor: const Color(0xFFCDEBE1),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  const Icon(Icons.shield_outlined, color: AppPalette.green),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      caregiver
-                          ? 'Only explicitly delegated profiles will be synced. Caregiver dose actions remain subject to server permissions.'
-                          : 'Guest access is read-only and limited to explicitly delegated profiles.',
-                      style: const TextStyle(color: AppPalette.ink, fontSize: 11, height: 1.4),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 14),
-            const Text(
-              'Profile names and medication data will appear here in the next real-data sync slice; this screen intentionally does not invent household records.',
-              style: TextStyle(color: AppPalette.muted, fontSize: 10, height: 1.4),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _NoProfileAccessPage extends StatelessWidget {
-  const _NoProfileAccessPage({required this.session});
-
-  final AuthSession session;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const DoseHearthLogo(compact: true)),
-      body: Center(
+  Widget build(BuildContext context) => Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              const Icon(Icons.lock_person_outlined, color: AppPalette.orange, size: 44),
-              const SizedBox(height: 14),
-              const Text(
-                'No medication profile is assigned',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: AppPalette.ink,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '${session.displayName} can sign in, but the server returned no accessible profile. Ask a household manager to link or delegate the correct profile.',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: AppPalette.muted, fontSize: 11, height: 1.4),
-              ),
-            ],
-          ),
+          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+            const Icon(Icons.lock_person_outlined, color: AppPalette.orange, size: 44),
+            const SizedBox(height: 12),
+            const Text('No medication profile is assigned', textAlign: TextAlign.center, style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+            const SizedBox(height: 6),
+            Text('${session.displayName} can sign in, but the server returned no usable profile scope.', textAlign: TextAlign.center, style: const TextStyle(color: AppPalette.muted)),
+          ]),
         ),
-      ),
-    );
-  }
+      );
 }
 
-class _InlineMessage extends StatelessWidget {
-  const _InlineMessage(this.message);
-
-  final String message;
-
+class _Message extends StatelessWidget {
+  const _Message(this.value);
+  final String value;
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(11),
-      decoration: BoxDecoration(
-        color: AppPalette.orangeSoft,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Text(
-        message,
-        style: const TextStyle(color: AppPalette.ink, fontSize: 10, height: 1.35),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(color: AppPalette.orangeSoft, borderRadius: BorderRadius.circular(12)),
+        child: Text(value, style: const TextStyle(fontSize: 10)),
+      );
+}
+
+String _scopeKey(AuthSession session) {
+  final List<String> ids = List<String>.of(session.profileScope.profileIds)..sort();
+  return <String>[session.accountId, session.householdId, session.role, session.profileScope.mode.wireName, ...ids].join(':');
 }

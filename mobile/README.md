@@ -2,21 +2,34 @@
 
 This directory contains the shared Flutter application plus the retained Android host for the DoseHearth mobile client.
 
-The current UI implements the approved pre-alpha product direction for:
+The signed-in application is server-driven. After authentication, the client requests only resources authorized by the server and renders those returned records; production screens do not contain synthetic household names, medications, schedules, stock counts, or OCR results.
 
-- household Today dashboard and family context;
-- medicines, stock, expiry, and prescription-review surfaces;
-- full-screen dose-resolution flow;
-- records and household profile foundations; and
-- household-server enrollment / connection UI.
+Current real-data surfaces use the existing DoseHearth API for:
 
-The screens still use synthetic records. Real household data must not be connected to the mobile UI until account-to-profile authorization is enforced by the server and the role-specific manager/member experience is reviewed.
+- authorized profiles (`GET /api/v1/profiles`);
+- medications (`GET /api/v1/medications`);
+- regimens, including stopped regimens needed to describe dose history (`GET /api/v1/regimens?include_stopped=true`);
+- the rolling Today schedule (`GET /api/v1/schedule/today`);
+- recent dose history (`GET /api/v1/doses`);
+- stock lots (`GET /api/v1/inventory/lots`).
+
+Manager accounts receive household-wide data, normal members receive only their linked self profile, and caregiver/guest accounts receive only explicitly delegated profiles. The client also applies a fail-closed profile filter to returned data as defense in depth; the server remains the authorization authority.
+
+Document capture/OCR, a dedicated attention feed, and document records are not implemented by the server yet. Mobile surfaces say so rather than displaying placeholder medical records.
+
+## Offline data
+
+A successful sync is split into encrypted per-profile snapshots under the `cache.profile:<profile-id>:...` namespace already owned by the authorization cache-pruner contract. On Android those values are AES-GCM encrypted in SQLite and the encryption key is held by Android Keystore.
+
+The app may display the last successful encrypted snapshot while offline only while the previously verified authentication session remains non-expired. If authorization refresh reports the device offline, the data layer does **not** perform new server requests until authorization can be revalidated. Revoked profile scopes are pruned by the authentication layer, and logout/account switching clears profile caches and the pending dose outbox.
+
+There is no synthetic fallback when a server has no records or a device has no cache: the UI shows an honest empty/offline state.
 
 ## Android host
 
 The Android project is committed under `mobile/android` with the stable application ID `in.varunsv.dosehearth`. It is generated from and pinned to Flutter 3.44.9's Android template.
 
-Native foundations now include:
+Native foundations include:
 
 - exact `AlarmManager` scheduling when Android grants exact-alarm special access, with an inexact `setAndAllowWhileIdle` fallback;
 - reboot / exact-alarm-permission-change rescheduling;
@@ -25,7 +38,9 @@ Native foundations now include:
 - notification/full-screen actions bridged back into Dart rather than silently recording a medical action natively; and
 - AES-GCM encrypted SQLite records with a non-exportable Android Keystore key for reminders and durable offline data.
 
-Cloud backup is disabled for the Android application and cleartext network traffic is rejected. DoseHearth expects HTTPS or a private VPN path to the household server.
+Cloud backup is disabled for the Android application.
+
+The current transport remains HTTPS-only and uses normal certificate verification. Deliberate operator-approved HTTP support, with a strong warning and per-server consent, is a separate transport change and is not part of the server-driven-data work.
 
 ## Running Android locally
 
@@ -47,16 +62,10 @@ Pull-request CI builds a release-mode APK and AAB using Flutter 3.44.9 and uploa
 
 Production APK/AAB publication remains a later release-engineering step. The permanent Android signing key will be supplied through GitHub secrets and retained offline once configured.
 
-## Role-aware data access before real-data integration
+## Work still required
 
-The server already authenticates `manager`, `member`, `caregiver`, and `guest` memberships, but profiles are not yet linked to accounts and several read APIs are household-scoped. Before the mobile client requests real medication data we must add an explicit account-to-profile/access-grant model and enforce it server-side.
-
-The corresponding mobile design pass should include separate login, manager household overview, and normal-member self-only experiences. Caregiver and guest views should be permission-scoped variants rather than aliases of the normal member view.
-
-## Native work still required
-
+- Wire real dose-resolution writes and offline outbox replay into the server-driven Today/reminder experience; the encrypted outbox and server idempotency contract already exist, but this PR keeps the new data surfaces read-only rather than retaining the old synthetic reminder action screen.
+- Deliberate insecure-HTTP opt-in for operator-approved LAN deployments while keeping HTTPS the default.
 - iOS local notifications, background reconciliation, notification categories, and optional Critical Alerts entitlement handling.
 - Camera/document picker, on-device OCR adapter, barcode scanning, HealthKit, and Health Connect.
-- Secure device enrollment, certificate trust guidance, and VPN/direct-HTTPS connection setup.
-- Server-backed role/profile authorization and real-data synchronization.
 - Production Android signing and coordinated APK/AAB release publication.
