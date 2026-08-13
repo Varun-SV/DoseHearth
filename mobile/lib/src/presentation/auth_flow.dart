@@ -226,6 +226,7 @@ class _SessionRouter extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AuthSession session = controller.session!;
+    final int generation = controller.authorizationGeneration;
     final bool allowed = switch (session.role) {
       'manager' => session.profileScope.householdWide,
       'member' => session.profileScope.mode == ProfileScopeMode.self && session.profileScope.profileIds.length == 1,
@@ -234,8 +235,10 @@ class _SessionRouter extends StatelessWidget {
     };
     final Widget content = allowed
         ? ServerDrivenHome(
-            key: ValueKey<String>(_scopeKey(session)),
+            key: ValueKey<String>('${_scopeKey(session)}:$generation'),
             session: session,
+            authorizationGeneration: generation,
+            authorizationIsCurrent: controller.isAuthorizationGenerationCurrent,
             secureStore: store,
             dataApiFactory: dataApiFactory,
             authorizationOffline: controller.offline,

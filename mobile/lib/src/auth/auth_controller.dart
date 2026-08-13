@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'auth_api.dart';
@@ -26,6 +28,8 @@ class AuthController extends ChangeNotifier {
   bool _busy = false;
   bool _offline = false;
   bool _refreshing = false;
+  int _authorizationGeneration = 0;
+  Timer? _expiryTimer;
 
   AuthPhase get phase => _phase;
   AuthSession? get session => _session;
@@ -33,6 +37,21 @@ class AuthController extends ChangeNotifier {
   String? get message => _message;
   bool get busy => _busy;
   bool get offline => _offline;
+  int get authorizationGeneration => _authorizationGeneration;
+
+  bool isAuthorizationGenerationCurrent(int generation) {
+    final AuthSession? current = _session;
+    return generation == _authorizationGeneration &&
+        _phase == AuthPhase.signedIn &&
+        current != null &&
+        !current.isExpired;
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    super.dispose();
+  }
 
   Future<void> initialize() async {
     try {
@@ -58,10 +77,7 @@ class AuthController extends ChangeNotifier {
       return;
     }
 
-    // Keep the UI at the boot gate until the stored authorization has had one
-    // chance to revalidate. A network failure may still fall back to the last
-    // non-expired verified session, but a revoked online session never flashes
-    // a medication dashboard before the 401/403 is processed.
+    _scheduleExpiry(_session!);
     await refreshAuthorization();
   }
 
@@ -70,9 +86,7 @@ class AuthController extends ChangeNotifier {
     required String loginName,
     required String password,
   }) async {
-    if (_busy) {
-      return;
-    }
+    if (_busy) return;
     _busy = true;
     _message = null;
     _offline = false;
@@ -86,13 +100,14 @@ class AuthController extends ChangeNotifier {
         password: password,
       );
 
-      // Account switches must never inherit another person's encrypted cache.
+      _beginAuthorizationTransition();
       await _cachePruner.clearAll();
       _session = next;
       _serverUrl = normalized;
       await _persistence.saveServerUrl(normalized);
       await _persistence.saveSession(next);
       await _pruneForScope(next.profileScope);
+      _scheduleExpiry(next);
       _setPhaseForSession();
     } on FormatException catch (error) {
       _message = error.message;
@@ -114,9 +129,8 @@ class AuthController extends ChangeNotifier {
     required String newPassword,
   }) async {
     final AuthSession? current = _session;
-    if (current == null || _busy) {
-      return;
-    }
+    if (current == null || _busy) return;
+    final int operationGeneration = _authorizationGeneration;
     _busy = true;
     _message = null;
     notifyListeners();
@@ -128,11 +142,19 @@ class AuthController extends ChangeNotifier {
         currentPassword: currentPassword,
         newPassword: newPassword,
       );
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       final PrincipalSnapshot principal = await api.me(current.accessToken);
-      await _applyPrincipal(principal);
+      if (!_operationIsCurrent(current, operationGeneration)) return;
+      final bool applied = await _applyPrincipal(
+        current,
+        operationGeneration,
+        principal,
+      );
+      if (!applied) return;
       _offline = false;
       _setPhaseForSession();
     } on AuthApiHttpException catch (error) {
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       if (error.statusCode == 401 ||
           error.statusCode == 403 && error.message.contains('membership')) {
         await _clearLocalSession(
@@ -142,6 +164,7 @@ class AuthController extends ChangeNotifier {
         _message = error.message;
       }
     } on AuthApiNetworkException catch (error) {
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       _message = 'Password change requires the server connection. ${error.message}';
     } finally {
       _busy = false;
@@ -151,9 +174,7 @@ class AuthController extends ChangeNotifier {
 
   Future<void> refreshAuthorization() async {
     final AuthSession? current = _session;
-    if (current == null || _refreshing) {
-      return;
-    }
+    if (current == null || _refreshing) return;
     if (current.isExpired) {
       await _clearLocalSession(
         message: 'Your DoseHearth session expired. Sign in again.',
@@ -161,10 +182,12 @@ class AuthController extends ChangeNotifier {
       return;
     }
 
+    final int operationGeneration = _authorizationGeneration;
     _refreshing = true;
     try {
       final DoseHearthAuthApi api = _apiFactory(current.serverUrl);
       final PrincipalSnapshot principal = await api.me(current.accessToken);
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       if (principal.accountId != current.accountId ||
           principal.householdId != current.householdId) {
         await _clearLocalSession(
@@ -172,23 +195,27 @@ class AuthController extends ChangeNotifier {
         );
         return;
       }
-      await _applyPrincipal(principal);
+      final bool applied = await _applyPrincipal(
+        current,
+        operationGeneration,
+        principal,
+      );
+      if (!applied) return;
       _offline = false;
       _message = null;
       _setPhaseForSession();
     } on AuthApiHttpException catch (error) {
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       if (error.statusCode == 401 || error.statusCode == 403) {
         await _clearLocalSession(
           message: 'Your account access changed or this session was revoked. Sign in again.',
         );
         return;
       }
-      // A transient server error should not erase a still-valid offline session.
       _offline = true;
       _message = 'Server validation is temporarily unavailable.';
     } on AuthApiNetworkException {
-      // Offline-first: keep a non-expired, previously issued session locally.
-      // No new profile data may be fetched until the server validates again.
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       _offline = true;
       _message = null;
     } finally {
@@ -201,25 +228,54 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    if (_busy) return;
     final AuthSession? current = _session;
-    if (current != null) {
-      try {
-        await _apiFactory(current.serverUrl).logout(current.accessToken);
-      } on Object {
-        // Local logout must succeed even during an outage. The bearer token is
-        // deleted here and the server-side session expires naturally if the
-        // explicit revocation could not be delivered.
-      }
-    }
+    _busy = true;
     await _clearLocalSession();
+    try {
+      if (current != null) {
+        await _apiFactory(current.serverUrl).logout(current.accessToken);
+      }
+    } on Object {
+      // Local logout already succeeded. Server-side expiry is the fallback.
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
   }
 
-  Future<void> _applyPrincipal(PrincipalSnapshot principal) async {
-    final AuthSession current = _session!;
+  Future<bool> _applyPrincipal(
+    AuthSession current,
+    int operationGeneration,
+    PrincipalSnapshot principal,
+  ) async {
+    if (!_operationIsCurrent(current, operationGeneration)) return false;
     final AuthSession next = current.withPrincipal(principal);
+    final bool authorizationChanged =
+        current.role != next.role ||
+        current.passwordResetRequired != next.passwordResetRequired ||
+        current.profileScope.mode != next.profileScope.mode ||
+        !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
+
+    int transitionGeneration = operationGeneration;
+    if (authorizationChanged) {
+      transitionGeneration = _beginAuthorizationTransition();
+      _phase = AuthPhase.booting;
+      notifyListeners();
+    }
+
     await _pruneForScope(next.profileScope);
+    if (_authorizationGeneration != transitionGeneration || _session != current) {
+      return false;
+    }
+
     _session = next;
     await _persistence.saveSession(next);
+    if (_authorizationGeneration != transitionGeneration || _session != next) {
+      return false;
+    }
+    _scheduleExpiry(next);
+    return true;
   }
 
   Future<void> _pruneForScope(ProfileScope scope) {
@@ -230,13 +286,44 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> _clearLocalSession({String? message}) async {
+    _beginAuthorizationTransition();
     _session = null;
     _offline = false;
     _phase = AuthPhase.signedOut;
     _message = message;
+    notifyListeners();
     await _persistence.clearSession();
     await _cachePruner.clearAll();
-    notifyListeners();
+  }
+
+  int _beginAuthorizationTransition() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    _authorizationGeneration += 1;
+    return _authorizationGeneration;
+  }
+
+  bool _operationIsCurrent(AuthSession session, int generation) {
+    return _session == session &&
+        _authorizationGeneration == generation &&
+        !session.isExpired;
+  }
+
+  void _scheduleExpiry(AuthSession session) {
+    _expiryTimer?.cancel();
+    final Duration delay = session.expiresAt.toUtc().difference(DateTime.now().toUtc());
+    if (delay <= Duration.zero) {
+      unawaited(_expireSession(session));
+      return;
+    }
+    _expiryTimer = Timer(delay, () => unawaited(_expireSession(session)));
+  }
+
+  Future<void> _expireSession(AuthSession expected) async {
+    if (_session != expected || !expected.isExpired) return;
+    await _clearLocalSession(
+      message: 'Your DoseHearth session expired. Sign in again.',
+    );
   }
 
   void _setPhaseForSession() {

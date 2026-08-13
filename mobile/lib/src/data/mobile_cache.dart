@@ -7,6 +7,7 @@ class MobileSnapshotCache {
 
   static const String _prefix = 'cache.profile:';
   static const String _suffix = ':mobile-snapshot.v1';
+  static const String _householdProfileId = '__household__';
 
   final SecureKeyValueStore _store;
 
@@ -56,14 +57,30 @@ class MobileSnapshotCache {
     bool valid() => stillValid?.call() ?? true;
     if (!valid()) return;
 
+    if (session.profileScope.householdWide) {
+      final String householdKey = '$_prefix$_householdProfileId$_suffix';
+      await _store.put(householdKey, snapshot.encode());
+      if (!valid()) {
+        await _store.delete(householdKey);
+        return;
+      }
+
+      // Keep one authoritative whole-household snapshot. This preserves
+      // catalogue medications and stock lots that are not yet attached to a
+      // regimen, including a household that currently has no active profiles.
+      for (final String key in await _store.keys(prefix: _prefix)) {
+        if (!valid()) return;
+        if (!key.endsWith(_suffix) || key == householdKey) continue;
+        await _store.delete(key);
+      }
+      return;
+    }
+
     final Set<String> liveIds = snapshot.profiles.map((MobileProfile item) => item.id).toSet();
     for (final MobileProfile profile in snapshot.profiles) {
       if (!valid()) return;
       final String key = '$_prefix${profile.id}$_suffix';
       await _store.put(key, snapshot.forProfile(profile.id).encode());
-      // Scope changes dispose the old data controller synchronously. If that
-      // happened while secure storage was writing, remove the just-written
-      // snapshot so a revoked profile cannot be repopulated after auth pruning.
       if (!valid()) {
         await _store.delete(key);
         return;
@@ -71,26 +88,9 @@ class MobileSnapshotCache {
     }
     if (!valid()) return;
 
-    // Household-wide cache may contain profiles archived or removed since the
-    // previous successful sync. Drop only this snapshot resource; other future
-    // profile-scoped caches remain owned by their subsystems.
-    if (session.profileScope.householdWide) {
-      for (final String key in await _store.keys(prefix: _prefix)) {
-        if (!key.endsWith(_suffix)) continue;
-        final String remainder = key.substring(_prefix.length);
-        final String profileId = remainder.split(':').first;
-        if (profileId.isNotEmpty && !liveIds.contains(profileId)) {
-          await _store.delete(key);
-        }
-      }
-    } else {
-      // A successful scoped sync is authoritative too. If a formerly visible
-      // profile is archived or otherwise omitted while its id remains in the
-      // account scope, do not preserve an older mobile snapshot indefinitely.
-      for (final String profileId in session.profileScope.profileIds) {
-        if (!liveIds.contains(profileId)) {
-          await _store.delete('$_prefix$profileId$_suffix');
-        }
+    for (final String profileId in session.profileScope.profileIds) {
+      if (!liveIds.contains(profileId)) {
+        await _store.delete('$_prefix$profileId$_suffix');
       }
     }
   }

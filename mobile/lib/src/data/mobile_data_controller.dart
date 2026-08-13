@@ -11,17 +11,22 @@ import 'mobile_models.dart';
 class MobileDataController extends ChangeNotifier {
   MobileDataController({
     required this.session,
+    required this.authorizationGeneration,
     required MobileSnapshotCache cache,
     required DoseHearthDataApiFactory apiFactory,
     required bool authorizationOffline,
+    required bool Function(int generation) authorizationIsCurrent,
     this.onAuthorizationRejected,
   })  : _cache = cache,
         _apiFactory = apiFactory,
-        _authorizationOffline = authorizationOffline;
+        _authorizationOffline = authorizationOffline,
+        _authorizationIsCurrent = authorizationIsCurrent;
 
   final AuthSession session;
+  final int authorizationGeneration;
   final MobileSnapshotCache _cache;
   final DoseHearthDataApiFactory _apiFactory;
+  final bool Function(int generation) _authorizationIsCurrent;
   final Future<void> Function()? onAuthorizationRejected;
 
   bool _authorizationOffline;
@@ -38,6 +43,11 @@ class MobileDataController extends ChangeNotifier {
   String? get message => _message;
   MobileSnapshot? get snapshot => _snapshot;
 
+  bool get _valid =>
+      !_disposed &&
+      _authorizationIsCurrent(authorizationGeneration) &&
+      !session.isExpired;
+
   void _notify() {
     if (!_disposed) notifyListeners();
   }
@@ -50,7 +60,7 @@ class MobileDataController extends ChangeNotifier {
 
   Future<void> initialize() async {
     final MobileSnapshot? cached = await _cache.load(session);
-    if (_disposed) return;
+    if (!_valid) return;
     if (cached != null) {
       _snapshot = cached;
       _usingCachedData = true;
@@ -68,14 +78,14 @@ class MobileDataController extends ChangeNotifier {
   }
 
   Future<void> updateAuthorizationOffline(bool value) async {
-    if (_disposed) return;
+    if (!_valid) return;
     final bool wasOffline = _authorizationOffline;
     _authorizationOffline = value;
     if (wasOffline && !value) await refresh();
   }
 
   Future<void> refresh() async {
-    if (_disposed || _syncing || _authorizationOffline) return;
+    if (!_valid || _syncing || _authorizationOffline) return;
     _syncing = true;
     _message = null;
     _notify();
@@ -92,7 +102,7 @@ class MobileDataController extends ChangeNotifier {
         api.stockLots(token),
       ]);
 
-      if (_disposed) return;
+      if (!_valid) return;
 
       List<MobileProfile> profiles = core[0] as List<MobileProfile>;
       List<MobileMedication> medications = core[1] as List<MobileMedication>;
@@ -125,23 +135,24 @@ class MobileDataController extends ChangeNotifier {
         doseHistory: List<MobileDoseRecord>.unmodifiable(history),
         stockLots: List<MobileStockLot>.unmodifiable(lots),
       );
-      if (_disposed) return;
-      await _cache.save(session, next, stillValid: () => !_disposed);
-      if (_disposed) return;
+      if (!_valid) return;
+      await _cache.save(session, next, stillValid: () => _valid);
+      if (!_valid) return;
       _snapshot = next;
       _usingCachedData = false;
     } on AuthApiNetworkException catch (error) {
-      if (_disposed) return;
+      if (!_valid) return;
       _usingCachedData = _snapshot != null;
       _message = _snapshot == null
           ? 'Could not reach the DoseHearth server. ${error.message}'
           : 'Offline · showing the last successful encrypted sync.';
     } on AuthApiHttpException catch (error) {
-      if (_disposed) return;
+      if (!_valid) return;
       if (error.statusCode == 401 || error.statusCode == 403) {
         _snapshot = null;
         _usingCachedData = false;
         await _cache.clear(session);
+        if (!_valid) return;
         _message = 'Your server authorization changed. Revalidating access…';
         final Future<void> Function()? callback = onAuthorizationRejected;
         if (callback != null) unawaited(callback());
@@ -150,7 +161,7 @@ class MobileDataController extends ChangeNotifier {
         _message = 'Server data sync failed: ${error.message}';
       }
     } on Object {
-      if (_disposed) return;
+      if (!_valid) return;
       _usingCachedData = _snapshot != null;
       _message = 'DoseHearth could not decode the server data safely.';
     } finally {
