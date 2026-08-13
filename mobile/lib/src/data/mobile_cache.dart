@@ -58,7 +58,7 @@ class MobileSnapshotCache {
     if (!valid()) return;
 
     if (session.profileScope.householdWide) {
-      final String householdKey = '$_prefix$_householdProfileId$_suffix';
+      const String householdKey = '$_prefix$_householdProfileId$_suffix';
       await _store.put(householdKey, snapshot.encode());
       if (!valid()) {
         await _store.delete(householdKey);
