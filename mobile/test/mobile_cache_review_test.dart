@@ -1,3 +1,4 @@
+import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/data/mobile_cache.dart';
 import 'package:dosehearth_mobile/src/data/mobile_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -78,5 +79,42 @@ void main() {
 
     expect(await cache.load(sessionFor()), isNull);
     expect(store.values.containsKey(key), isFalse);
+  });
+
+  test('authoritative household snapshot suppresses stale profile rows', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final MobileSnapshotCache cache = MobileSnapshotCache(store);
+    final MobileSnapshot authoritative = _snapshot(
+      syncedAt: DateTime.utc(2026, 8, 13, 19),
+      profileId: 'profile-1',
+      wording: 'authoritative copy',
+      quantity: 12,
+    );
+    final MobileSnapshot stale = _snapshot(
+      syncedAt: DateTime.utc(2026, 8, 13, 18),
+      profileId: 'profile-2',
+      wording: 'stale copy',
+      quantity: 4,
+    );
+    await store.put(
+      'cache.profile:__household__:mobile-snapshot.v1',
+      authoritative.encode(),
+    );
+    await store.put(
+      'cache.profile:profile-2:mobile-snapshot.v1',
+      stale.encode(),
+    );
+
+    final MobileSnapshot? loaded = await cache.load(
+      sessionFor(
+        role: 'manager',
+        mode: ProfileScopeMode.household,
+        profileIds: const <String>[],
+      ),
+    );
+
+    expect(loaded?.profiles.map((MobileProfile item) => item.id), <String>['profile-1']);
+    expect(loaded?.medications.single.exactWording, 'authoritative copy');
+    expect(loaded?.stockLots.single.quantity, 12);
   });
 }

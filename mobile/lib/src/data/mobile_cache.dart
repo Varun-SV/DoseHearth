@@ -8,13 +8,30 @@ class MobileSnapshotCache {
   static const String _prefix = 'cache.profile:';
   static const String _suffix = ':mobile-snapshot.v1';
   static const String _householdProfileId = '__household__';
+  static const String _householdKey = '$_prefix$_householdProfileId$_suffix';
 
   final SecureKeyValueStore _store;
 
   Future<MobileSnapshot?> load(AuthSession session) async {
+    if (session.profileScope.householdWide) {
+      // Once a whole-household snapshot exists it is authoritative. Per-profile
+      // rows may be leftovers from an interrupted cleanup and must never be
+      // merged back into a newer household view.
+      final MobileSnapshot? household = await _loadKey(_householdKey, session);
+      if (household != null) return household;
+    }
+
     final List<String> keys;
     if (session.profileScope.householdWide) {
-      keys = await _store.keys(prefix: _prefix);
+      try {
+        keys = (await _store.keys(prefix: _prefix))
+            .where((String key) => key != _householdKey)
+            .toList(growable: false);
+      } on Object {
+        // Cache enumeration is optional for an online refresh. If secure
+        // storage cannot enumerate legacy rows, do not block fresh server data.
+        return null;
+      }
     } else {
       keys = session.profileScope.profileIds
           .map((String id) => '$_prefix$id$_suffix')
@@ -24,25 +41,29 @@ class MobileSnapshotCache {
     final List<MobileSnapshot> snapshots = <MobileSnapshot>[];
     for (final String key in keys) {
       if (!key.endsWith(_suffix)) continue;
-      try {
-        // Secure storage may fail before it returns ciphertext/plaintext (for
-        // example an Android AES-GCM authentication failure). Treat a broken
-        // cache row like malformed JSON: discard that row and keep loading so
-        // the controller can fall through to a live server refresh.
-        final String? encoded = await _store.get(key);
-        if (encoded == null || encoded.isEmpty) continue;
-        final MobileSnapshot snapshot = MobileSnapshot.decode(encoded);
-        if (snapshot.householdId == session.householdId) snapshots.add(snapshot);
-      } on Object {
-        try {
-          await _store.delete(key);
-        } on Object {
-          // Cache cleanup is best effort. A live refresh can still proceed.
-        }
-      }
+      final MobileSnapshot? snapshot = await _loadKey(key, session);
+      if (snapshot != null) snapshots.add(snapshot);
     }
     if (snapshots.isEmpty) return null;
     return MobileSnapshot.merge(snapshots);
+  }
+
+  Future<MobileSnapshot?> _loadKey(String key, AuthSession session) async {
+    try {
+      final String? encoded = await _store.get(key);
+      if (encoded == null || encoded.isEmpty) return null;
+      final MobileSnapshot snapshot = MobileSnapshot.decode(encoded);
+      if (snapshot.householdId == session.householdId) return snapshot;
+    } on Object {
+      // Treat secure-store decryption failures and malformed JSON identically:
+      // discard the unreadable cache row and continue toward a live refresh.
+    }
+    try {
+      await _store.delete(key);
+    } on Object {
+      // Cache cleanup is best effort. The invalid row is never returned.
+    }
+    return null;
   }
 
   Future<void> clear(AuthSession session) async {
@@ -66,10 +87,9 @@ class MobileSnapshotCache {
     if (!valid()) return;
 
     if (session.profileScope.householdWide) {
-      const String householdKey = '$_prefix$_householdProfileId$_suffix';
-      await _store.put(householdKey, snapshot.encode());
+      await _store.put(_householdKey, snapshot.encode());
       if (!valid()) {
-        await _store.delete(householdKey);
+        await _store.delete(_householdKey);
         return;
       }
 
@@ -78,7 +98,7 @@ class MobileSnapshotCache {
       // regimen, including a household that currently has no active profiles.
       for (final String key in await _store.keys(prefix: _prefix)) {
         if (!valid()) return;
-        if (!key.endsWith(_suffix) || key == householdKey) continue;
+        if (!key.endsWith(_suffix) || key == _householdKey) continue;
         await _store.delete(key);
       }
       return;

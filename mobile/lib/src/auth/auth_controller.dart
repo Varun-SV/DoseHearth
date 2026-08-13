@@ -234,8 +234,6 @@ class AuthController extends ChangeNotifier {
     try {
       await _clearLocalSession();
     } finally {
-      // Local logout owns the UI boundary. Do not keep the signed-out login
-      // form disabled while a best-effort server revocation is still pending.
       _busy = false;
       notifyListeners();
     }
@@ -267,20 +265,47 @@ class AuthController extends ChangeNotifier {
         current.profileScope.mode != next.profileScope.mode ||
         !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
 
-    int transitionGeneration = operationGeneration;
-    if (authorizationChanged) {
-      transitionGeneration = _beginAuthorizationTransition();
-      _phase = AuthPhase.booting;
-      notifyListeners();
+    if (!authorizationChanged) {
+      _session = next;
+      await _persistence.saveSession(next);
+      if (_authorizationGeneration != operationGeneration || _session != next) {
+        return false;
+      }
+      _scheduleExpiry(next);
+      return true;
     }
 
-    await _pruneForScope(next.profileScope);
-    if (_authorizationGeneration != transitionGeneration || _session != current) {
+    final int transitionGeneration = _beginAuthorizationTransition();
+    // Remove the old authorization from memory and durable session storage
+    // before touching profile caches. If pruning fails or the process exits
+    // midway, the previous broader scope cannot be reconstructed offline.
+    _session = null;
+    _phase = AuthPhase.booting;
+    notifyListeners();
+
+    try {
+      await _persistence.clearSession();
+      await _pruneForScope(next.profileScope);
+    } on Object {
+      await _failClosedAfterStorageFailure(
+        message: 'Secure local authorization data could not be updated. Sign in again.',
+      );
+      return false;
+    }
+
+    if (_authorizationGeneration != transitionGeneration || _session != null) {
       return false;
     }
 
     _session = next;
-    await _persistence.saveSession(next);
+    try {
+      await _persistence.saveSession(next);
+    } on Object {
+      await _failClosedAfterStorageFailure(
+        message: 'Secure session storage could not save the updated access. Sign in again.',
+      );
+      return false;
+    }
     if (_authorizationGeneration != transitionGeneration || _session != next) {
       return false;
     }
@@ -293,6 +318,27 @@ class AuthController extends ChangeNotifier {
       scope.profileIdSet,
       householdWide: scope.householdWide,
     );
+  }
+
+  Future<void> _failClosedAfterStorageFailure({required String message}) async {
+    _beginAuthorizationTransition();
+    _session = null;
+    _offline = false;
+    _phase = AuthPhase.signedOut;
+    _message = message;
+    notifyListeners();
+    try {
+      await _persistence.clearSession();
+    } on Object {
+      // We already removed the authorization from memory. A secure-store
+      // failure cannot be repaired safely here, so keep the UI signed out.
+    }
+    try {
+      await _cachePruner.clearAll();
+    } on Object {
+      // Best effort only. No cached medical data is reachable without a
+      // verified in-memory session after this fail-closed transition.
+    }
   }
 
   Future<void> _clearLocalSession({String? message}) async {
