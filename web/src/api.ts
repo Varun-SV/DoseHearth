@@ -52,6 +52,15 @@ export type Member = {
 
 export type Role = "manager" | "member" | "caregiver" | "guest";
 
+export type ProfileAccess = {
+  account_id: string;
+  login_name: string;
+  display_name: string;
+  role: Role;
+  self_profile_id: string | null;
+  granted_profile_ids: string[];
+};
+
 export type AuthSessionSummary = {
   id: string;
   client_label: string | null;
@@ -127,6 +136,22 @@ export type StockLot = {
   expires_on: string | null;
   acquired_on: string | null;
   location: string | null;
+};
+
+export type InventoryTransaction = {
+  id: string;
+  stock_lot_id: string;
+  medication_id: string;
+  dose_event_id: string | null;
+  actor_account_id: string | null;
+  actor_display_name: string | null;
+  transaction_type: string;
+  quantity_delta: string;
+  canonical_unit: string;
+  quantity_before: string | null;
+  quantity_after: string | null;
+  note: string | null;
+  occurred_at: string;
 };
 
 export type Forecast = {
@@ -359,6 +384,31 @@ export const api = {
     timezone?: string | null;
   }) => request<Profile>("/api/v1/profiles", { method: "POST", body: JSON.stringify(payload) }),
 
+  archiveProfile: (profileId: string) =>
+    request<void>(`/api/v1/profiles/${profileId}`, { method: "DELETE" }),
+
+  profileAccess: () => request<ProfileAccess[]>("/api/v1/profile-access"),
+
+  setProfileLink: (accountId: string, profileId: string) =>
+    request<ProfileAccess>(`/api/v1/members/${accountId}/profile-link`, {
+      method: "POST",
+      body: JSON.stringify({ profile_id: profileId }),
+    }),
+
+  clearProfileLink: (accountId: string) =>
+    request<void>(`/api/v1/members/${accountId}/profile-link`, { method: "DELETE" }),
+
+  grantProfile: (accountId: string, profileId: string) =>
+    request<ProfileAccess>(`/api/v1/members/${accountId}/profile-grants`, {
+      method: "POST",
+      body: JSON.stringify({ profile_id: profileId }),
+    }),
+
+  revokeProfileGrant: (accountId: string, profileId: string) =>
+    request<void>(`/api/v1/members/${accountId}/profile-grants/${profileId}`, {
+      method: "DELETE",
+    }),
+
   medications: () => request<Medication[]>("/api/v1/medications"),
 
   createMedication: (payload: {
@@ -397,11 +447,36 @@ export const api = {
 
   lots: () => request<StockLot[]>("/api/v1/inventory/lots"),
 
-  createLot: (payload: { medication_id: string; quantity: string; canonical_unit: string }) =>
+  createLot: (payload: {
+    medication_id: string;
+    quantity: string;
+    canonical_unit: string;
+    batch_number?: string | null;
+    expires_on?: string | null;
+    acquired_on?: string | null;
+    location?: string | null;
+    note?: string | null;
+  }) =>
     request<StockLot>("/api/v1/inventory/lots", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  adjustLot: (
+    lotId: string,
+    payload: {
+      quantity_delta: string;
+      transaction_type: "purchase" | "adjust" | "discard" | "expire" | "correction";
+      note?: string | null;
+    },
+  ) =>
+    request<StockLot>(`/api/v1/inventory/lots/${lotId}/adjust`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  inventoryTransactions: (limit = 200) =>
+    request<InventoryTransaction[]>(`/api/v1/inventory/transactions?limit=${limit}`),
 
   forecast: (medicationId: string) =>
     request<Forecast>(`/api/v1/inventory/forecast/${medicationId}`),

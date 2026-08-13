@@ -337,10 +337,18 @@ class InventoryTransaction(Base):
         ForeignKey("households.id", ondelete="CASCADE"), nullable=False
     )
     stock_lot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stock_lots.id"), nullable=False)
+    # Who caused the stock movement. Old ledger rows remain nullable after the
+    # migration because there is no safe way to reconstruct their actor.
+    actor_account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     dose_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("dose_events.id"))
     transaction_type: Mapped[str] = mapped_column(String(32), nullable=False)
     quantity_delta: Mapped[Decimal] = mapped_column(ExactDecimal, nullable=False)
     canonical_unit: Mapped[str] = mapped_column(Text, nullable=False)
+    # Snapshots make a manual correction auditable without replaying every
+    # historical transaction. They are nullable only for pre-migration rows.
+    quantity_before: Mapped[Decimal | None] = mapped_column(ExactDecimal)
+    quantity_after: Mapped[Decimal | None] = mapped_column(ExactDecimal)
+    note: Mapped[str | None] = mapped_column(Text)
     occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 

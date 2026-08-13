@@ -9,15 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import (
-    accessible_medication_ids,
-    require_medication_access,
-)
+from dosehearth.access import accessible_medication_ids, require_medication_access
 from dosehearth.auth import CurrentPrincipal, RequireMember
 from dosehearth.db import get_db
-from dosehearth.models import InventoryTransaction, StockLot
+from dosehearth.models import Account, InventoryTransaction, StockLot
 from dosehearth.schemas import (
     InventoryForecastResponse,
+    InventoryTransactionResponse,
     StockAdjustment,
     StockLotCreate,
     StockLotResponse,
@@ -45,6 +43,31 @@ def _to_response(lot: StockLot) -> StockLotResponse:
             else None
         ),
         location=lot.location,
+    )
+
+
+def _transaction_response(
+    session: Session, transaction: InventoryTransaction, lot: StockLot
+) -> InventoryTransactionResponse:
+    actor = (
+        session.get(Account, transaction.actor_account_id)
+        if transaction.actor_account_id is not None
+        else None
+    )
+    return InventoryTransactionResponse(
+        id=transaction.id,
+        stock_lot_id=transaction.stock_lot_id,
+        medication_id=lot.medication_id,
+        dose_event_id=transaction.dose_event_id,
+        actor_account_id=transaction.actor_account_id,
+        actor_display_name=actor.display_name if actor else None,
+        transaction_type=transaction.transaction_type,
+        quantity_delta=transaction.quantity_delta,
+        canonical_unit=transaction.canonical_unit,
+        quantity_before=transaction.quantity_before,
+        quantity_after=transaction.quantity_after,
+        note=transaction.note,
+        occurred_at=transaction.occurred_at,
     )
 
 
@@ -87,15 +110,19 @@ def create_lot(
     session.add(lot)
     session.flush()
 
-    # Every quantity change is recorded as a transaction, including the opening
-    # balance, so the ledger always explains the current count.
+    # Every quantity change is recorded, including the opening balance, so the
+    # ledger always explains the current count.
     session.add(
         InventoryTransaction(
             household_id=principal.household_id,
             stock_lot_id=lot.id,
+            actor_account_id=principal.account_id,
             transaction_type="purchase",
             quantity_delta=payload.quantity,
             canonical_unit=payload.canonical_unit,
+            quantity_before=0,
+            quantity_after=payload.quantity,
+            note=payload.note,
             occurred_at=datetime.now(UTC),
         )
     )
@@ -106,6 +133,7 @@ def create_lot(
         "inventory.lot_created",
         "stock_lot",
         lot.id,
+        {"quantity": str(payload.quantity), "unit": payload.canonical_unit},
     )
     return _to_response(lot)
 
@@ -126,7 +154,8 @@ def adjust_lot(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stock lot not found")
     require_medication_access(session, principal, lot.medication_id)
 
-    new_quantity = lot.quantity + payload.quantity_delta
+    previous_quantity = lot.quantity
+    new_quantity = previous_quantity + payload.quantity_delta
     if new_quantity < 0:
         raise HTTPException(
             status_code=422,
@@ -138,9 +167,13 @@ def adjust_lot(
         InventoryTransaction(
             household_id=principal.household_id,
             stock_lot_id=lot.id,
+            actor_account_id=principal.account_id,
             transaction_type=payload.transaction_type,
             quantity_delta=payload.quantity_delta,
             canonical_unit=lot.canonical_unit,
+            quantity_before=previous_quantity,
+            quantity_after=new_quantity,
+            note=payload.note,
             occurred_at=datetime.now(UTC),
         )
     )
@@ -151,9 +184,59 @@ def adjust_lot(
         "inventory.adjusted",
         "stock_lot",
         lot.id,
-        {"delta": str(payload.quantity_delta), "type": payload.transaction_type},
+        {
+            "before": str(previous_quantity),
+            "delta": str(payload.quantity_delta),
+            "after": str(new_quantity),
+            "type": payload.transaction_type,
+        },
     )
     return _to_response(lot)
+
+
+@router.get("/transactions", response_model=list[InventoryTransactionResponse])
+def list_transactions(
+    principal: RequireMember,
+    medication_id: UUID | None = None,
+    stock_lot_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_db),
+) -> list[InventoryTransactionResponse]:
+    """Return the inspectable stock ledger for inventory the caller may manage."""
+
+    statement = (
+        select(InventoryTransaction, StockLot)
+        .join(StockLot, StockLot.id == InventoryTransaction.stock_lot_id)
+        .where(InventoryTransaction.household_id == principal.household_id)
+    )
+
+    if stock_lot_id is not None:
+        lot = session.scalar(
+            select(StockLot).where(
+                StockLot.id == stock_lot_id,
+                StockLot.household_id == principal.household_id,
+            )
+        )
+        if lot is None:
+            raise HTTPException(status_code=404, detail="stock lot not found")
+        require_medication_access(session, principal, lot.medication_id)
+        statement = statement.where(InventoryTransaction.stock_lot_id == stock_lot_id)
+    elif medication_id is not None:
+        require_medication_access(session, principal, medication_id)
+        statement = statement.where(StockLot.medication_id == medication_id)
+    else:
+        scope = accessible_medication_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(StockLot.medication_id.in_(scope))
+
+    rows = session.execute(
+        statement.order_by(
+            InventoryTransaction.occurred_at.desc(), InventoryTransaction.created_at.desc()
+        ).limit(limit)
+    ).all()
+    return [_transaction_response(session, transaction, lot) for transaction, lot in rows]
 
 
 @router.get("/forecast/{medication_id}", response_model=InventoryForecastResponse)
@@ -171,10 +254,6 @@ def forecast(
 
     medication = require_medication_access(session, principal, medication_id)
     try:
-        # Access to the medication is binary (require_medication_access 404s
-        # otherwise), so once granted the forecast must reflect true total
-        # consumption from every regimen against the shared stock, not just
-        # the regimens tied to profiles this caller can otherwise see.
         result = forecast_medication(
             session,
             principal.household_id,

@@ -241,6 +241,7 @@ class StockLotCreate(BaseModel):
     expires_on: datetime | None = None
     acquired_on: datetime | None = None
     location: str | None = Field(default=None, max_length=120)
+    note: str | None = Field(default=None, max_length=500)
 
 
 class StockLotResponse(BaseModel):
@@ -268,6 +269,22 @@ class StockAdjustment(BaseModel):
         if value == 0:
             raise ValueError("quantity_delta cannot be zero")
         return value
+
+
+class InventoryTransactionResponse(BaseModel):
+    id: UUID
+    stock_lot_id: UUID
+    medication_id: UUID
+    dose_event_id: UUID | None
+    actor_account_id: UUID | None
+    actor_display_name: str | None
+    transaction_type: str
+    quantity_delta: Decimal
+    canonical_unit: str
+    quantity_before: Decimal | None
+    quantity_after: Decimal | None
+    note: str | None
+    occurred_at: datetime
 
 
 class InventoryForecastResponse(BaseModel):

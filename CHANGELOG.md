@@ -6,6 +6,16 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+### Added
+
+- Web administration now has a dedicated inventory workspace for stock lots, explicit adjustments, and an actor-attributed transaction history with before/after counts and notes.
+- Household administration now treats people/pets as medication profiles separately from sign-in accounts and exposes self-profile links and caregiver/guest delegated profile grants.
+
+### Changed
+
+- Adding a person or pet creates a medication profile first; creating login access is a separate, explicit action.
+- Stock receipts can record batch, acquisition/expiry dates, location, and a reconciliation note, while corrections/discards/expiry changes remain explicit ledger entries.
+
 ## 0.1.5 - 2026-08-13
 
 ### Added

@@ -387,6 +387,7 @@ def _consume_for_dose(
         return False
 
     by_id = {lot.id: lot for lot in lots}
+    quantity_before = {lot.id: lot.quantity for lot in lots}
     for updated in result.lots:
         by_id[updated.lot_id].quantity = updated.quantity
     for consumption in result.consumed:
@@ -394,10 +395,14 @@ def _consume_for_dose(
             InventoryTransaction(
                 household_id=household_id,
                 stock_lot_id=consumption.lot_id,
+                actor_account_id=event.recorded_by,
                 dose_event_id=event.id,
                 transaction_type="consume",
                 quantity_delta=-consumption.quantity,
                 canonical_unit=consumption.unit,
+                quantity_before=quantity_before[consumption.lot_id],
+                quantity_after=by_id[consumption.lot_id].quantity,
+                note=event.note,
                 occurred_at=event.occurred_at,
             )
         )
