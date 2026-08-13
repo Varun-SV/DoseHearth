@@ -58,6 +58,23 @@ export function isNetworkExposed(network: NetworkStatus): boolean {
   return network.listen_mode === "all" || network.listen_mode === "address";
 }
 
+/** Whether an explicitly advertised family-device endpoint uses cleartext HTTP. */
+function advertisedEndpointUsesHttp(network: NetworkStatus): boolean {
+  return network.advertised_url?.trim().toLowerCase().startsWith("http://") ?? false;
+}
+
+/**
+ * Whether any client-facing path reported here can carry sign-in traffic in cleartext.
+ *
+ * Native TLS protects the bound socket. An advertised URL may instead point at a
+ * reverse proxy, so its scheme must be considered separately from the bind policy.
+ */
+export function isClientTransportUnencrypted(network: NetworkStatus): boolean {
+  if (!network.available) return false;
+  if (advertisedEndpointUsesHttp(network)) return true;
+  return isNetworkExposed(network) && !network.tls_enabled;
+}
+
 /**
  * The reachable endpoint, preferring an explicitly advertised URL.
  *
@@ -163,12 +180,17 @@ export function describeTls(network: NetworkStatus): { label: string; warn: bool
   if (!network.available) {
     return { label: "Managed by the deployment", warn: false };
   }
+  if (advertisedEndpointUsesHttp(network)) {
+    return { label: "Advertised endpoint uses HTTP — client traffic is unencrypted", warn: true };
+  }
+  if (isNetworkExposed(network) && !network.tls_enabled) {
+    return { label: "Not configured — traffic is unencrypted", warn: true };
+  }
   if (network.tls_enabled) {
     return { label: "Enabled — native HTTPS", warn: false };
   }
-  // Plain HTTP is fine on loopback and a real risk once the socket is open to
-  // a network, so the same fact is framed by its actual consequence.
-  return isNetworkExposed(network)
-    ? { label: "Not configured — traffic is unencrypted", warn: true }
-    : { label: "Not configured — loopback only", warn: false };
+  if (network.advertised_url?.trim().toLowerCase().startsWith("https://")) {
+    return { label: "Native TLS not configured — advertised endpoint uses HTTPS", warn: false };
+  }
+  return { label: "Not configured — loopback only", warn: false };
 }

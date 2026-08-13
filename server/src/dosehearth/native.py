@@ -143,7 +143,11 @@ def serve(
     # Keep the resolved endpoint visible only while this native server is
     # running. The state lives in a dedicated package module so PyInstaller's
     # ``__main__`` entrypoint and ``dosehearth.routers.system`` share it.
-    with runtime_state.active_runtime_network((host, port), tls_enabled=bool(cert)):
+    with runtime_state.active_runtime_network(
+        (host, port),
+        tls_enabled=bool(cert),
+        advertised_url=config.advertised_url,
+    ):
         publish_admin_url(
             data_dir,
             config,

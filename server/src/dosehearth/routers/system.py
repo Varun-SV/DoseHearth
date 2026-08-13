@@ -40,7 +40,11 @@ from dosehearth.network import (
     load_network_config,
     runtime_browser_url,
 )
-from dosehearth.runtime_state import current_runtime_endpoint, current_runtime_tls_enabled
+from dosehearth.runtime_state import (
+    current_runtime_advertised_url,
+    current_runtime_endpoint,
+    current_runtime_tls_enabled,
+)
 from dosehearth.throttle import (
     max_attempts_per_account,
     max_attempts_per_address,
@@ -194,15 +198,17 @@ def _network_status() -> NetworkStatus:
         )
 
     # Report what this process is really doing, not only what is stored.
-    # Native serve() retains resolved CLI overrides for its lifetime; direct
+    # Native serve() retains resolved startup values for its lifetime; direct
     # deployments can still use the documented HOST/PORT environment values.
     runtime_endpoint = current_runtime_endpoint()
     if runtime_endpoint is not None:
         host, port = runtime_endpoint
         # Stored host configuration may be edited while uvicorn is still
-        # running. Report the TLS mode chosen at startup, not the next-restart
-        # configuration from disk.
+        # running. Report the TLS mode and advertised URL selected at startup,
+        # not the next-restart configuration from disk.
         tls_enabled = bool(current_runtime_tls_enabled())
+        advertised_url = current_runtime_advertised_url()
+        effective_config = config.model_copy(update={"advertised_url": advertised_url})
         certificate_configured = tls_enabled
         private_key_configured = tls_enabled
     else:
@@ -217,6 +223,8 @@ def _network_status() -> NetworkStatus:
         certificate = os.getenv("DOSEHEARTH_TLS_CERTIFICATE") or config.tls_certificate
         private_key = os.getenv("DOSEHEARTH_TLS_PRIVATE_KEY") or config.tls_private_key
         tls_enabled = bool(certificate and private_key)
+        advertised_url = config.advertised_url
+        effective_config = config
         certificate_configured = bool(certificate)
         private_key_configured = bool(private_key)
 
@@ -228,9 +236,9 @@ def _network_status() -> NetworkStatus:
         listen_address=listen_address,
         effective_host=host,
         port=port,
-        advertised_url=config.advertised_url,
+        advertised_url=advertised_url,
         browser_url=runtime_browser_url(
-            config,
+            effective_config,
             host=host,
             port=port,
             tls_enabled=tls_enabled,

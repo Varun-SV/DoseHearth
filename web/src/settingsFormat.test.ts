@@ -6,6 +6,7 @@ import {
   describeTls,
   formatHours,
   formatMinutes,
+  isClientTransportUnencrypted,
   isNetworkExposed,
   reachableEndpoint,
   willDropStoredApiKey,
@@ -58,6 +59,32 @@ describe("isNetworkExposed", () => {
 
   it("never claims exposure it cannot verify", () => {
     expect(isNetworkExposed(network({ available: false, listen_mode: null }))).toBe(false);
+  });
+});
+
+describe("isClientTransportUnencrypted", () => {
+  it("warns for an advertised HTTP endpoint even when the native socket is loopback-only", () => {
+    expect(
+      isClientTransportUnencrypted(
+        network({
+          listen_mode: "local",
+          advertised_url: "http://dosehearth.home.example",
+          browser_url: "http://dosehearth.home.example",
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("does not treat advertised HTTPS over a loopback native socket as cleartext", () => {
+    expect(
+      isClientTransportUnencrypted(
+        network({
+          listen_mode: "local",
+          advertised_url: "https://dosehearth.home.example",
+          browser_url: "https://dosehearth.home.example",
+        }),
+      ),
+    ).toBe(false);
   });
 });
 
@@ -120,6 +147,32 @@ describe("describeTls", () => {
     const result = describeTls(network({ listen_mode: "all", tls_enabled: false }));
     expect(result.warn).toBe(true);
     expect(result.label).toMatch(/unencrypted/i);
+  });
+
+  it("warns when the family-device endpoint is explicitly advertised over HTTP", () => {
+    const result = describeTls(
+      network({
+        listen_mode: "local",
+        tls_enabled: false,
+        advertised_url: "http://dosehearth.home.example",
+        browser_url: "http://dosehearth.home.example",
+      }),
+    );
+    expect(result.warn).toBe(true);
+    expect(result.label).toMatch(/advertised endpoint uses http/i);
+  });
+
+  it("accepts an advertised HTTPS endpoint over a loopback native socket", () => {
+    const result = describeTls(
+      network({
+        listen_mode: "local",
+        tls_enabled: false,
+        advertised_url: "https://dosehearth.home.example",
+        browser_url: "https://dosehearth.home.example",
+      }),
+    );
+    expect(result.warn).toBe(false);
+    expect(result.label).toMatch(/advertised endpoint uses https/i);
   });
 
   it("reports enabled TLS without a warning", () => {

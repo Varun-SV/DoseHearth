@@ -22,6 +22,7 @@ import {
   describeTls,
   formatHours,
   formatMinutes,
+  isClientTransportUnencrypted,
   isNetworkExposed,
   reachableEndpoint,
 } from "./settingsFormat";
@@ -343,7 +344,8 @@ export function SecuritySection({
   onOpenPeople: () => void;
 }) {
   const { security, network } = status;
-  const unencryptedOnNetwork = isNetworkExposed(network) && !security.transport_encrypted;
+  const transport = describeTls(network);
+  const unencryptedClientTransport = isClientTransportUnencrypted(network);
 
   return (
     <div className="set-section">
@@ -354,13 +356,13 @@ export function SecuritySection({
         description="The authentication policy this server is enforcing right now."
       />
 
-      {unencryptedOnNetwork && (
+      {unencryptedClientTransport && (
         <div className="set-consequence standalone" role="status">
           <strong>Sign-in traffic is not encrypted.</strong>
           <p>
-            This server accepts connections from the network without TLS, so passwords and
-            session tokens cross it in the clear. Configure native HTTPS or put a trusted
-            reverse proxy in front before using it beyond a trusted local network.
+            At least one client-facing path reported by this server uses HTTP without TLS, so
+            passwords and session tokens can cross that path in the clear. Configure HTTPS at the
+            native server or advertised reverse proxy before using that endpoint.
           </p>
         </div>
       )}
@@ -376,11 +378,7 @@ export function SecuritySection({
             value={formatHours(security.session_lifetime_hours)}
             hint="Set with DOSEHEARTH_SESSION_HOURS on the host process."
           />
-          <Fact
-            label="Transport encryption"
-            value={security.transport_encrypted ? "TLS enabled" : "Not encrypted by this server"}
-            warn={unencryptedOnNetwork}
-          />
+          <Fact label="Transport encryption" value={transport.label} warn={transport.warn} />
         </FactGrid>
       </SettingsCard>
 
