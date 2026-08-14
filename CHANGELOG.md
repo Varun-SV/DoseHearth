@@ -6,15 +6,22 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.6 - 2026-08-14
+
 ### Added
 
 - Web administration now has a dedicated inventory workspace for stock lots, explicit adjustments, and an actor-attributed transaction history with before/after counts and notes.
-- Household administration now treats people/pets as medication profiles separately from sign-in accounts and exposes self-profile links and caregiver/guest delegated profile grants.
+- Household administration now treats people and pets as medication profiles separately from sign-in accounts, with self-profile links for members/managers and delegated profile grants for caregivers and guests.
+- Settings is now a manager-only server control centre covering General, Server & Network, Household, AI & Document Intelligence, Security, Backups & Storage, Notifications & Integrations, and About & Diagnostics, backed by an honest read-only server-status surface.
+- The signed-in Flutter client now reads real server-authorized profiles, medications, regimens, Today schedules, dose history, and inventory instead of production demo data, with encrypted offline snapshots for the verified authorization scope.
 
 ### Changed
 
 - Adding a person or pet creates a medication profile first; creating login access is a separate, explicit action.
-- Stock receipts can record batch, acquisition/expiry dates, location, and a reconciliation note, while corrections/discards/expiry changes remain explicit ledger entries.
+- Stock receipts can record batch, acquisition/expiry dates, location, and reconciliation context, while corrections, discards, expiry changes, and dose-driven consumption remain explicit ledger entries.
+- Native server/network Settings report the currently effective runtime state and deployment ownership without exposing host secrets or pretending pending host configuration is already live.
+- Mobile authorization and synchronization now fail closed across scope changes, expiry, rejected sessions, storage failures, and interrupted cache writes; correlated server reads use scoped opaque data revisions to avoid publishing mixed medical snapshots.
+- Mobile Today handling preserves unaffected home/elapsed schedules when fixed travel-local regimens lack verified travel context, while refusing to infer a travel timezone from the device clock.
 
 ## 0.1.5 - 2026-08-13
 
