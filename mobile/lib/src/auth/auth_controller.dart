@@ -268,11 +268,32 @@ class AuthController extends ChangeNotifier {
         !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
 
     if (!authorizationChanged) {
-      _session = next;
-      await _persistence.saveSession(next);
-      if (_authorizationGeneration != operationGeneration || _session != next) {
+      // Persist the refreshed principal before swapping the in-memory session.
+      // The existing expiry timer still targets `current` while storage is in
+      // flight, so a storage failure cannot strand a replacement session with
+      // no matching expiry callback.
+      try {
+        await _persistence.saveSession(next);
+      } on Object {
+        await _failClosedAfterStorageFailure(
+          message: 'Secure session storage could not refresh your access. Sign in again.',
+        );
         return false;
       }
+
+      if (!_operationIsCurrent(current, operationGeneration)) {
+        // A logout or authorization transition won while persistence was in
+        // flight. Remove the just-written bearer best effort rather than
+        // leaving a session that the UI has already invalidated.
+        try {
+          await _persistence.clearSession();
+        } on Object {
+          // The newer authorization transition owns fail-closed state.
+        }
+        return false;
+      }
+
+      _session = next;
       _scheduleExpiry(next);
       return true;
     }
