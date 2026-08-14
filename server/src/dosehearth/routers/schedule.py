@@ -15,7 +15,10 @@ from dosehearth.domain.scheduling import (
     generate_fixed_occurrences,
     generate_interval_occurrences,
 )
-from dosehearth.schedule_context import build_schedule_with_travel_timezone
+from dosehearth.schedule_context import (
+    build_schedule_omitting_unresolved_travel_local,
+    build_schedule_with_travel_timezone,
+)
 from dosehearth.schemas import (
     FixedScheduleRule,
     IntervalScheduleRule,
@@ -60,9 +63,20 @@ def _stored_schedule(
     profile_id: UUID | None,
     profile_ids: set[UUID] | None,
     travel_timezone: str | None,
+    omit_unresolved_travel_local: bool = False,
     now: datetime | None = None,
 ) -> list[ScheduledDose]:
     if travel_timezone is None:
+        if omit_unresolved_travel_local:
+            return build_schedule_omitting_unresolved_travel_local(
+                session,
+                principal.household_id,
+                window_start,
+                window_end,
+                profile_id=profile_id,
+                profile_ids=profile_ids,
+                now=now,
+            )
         return build_schedule(
             session,
             principal.household_id,
@@ -171,6 +185,7 @@ def get_today(
     principal: CurrentPrincipal,
     profile_id: UUID | None = None,
     travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
+    omit_unresolved_travel_local: bool = False,
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
     """Return the rolling dashboard window.
@@ -178,6 +193,11 @@ def get_today(
     ``travel_timezone`` must come from verified travel context and is valid only
     for the explicitly selected ``profile_id``. A household-wide request cannot
     safely apply one travel zone to several profiles.
+
+    Read-only clients may explicitly request ``omit_unresolved_travel_local``.
+    In that mode only fixed travel-local regimens lacking verified context are
+    omitted; home and elapsed schedules remain visible and no timezone is
+    inferred for the omitted regimens.
     """
 
     now = datetime.now(UTC)
@@ -195,6 +215,7 @@ def get_today(
             profile_id=profile_id,
             profile_ids=scope,
             travel_timezone=travel_timezone,
+            omit_unresolved_travel_local=omit_unresolved_travel_local,
             now=now,
         )
     except ServiceError as error:

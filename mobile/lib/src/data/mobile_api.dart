@@ -45,27 +45,42 @@ class IoDoseHearthDataApi implements DoseHearthDataApi {
 
   @override
   Future<List<MobileProfile>> profiles(String accessToken) async =>
-      (await _getList('/api/v1/profiles?include_archived=true', accessToken)).map(MobileProfile.fromJson).toList(growable: false);
+      (await _getList('/api/v1/profiles?include_archived=true', accessToken))
+          .map(MobileProfile.fromJson)
+          .toList(growable: false);
 
   @override
   Future<List<MobileMedication>> medications(String accessToken) async =>
-      (await _getList('/api/v1/medications', accessToken)).map(MobileMedication.fromJson).toList(growable: false);
+      (await _getList('/api/v1/medications', accessToken))
+          .map(MobileMedication.fromJson)
+          .toList(growable: false);
 
   @override
   Future<List<MobileRegimen>> regimens(String accessToken) async =>
-      (await _getList('/api/v1/regimens?include_stopped=true', accessToken)).map(MobileRegimen.fromJson).toList(growable: false);
+      (await _getList('/api/v1/regimens?include_stopped=true', accessToken))
+          .map(MobileRegimen.fromJson)
+          .toList(growable: false);
 
   @override
   Future<List<MobileScheduledDose>> today(String accessToken) async =>
-      (await _getList('/api/v1/schedule/today', accessToken)).map(MobileScheduledDose.fromJson).toList(growable: false);
+      (await _getList(
+        '/api/v1/schedule/today?omit_unresolved_travel_local=true',
+        accessToken,
+      ))
+          .map(MobileScheduledDose.fromJson)
+          .toList(growable: false);
 
   @override
   Future<List<MobileDoseRecord>> doseHistory(String accessToken) async =>
-      (await _getList('/api/v1/doses?limit=100', accessToken)).map(MobileDoseRecord.fromJson).toList(growable: false);
+      (await _getList('/api/v1/doses?limit=100', accessToken))
+          .map(MobileDoseRecord.fromJson)
+          .toList(growable: false);
 
   @override
   Future<List<MobileStockLot>> stockLots(String accessToken) async =>
-      (await _getList('/api/v1/inventory/lots', accessToken)).map(MobileStockLot.fromJson).toList(growable: false);
+      (await _getList('/api/v1/inventory/lots', accessToken))
+          .map(MobileStockLot.fromJson)
+          .toList(growable: false);
 
   Future<List<Map<String, Object?>>> _getList(String path, String accessToken) async {
     final Object? decoded = await _get(path, accessToken);

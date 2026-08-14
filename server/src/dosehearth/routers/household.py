@@ -23,6 +23,14 @@ from dosehearth.services import record_audit
 
 router = APIRouter(prefix="/api/v1", tags=["household"])
 
+MOBILE_AUDIT_TARGET_TYPES = (
+    "profile",
+    "medication",
+    "regimen",
+    "dose_event",
+    "stock_lot",
+)
+
 
 def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> int:
     """Return an opaque mutation token for only the caller-visible mobile data."""
@@ -31,7 +39,8 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
     if profile_scope is None:
         count = session.scalar(
             select(func.count(AuditEvent.id)).where(
-                AuditEvent.household_id == principal.household_id
+                AuditEvent.household_id == principal.household_id,
+                AuditEvent.target_type.in_(MOBILE_AUDIT_TARGET_TYPES),
             )
         )
         scope_label = "household"
@@ -86,7 +95,8 @@ def mobile_data_revision(
 
     The token changes when a mutation visible to this principal commits, or
     when the principal's authorized profile scope itself changes. Activity in
-    unrelated household profiles is deliberately excluded for scoped users.
+    unrelated household profiles is deliberately excluded for scoped users,
+    and non-medical audit events do not churn manager syncs.
     """
 
     return {"revision": _scoped_mobile_revision(session, principal)}

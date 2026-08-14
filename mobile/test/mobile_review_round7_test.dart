@@ -34,7 +34,7 @@ class _TravelLocalApi implements DoseHearthDataApi {
   @override
   Future<List<MobileRegimen>> regimens(String accessToken) async => <MobileRegimen>[
         MobileRegimen(
-          id: 'regimen-1',
+          id: 'regimen-travel',
           profileId: 'profile-1',
           medicationId: 'med-1',
           medicationWording: 'Travel medicine',
@@ -50,12 +50,44 @@ class _TravelLocalApi implements DoseHearthDataApi {
           timezoneBehavior: 'travel_local',
           startAt: DateTime.utc(2026, 8, 1),
         ),
+        MobileRegimen(
+          id: 'regimen-home',
+          profileId: 'profile-1',
+          medicationId: 'med-1',
+          medicationWording: 'Travel medicine',
+          status: 'active',
+          scheduleRule: const <String, Object?>{
+            'kind': 'fixed',
+            'local_times': <String>['20:00'],
+            'weekdays': <int>[0, 1, 2, 3, 4, 5, 6],
+          },
+          doseQuantity: 1,
+          doseUnit: 'tablet',
+          homeTimezone: 'Asia/Kolkata',
+          timezoneBehavior: 'home',
+          startAt: DateTime.utc(2026, 8, 1),
+        ),
       ];
 
   @override
   Future<List<MobileScheduledDose>> today(String accessToken) async {
     todayCalls += 1;
-    throw StateError('Today must not be requested without verified travel context');
+    return <MobileScheduledDose>[
+      MobileScheduledDose(
+        occurrenceId: 'occurrence-home',
+        regimenId: 'regimen-home',
+        profileId: 'profile-1',
+        profileName: 'Traveller',
+        medicationId: 'med-1',
+        medicationWording: 'Travel medicine',
+        scheduledAt: DateTime.utc(2026, 8, 14, 14, 30),
+        nominalLocal: '2026-08-14T20:00:00',
+        doseQuantity: 1,
+        doseUnit: 'tablet',
+        status: 'upcoming',
+        timezone: 'Asia/Kolkata',
+      ),
+    ];
   }
 
   @override
@@ -138,7 +170,8 @@ Widget _travelHome({required _TravelLocalApi api, required FakeSecureStore store
 }
 
 void main() {
-  test('travel-local regimen does not block other data and persists unavailable Today state',
+  test(
+      'travel-local regimen keeps unaffected Today data and persists unavailable-travel state',
       () async {
     final _TravelLocalApi api = _TravelLocalApi();
     final FakeSecureStore store = FakeSecureStore();
@@ -154,26 +187,28 @@ void main() {
 
     await controller.refresh();
 
-    expect(api.todayCalls, 0);
+    expect(api.todayCalls, 1);
     expect(controller.snapshot?.profiles.single.displayName, 'Traveller');
     expect(controller.snapshot?.medications.single.exactWording, 'Travel medicine');
     expect(controller.snapshot?.stockLots.single.quantity, 8);
-    expect(controller.snapshot?.today, isEmpty);
+    expect(controller.snapshot?.today.single.regimenId, 'regimen-home');
     expect(
       controller.snapshot?.todayUnavailableReason,
-      contains('requires a verified travel timezone'),
+      contains('require a verified travel timezone'),
     );
     expect(controller.message, isNull);
     expect(controller.snapshotPersisted, isTrue);
 
     final MobileSnapshot? cached = await MobileSnapshotCache(store).load(session);
+    expect(cached?.today.single.regimenId, 'regimen-home');
     expect(
       cached?.todayUnavailableReason,
-      contains('requires a verified travel timezone'),
+      contains('require a verified travel timezone'),
     );
   });
 
-  testWidgets('travel-local Today renders unavailable reason instead of an empty-dose claim',
+  testWidgets(
+      'travel-local Today renders unaffected doses plus the unavailable-travel reason',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1080, 3000);
     tester.view.devicePixelRatio = 1.0;
@@ -184,9 +219,9 @@ void main() {
     await tester.pumpWidget(_travelHome(api: api, store: FakeSecureStore()));
     await tester.pumpAndSettle();
 
-    expect(api.todayCalls, 0);
-    expect(find.textContaining('requires a verified travel timezone'), findsOneWidget);
-    expect(find.text('No scheduled doses were returned for today.'), findsNothing);
+    expect(api.todayCalls, 1);
+    expect(find.textContaining('require a verified travel timezone'), findsOneWidget);
+    expect(find.textContaining('2026-08-14 20:00 Asia/Kolkata'), findsOneWidget);
     expect(find.text('Traveller'), findsWidgets);
     expect(find.textContaining('8 tablet'), findsOneWidget);
   });

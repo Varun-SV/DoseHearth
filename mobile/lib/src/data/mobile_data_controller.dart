@@ -9,7 +9,7 @@ import 'mobile_cache.dart';
 import 'mobile_models.dart';
 
 const String _travelLocalTodayUnavailable =
-    'Today is unavailable because an active travel-local regimen requires a verified travel timezone. '
+    'Some travel-local doses are unavailable because they require a verified travel timezone. '
     'DoseHearth will not infer that timezone from the device clock.';
 
 class _SyncCandidate {
@@ -182,10 +182,10 @@ class MobileDataController extends ChangeNotifier {
     DoseHearthDataApi api,
     String token,
   ) async {
-    // Regimens are read before Today so travel-local rules can fail closed
-    // without making every other authorized collection unavailable. The repo's
-    // scheduling contract requires an explicitly verified travel zone; the
-    // mobile client must not guess one from a transient device clock setting.
+    // Regimens are read before Today so the client can label any unresolved
+    // travel-local schedules. The mobile Today endpoint deliberately omits only
+    // fixed travel-local occurrences that lack verified travel context; home
+    // and elapsed schedules remain visible for every authorized profile.
     final List<Object> base = await Future.wait<Object>(
       <Future<Object>>[
         _requestForSync<List<MobileProfile>>(api.profiles(token)),
@@ -199,9 +199,8 @@ class MobileDataController extends ChangeNotifier {
 
     final List<MobileRegimen> regimens = base[2] as List<MobileRegimen>;
     final bool travelContextRequired = _needsVerifiedTravelTimezone(regimens);
-    final List<MobileScheduledDose> today = travelContextRequired
-        ? const <MobileScheduledDose>[]
-        : await _requestForSync<List<MobileScheduledDose>>(api.today(token));
+    final List<MobileScheduledDose> today =
+        await _requestForSync<List<MobileScheduledDose>>(api.today(token));
 
     return _SyncCandidate(
       profiles: base[0] as List<MobileProfile>,
