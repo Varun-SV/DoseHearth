@@ -47,7 +47,30 @@ class SecureAuthSessionPersistence implements AuthSessionPersistence {
   Future<void> saveSession(AuthSession session) => _store.put(_sessionKey, session.encode());
 
   @override
-  Future<void> clearSession() => _store.delete(_sessionKey);
+  Future<void> clearSession() async {
+    Object? overwriteError;
+    try {
+      // Overwrite the bearer before deleting the key. If a secure-store
+      // backend can write but cannot delete, a later offline launch still sees
+      // a tombstone rather than a restorable authenticated session.
+      await _store.put(_sessionKey, '');
+    } on Object catch (error) {
+      overwriteError = error;
+    }
+
+    try {
+      await _store.delete(_sessionKey);
+      return;
+    } on Object catch (deleteError) {
+      if (overwriteError != null) {
+        // Neither invalidation path succeeded, so callers must treat secure
+        // session cleanup as failed and remain signed out in memory.
+        throw deleteError;
+      }
+      // The empty tombstone is already durable, so the bearer cannot be
+      // restored even though physical key deletion failed.
+    }
+  }
 }
 
 abstract interface class ProfileCachePruner {

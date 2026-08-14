@@ -242,7 +242,10 @@ class _SessionRouter extends StatelessWidget {
             secureStore: store,
             dataApiFactory: dataApiFactory,
             authorizationOffline: controller.offline,
-            onAuthorizationRejected: controller.refreshAuthorization,
+            // A data endpoint has already rejected this bearer. Fail closed
+            // immediately instead of relying on a second /auth/me request that
+            // could itself be unavailable.
+            onAuthorizationRejected: controller.logout,
           )
         : _NoProfileAccess(session: session);
     return Column(children: <Widget>[
