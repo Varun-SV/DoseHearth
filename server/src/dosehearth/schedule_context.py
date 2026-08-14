@@ -1,0 +1,143 @@
+"""Request-scoped schedule projection helpers for explicit travel context.
+
+The core scheduling service intentionally requires explicit travel context for
+``travel_local`` fixed regimens. Travel-zone changes are not inferred from a
+transient device clock setting. A verified travel zone is always bound to one
+explicit profile so a multi-profile request can never project several people
+through the same travel context accidentally.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from dosehearth.models import Regimen
+from dosehearth.services import (
+    ScheduledDose,
+    _events_by_occurrence,
+    _status_for,
+    occurrences_for_regimen,
+)
+
+
+def _project_regimens(
+    session: Session,
+    household_id: UUID,
+    regimens: list[Regimen],
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    travel_timezone: str | None = None,
+    now: datetime | None = None,
+) -> list[ScheduledDose]:
+    if not regimens:
+        return []
+
+    moment = now or datetime.now(UTC)
+    events_by_occurrence = _events_by_occurrence(session, household_id, regimens)
+    scheduled: list[ScheduledDose] = []
+    for regimen in regimens:
+        for occurrence in occurrences_for_regimen(
+            regimen,
+            window_start,
+            window_end,
+            travel_timezone=travel_timezone,
+        ):
+            event = events_by_occurrence.get(occurrence.occurrence_id)
+            scheduled.append(
+                ScheduledDose(
+                    occurrence=occurrence,
+                    regimen=regimen,
+                    profile=regimen.profile,
+                    medication=regimen.medication,
+                    status=_status_for(occurrence, event, moment),
+                    recorded_action=event.action if event else None,
+                    recorded_at=event.recorded_at if event else None,
+                )
+            )
+
+    scheduled.sort(key=lambda item: (item.occurrence.scheduled_at, item.profile.display_name))
+    return scheduled
+
+
+def build_schedule_with_travel_timezone(
+    session: Session,
+    household_id: UUID,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    travel_timezone: str,
+    profile_id: UUID,
+    now: datetime | None = None,
+) -> list[ScheduledDose]:
+    """Build one profile's schedule using its explicitly verified travel zone."""
+
+    regimens = list(
+        session.scalars(
+            select(Regimen).where(
+                Regimen.household_id == household_id,
+                Regimen.status == "active",
+                Regimen.profile_id == profile_id,
+            )
+        )
+    )
+    return _project_regimens(
+        session,
+        household_id,
+        regimens,
+        window_start,
+        window_end,
+        travel_timezone=travel_timezone,
+        now=now,
+    )
+
+
+def build_schedule_omitting_unresolved_travel_local(
+    session: Session,
+    household_id: UUID,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    profile_id: UUID | None = None,
+    profile_ids: set[UUID] | None = None,
+    now: datetime | None = None,
+) -> list[ScheduledDose]:
+    """Project schedules that do not require missing travel context.
+
+    This is used only by read-only surfaces that explicitly opt into a partial
+    Today projection. Fixed ``travel_local`` regimens are omitted because their
+    current wall-clock zone is unknown; home and elapsed schedules remain
+    visible, including schedules belonging to the same profile.
+    """
+
+    statement = select(Regimen).where(
+        Regimen.household_id == household_id,
+        Regimen.status == "active",
+    )
+    if profile_id is not None:
+        statement = statement.where(Regimen.profile_id == profile_id)
+    if profile_ids is not None:
+        if not profile_ids:
+            return []
+        statement = statement.where(Regimen.profile_id.in_(profile_ids))
+
+    regimens = [
+        regimen
+        for regimen in session.scalars(statement)
+        if not (
+            regimen.timezone_behavior == "travel_local"
+            and regimen.schedule_rule.get("kind") == "fixed"
+        )
+    ]
+    return _project_regimens(
+        session,
+        household_id,
+        regimens,
+        window_start,
+        window_end,
+        now=now,
+    )

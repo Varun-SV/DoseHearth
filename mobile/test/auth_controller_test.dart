@@ -8,6 +8,23 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'test_support.dart';
 
+class _FailingScopePruner implements ProfileCachePruner {
+  int clearCalls = 0;
+
+  @override
+  Future<void> clearAll() async {
+    clearCalls += 1;
+  }
+
+  @override
+  Future<void> retainProfiles(
+    Set<String> profileIds, {
+    required bool householdWide,
+  }) async {
+    throw StateError('secure cache pruning failed');
+  }
+}
+
 void main() {
   test('revoked persisted session fails closed and clears scoped cache', () async {
     final FakeSecureStore store = FakeSecureStore();
@@ -134,6 +151,44 @@ void main() {
     expect(store.values['cache.profile:profile-1:today'], 'keep');
     expect(store.values.containsKey('cache.profile:profile-2:today'), isFalse);
     expect(controller.session?.profileScope.profileIds, <String>['profile-1']);
+  });
+
+  test('scope-pruning failure signs out instead of restoring broader access', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
+    final AuthSession stored = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1', 'profile-2'],
+    );
+    await persistence.saveServerUrl(stored.serverUrl);
+    await persistence.saveSession(stored);
+    final _FailingScopePruner pruner = _FailingScopePruner();
+    final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
+      ..principal = const PrincipalSnapshot(
+        accountId: 'account-1',
+        householdId: 'household-1',
+        loginName: 'member',
+        displayName: 'Member',
+        role: 'caregiver',
+        passwordResetRequired: false,
+        profileScope: ProfileScope(
+          mode: ProfileScopeMode.delegated,
+          profileIds: <String>['profile-1'],
+        ),
+      );
+    final AuthController controller = AuthController(
+      persistence: persistence,
+      cachePruner: pruner,
+      apiFactory: (_) => api,
+    );
+
+    await controller.initialize();
+
+    expect(controller.phase, AuthPhase.signedOut);
+    expect(controller.session, isNull);
+    expect(store.values.containsKey('auth.session.v1'), isFalse);
+    expect(pruner.clearCalls, 1);
   });
 
   test('manager-issued password forces replacement before signed-in state', () async {

@@ -14,27 +14,6 @@ abstract final class AppPalette {
   static const Color canvas = Color(0xFFF8F7FB);
 }
 
-class DemoMember {
-  const DemoMember({
-    required this.initials,
-    required this.name,
-    required this.color,
-    this.isPet = false,
-  });
-
-  final String initials;
-  final String name;
-  final Color color;
-  final bool isPet;
-}
-
-const List<DemoMember> demoMembers = <DemoMember>[
-  DemoMember(initials: 'VS', name: 'Varun', color: AppPalette.violet),
-  DemoMember(initials: 'AM', name: 'Amma', color: Color(0xFFE37B3D)),
-  DemoMember(initials: 'AC', name: 'Achan', color: Color(0xFF2D9A7A)),
-  DemoMember(initials: 'MI', name: 'Milo', color: Color(0xFF3977BD), isPet: true),
-];
-
 class DoseHearthLogo extends StatelessWidget {
   const DoseHearthLogo({this.compact = false, super.key});
 
@@ -103,12 +82,7 @@ class SoftCard extends StatelessWidget {
         side: BorderSide(color: borderColor),
       ),
       clipBehavior: Clip.antiAlias,
-      child: onTap == null
-          ? content
-          : InkWell(
-              onTap: onTap,
-              child: content,
-            ),
+      child: onTap == null ? content : InkWell(onTap: onTap, child: content),
     );
   }
 }
@@ -141,70 +115,7 @@ class SectionHeader extends StatelessWidget {
           ),
         ),
         if (action != null)
-          TextButton(
-            onPressed: onAction,
-            child: Text(action!),
-          ),
-      ],
-    );
-  }
-}
-
-class MemberAvatar extends StatelessWidget {
-  const MemberAvatar({
-    required this.member,
-    this.selected = false,
-    this.radius = 24,
-    super.key,
-  });
-
-  final DemoMember member;
-  final bool selected;
-  final double radius;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.all(3),
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: selected ? AppPalette.violet : AppPalette.border,
-              width: selected ? 2 : 1,
-            ),
-          ),
-          child: CircleAvatar(
-            radius: radius,
-            backgroundColor: member.color,
-            child: Icon(
-              member.isPet ? Icons.pets_rounded : Icons.person_rounded,
-              color: Colors.white,
-              size: radius,
-            ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              member.name,
-              style: TextStyle(
-                color: selected ? AppPalette.violetDark : AppPalette.ink,
-                fontSize: 12,
-                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-              ),
-            ),
-            if (member.isPet) ...<Widget>[
-              const SizedBox(width: 3),
-              const Icon(Icons.pets_rounded, size: 11, color: AppPalette.violet),
-            ],
-          ],
-        ),
+          TextButton(onPressed: onAction, child: Text(action!)),
       ],
     );
   }
@@ -246,59 +157,6 @@ class StatusPill extends StatelessWidget {
               fontSize: 11,
               fontWeight: FontWeight.w800,
             ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class OfflinePrivacyBar extends StatelessWidget {
-  const OfflinePrivacyBar({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      key: const Key('preview-data-warning'),
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-      decoration: const BoxDecoration(
-        color: AppPalette.orangeSoft,
-        border: Border(top: BorderSide(color: AppPalette.orange)),
-      ),
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Icon(Icons.warning_amber_rounded, size: 17, color: AppPalette.orange),
-              SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  'PREVIEW DATA ONLY · Medication cards above are synthetic UI examples — not records from your DoseHearth server.',
-                  style: TextStyle(
-                    color: AppPalette.ink,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w900,
-                    height: 1.25,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          SizedBox(height: 5),
-          Row(
-            children: <Widget>[
-              Icon(Icons.lock_outline_rounded, size: 13, color: AppPalette.muted),
-              SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  'Real medication sync is not connected yet · Private · Pre-alpha',
-                  style: TextStyle(color: AppPalette.muted, fontSize: 9),
-                ),
-              ),
-            ],
           ),
         ],
       ),

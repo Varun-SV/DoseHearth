@@ -15,6 +15,10 @@ from dosehearth.domain.scheduling import (
     generate_fixed_occurrences,
     generate_interval_occurrences,
 )
+from dosehearth.schedule_context import (
+    build_schedule_omitting_unresolved_travel_local,
+    build_schedule_with_travel_timezone,
+)
 from dosehearth.schemas import (
     FixedScheduleRule,
     IntervalScheduleRule,
@@ -28,10 +32,6 @@ from dosehearth.services import ScheduledDose, ServiceError, build_schedule
 router = APIRouter(prefix="/api/v1/schedule", tags=["scheduling"])
 
 MAX_WINDOW = timedelta(days=62)
-
-# A preview is a pure function of the rule and window, so it stands in for the
-# not-yet-existing regimen id with a fixed value. Identical input then yields
-# identical occurrence ids, which lets a client diff two candidate schedules.
 PREVIEW_REGIMEN_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
@@ -54,12 +54,61 @@ def _to_response(item: ScheduledDose) -> ScheduledDoseResponse:
     )
 
 
+def _stored_schedule(
+    session: Session,
+    principal: CurrentPrincipal,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    profile_id: UUID | None,
+    profile_ids: set[UUID] | None,
+    travel_timezone: str | None,
+    omit_unresolved_travel_local: bool = False,
+    now: datetime | None = None,
+) -> list[ScheduledDose]:
+    if travel_timezone is None:
+        if omit_unresolved_travel_local:
+            return build_schedule_omitting_unresolved_travel_local(
+                session,
+                principal.household_id,
+                window_start,
+                window_end,
+                profile_id=profile_id,
+                profile_ids=profile_ids,
+                now=now,
+            )
+        return build_schedule(
+            session,
+            principal.household_id,
+            window_start,
+            window_end,
+            profile_id=profile_id,
+            profile_ids=profile_ids,
+            now=now,
+        )
+    if profile_id is None:
+        raise ServiceError(
+            "profile_id is required when travel_timezone is supplied",
+            status_code=422,
+        )
+    return build_schedule_with_travel_timezone(
+        session,
+        principal.household_id,
+        window_start,
+        window_end,
+        profile_id=profile_id,
+        travel_timezone=travel_timezone,
+        now=now,
+    )
+
+
 @router.get("", response_model=list[ScheduledDoseResponse])
 def get_schedule(
     principal: CurrentPrincipal,
     window_start: datetime = Query(...),
     window_end: datetime = Query(...),
     profile_id: UUID | None = None,
+    travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
     if window_end <= window_start:
@@ -72,13 +121,14 @@ def get_schedule(
             scope = None
         else:
             scope = accessible_profile_ids(session, principal)
-        scheduled = build_schedule(
+        scheduled = _stored_schedule(
             session,
-            principal.household_id,
+            principal,
             window_start,
             window_end,
             profile_id=profile_id,
             profile_ids=scope,
+            travel_timezone=travel_timezone,
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
@@ -99,7 +149,6 @@ def preview(
 
     rule = payload.schedule_rule
     if isinstance(rule, PrnScheduleRule):
-        # As-needed rules have no scheduled instants to preview.
         return []
 
     preview_id = PREVIEW_REGIMEN_ID
@@ -135,10 +184,21 @@ def preview(
 def get_today(
     principal: CurrentPrincipal,
     profile_id: UUID | None = None,
+    travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
+    omit_unresolved_travel_local: bool = False,
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
-    """The rolling day used by the dashboard: recent history plus what is still
-    ahead, so an overdue dose from this morning stays visible."""
+    """Return the rolling dashboard window.
+
+    ``travel_timezone`` must come from verified travel context and is valid only
+    for the explicitly selected ``profile_id``. A household-wide request cannot
+    safely apply one travel zone to several profiles.
+
+    Read-only clients may explicitly request ``omit_unresolved_travel_local``.
+    In that mode only fixed travel-local regimens lacking verified context are
+    omitted; home and elapsed schedules remain visible and no timezone is
+    inferred for the omitted regimens.
+    """
 
     now = datetime.now(UTC)
     try:
@@ -147,13 +207,15 @@ def get_today(
             scope = None
         else:
             scope = accessible_profile_ids(session, principal)
-        scheduled = build_schedule(
+        scheduled = _stored_schedule(
             session,
-            principal.household_id,
+            principal,
             now - timedelta(hours=12),
             now + timedelta(hours=24),
             profile_id=profile_id,
             profile_ids=scope,
+            travel_timezone=travel_timezone,
+            omit_unresolved_travel_local=omit_unresolved_travel_local,
             now=now,
         )
     except ServiceError as error:

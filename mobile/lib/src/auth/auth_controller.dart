@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'auth_api.dart';
@@ -26,13 +28,31 @@ class AuthController extends ChangeNotifier {
   bool _busy = false;
   bool _offline = false;
   bool _refreshing = false;
+  bool _localTransitionInProgress = false;
+  int _authorizationGeneration = 0;
+  Timer? _expiryTimer;
 
   AuthPhase get phase => _phase;
   AuthSession? get session => _session;
   String? get serverUrl => _serverUrl;
   String? get message => _message;
-  bool get busy => _busy;
+  bool get busy => _busy || _refreshing || _localTransitionInProgress;
   bool get offline => _offline;
+  int get authorizationGeneration => _authorizationGeneration;
+
+  bool isAuthorizationGenerationCurrent(int generation) {
+    final AuthSession? current = _session;
+    return generation == _authorizationGeneration &&
+        _phase == AuthPhase.signedIn &&
+        current != null &&
+        !current.isExpired;
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    super.dispose();
+  }
 
   Future<void> initialize() async {
     try {
@@ -58,10 +78,7 @@ class AuthController extends ChangeNotifier {
       return;
     }
 
-    // Keep the UI at the boot gate until the stored authorization has had one
-    // chance to revalidate. A network failure may still fall back to the last
-    // non-expired verified session, but a revoked online session never flashes
-    // a medication dashboard before the 401/403 is processed.
+    _scheduleExpiry(_session!);
     await refreshAuthorization();
   }
 
@@ -70,9 +87,7 @@ class AuthController extends ChangeNotifier {
     required String loginName,
     required String password,
   }) async {
-    if (_busy) {
-      return;
-    }
+    if (_busy || _refreshing || _localTransitionInProgress) return;
     _busy = true;
     _message = null;
     _offline = false;
@@ -86,13 +101,37 @@ class AuthController extends ChangeNotifier {
         password: password,
       );
 
-      // Account switches must never inherit another person's encrypted cache.
-      await _cachePruner.clearAll();
+      _beginAuthorizationTransition();
+      try {
+        // Account switches and partially completed prior logins must never
+        // inherit another authorization's encrypted data. Do not publish the
+        // new in-memory session until every durable local operation succeeds.
+        await _cachePruner.clearAll();
+        await _persistence.saveServerUrl(normalized);
+        await _persistence.saveSession(next);
+        await _pruneForScope(next.profileScope);
+      } on Object {
+        _session = null;
+        _offline = false;
+        _phase = AuthPhase.signedOut;
+        _message =
+            'Secure local storage could not complete sign-in. Sign in again after storage is available.';
+        try {
+          await _persistence.clearSession();
+        } on Object {
+          // The in-memory authorization remains absent even if cleanup fails.
+        }
+        try {
+          await _cachePruner.clearAll();
+        } on Object {
+          // No cached data is reachable without an installed session.
+        }
+        return;
+      }
+
       _session = next;
       _serverUrl = normalized;
-      await _persistence.saveServerUrl(normalized);
-      await _persistence.saveSession(next);
-      await _pruneForScope(next.profileScope);
+      _scheduleExpiry(next);
       _setPhaseForSession();
     } on FormatException catch (error) {
       _message = error.message;
@@ -114,9 +153,8 @@ class AuthController extends ChangeNotifier {
     required String newPassword,
   }) async {
     final AuthSession? current = _session;
-    if (current == null || _busy) {
-      return;
-    }
+    if (current == null || _busy || _refreshing || _localTransitionInProgress) return;
+    final int operationGeneration = _authorizationGeneration;
     _busy = true;
     _message = null;
     notifyListeners();
@@ -128,11 +166,19 @@ class AuthController extends ChangeNotifier {
         currentPassword: currentPassword,
         newPassword: newPassword,
       );
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       final PrincipalSnapshot principal = await api.me(current.accessToken);
-      await _applyPrincipal(principal);
+      if (!_operationIsCurrent(current, operationGeneration)) return;
+      final bool applied = await _applyPrincipal(
+        current,
+        operationGeneration,
+        principal,
+      );
+      if (!applied) return;
       _offline = false;
       _setPhaseForSession();
     } on AuthApiHttpException catch (error) {
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       if (error.statusCode == 401 ||
           error.statusCode == 403 && error.message.contains('membership')) {
         await _clearLocalSession(
@@ -142,6 +188,7 @@ class AuthController extends ChangeNotifier {
         _message = error.message;
       }
     } on AuthApiNetworkException catch (error) {
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       _message = 'Password change requires the server connection. ${error.message}';
     } finally {
       _busy = false;
@@ -151,9 +198,7 @@ class AuthController extends ChangeNotifier {
 
   Future<void> refreshAuthorization() async {
     final AuthSession? current = _session;
-    if (current == null || _refreshing) {
-      return;
-    }
+    if (current == null || _refreshing || _busy || _localTransitionInProgress) return;
     if (current.isExpired) {
       await _clearLocalSession(
         message: 'Your DoseHearth session expired. Sign in again.',
@@ -161,10 +206,13 @@ class AuthController extends ChangeNotifier {
       return;
     }
 
+    final int operationGeneration = _authorizationGeneration;
     _refreshing = true;
+    notifyListeners();
     try {
       final DoseHearthAuthApi api = _apiFactory(current.serverUrl);
       final PrincipalSnapshot principal = await api.me(current.accessToken);
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       if (principal.accountId != current.accountId ||
           principal.householdId != current.householdId) {
         await _clearLocalSession(
@@ -172,23 +220,27 @@ class AuthController extends ChangeNotifier {
         );
         return;
       }
-      await _applyPrincipal(principal);
+      final bool applied = await _applyPrincipal(
+        current,
+        operationGeneration,
+        principal,
+      );
+      if (!applied) return;
       _offline = false;
       _message = null;
       _setPhaseForSession();
     } on AuthApiHttpException catch (error) {
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       if (error.statusCode == 401 || error.statusCode == 403) {
         await _clearLocalSession(
           message: 'Your account access changed or this session was revoked. Sign in again.',
         );
         return;
       }
-      // A transient server error should not erase a still-valid offline session.
       _offline = true;
       _message = 'Server validation is temporarily unavailable.';
     } on AuthApiNetworkException {
-      // Offline-first: keep a non-expired, previously issued session locally.
-      // No new profile data may be fetched until the server validates again.
+      if (!_operationIsCurrent(current, operationGeneration)) return;
       _offline = true;
       _message = null;
     } finally {
@@ -201,25 +253,112 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    if (_busy || _localTransitionInProgress) return;
     final AuthSession? current = _session;
-    if (current != null) {
-      try {
-        await _apiFactory(current.serverUrl).logout(current.accessToken);
-      } on Object {
-        // Local logout must succeed even during an outage. The bearer token is
-        // deleted here and the server-side session expires naturally if the
-        // explicit revocation could not be delivered.
+    _busy = true;
+    try {
+      await _clearLocalSession();
+    } finally {
+      // Remote revocation must not depend on successful local secure-storage
+      // cleanup. The local UI boundary is already signed out at this point.
+      if (current != null) {
+        unawaited(_revokeRemoteSession(current));
       }
+      _busy = false;
+      notifyListeners();
     }
-    await _clearLocalSession();
   }
 
-  Future<void> _applyPrincipal(PrincipalSnapshot principal) async {
-    final AuthSession current = _session!;
+  Future<void> _revokeRemoteSession(AuthSession session) async {
+    try {
+      await _apiFactory(session.serverUrl)
+          .logout(session.accessToken)
+          .timeout(const Duration(seconds: 10));
+    } on Object {
+      // Local logout already succeeded. Server-side expiry is the fallback.
+    }
+  }
+
+  Future<bool> _applyPrincipal(
+    AuthSession current,
+    int operationGeneration,
+    PrincipalSnapshot principal,
+  ) async {
+    if (!_operationIsCurrent(current, operationGeneration)) return false;
     final AuthSession next = current.withPrincipal(principal);
-    await _pruneForScope(next.profileScope);
+    final bool authorizationChanged =
+        current.role != next.role ||
+        current.passwordResetRequired != next.passwordResetRequired ||
+        current.profileScope.mode != next.profileScope.mode ||
+        !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
+
+    if (!authorizationChanged) {
+      try {
+        await _persistence.saveSession(next);
+      } on Object {
+        await _failClosedAfterStorageFailure(
+          message: 'Secure session storage could not refresh your access. Sign in again.',
+        );
+        return false;
+      }
+
+      if (!_operationIsCurrent(current, operationGeneration)) {
+        try {
+          await _persistence.clearSession();
+        } on Object {
+          // The newer authorization transition owns fail-closed state.
+        }
+        return false;
+      }
+
+      _session = next;
+      _scheduleExpiry(next);
+      return true;
+    }
+
+    final int transitionGeneration = _beginAuthorizationTransition();
+    _session = null;
+    _phase = AuthPhase.booting;
+    notifyListeners();
+
+    _localTransitionInProgress = true;
+    notifyListeners();
+    try {
+      await _persistence.clearSession();
+      await _pruneForScope(next.profileScope);
+    } on Object {
+      await _failClosedAfterStorageFailure(
+        message: 'Secure local authorization data could not be updated. Sign in again.',
+      );
+      return false;
+    } finally {
+      _localTransitionInProgress = false;
+      notifyListeners();
+    }
+
+    if (_authorizationGeneration != transitionGeneration || _session != null) {
+      return false;
+    }
+
+    try {
+      await _persistence.saveSession(next);
+    } on Object {
+      await _failClosedAfterStorageFailure(
+        message: 'Secure session storage could not save the updated access. Sign in again.',
+      );
+      return false;
+    }
+    if (_authorizationGeneration != transitionGeneration || _session != null) {
+      try {
+        await _persistence.clearSession();
+      } on Object {
+        // A newer transition owns the fail-closed state.
+      }
+      return false;
+    }
     _session = next;
-    await _persistence.saveSession(next);
+    _scheduleExpiry(next);
+    return true;
   }
 
   Future<void> _pruneForScope(ProfileScope scope) {
@@ -229,14 +368,91 @@ class AuthController extends ChangeNotifier {
     );
   }
 
-  Future<void> _clearLocalSession({String? message}) async {
+  Future<void> _failClosedAfterStorageFailure({required String message}) async {
+    _beginAuthorizationTransition();
+    _localTransitionInProgress = true;
     _session = null;
     _offline = false;
     _phase = AuthPhase.signedOut;
     _message = message;
-    await _persistence.clearSession();
-    await _cachePruner.clearAll();
     notifyListeners();
+    try {
+      try {
+        await _persistence.clearSession();
+      } on Object {
+        // Keep the UI signed out even when secure storage is unavailable.
+      }
+      try {
+        await _cachePruner.clearAll();
+      } on Object {
+        // No cached medical data is reachable without a verified session.
+      }
+    } finally {
+      _localTransitionInProgress = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _clearLocalSession({String? message}) async {
+    _beginAuthorizationTransition();
+    _localTransitionInProgress = true;
+    _session = null;
+    _offline = false;
+    _phase = AuthPhase.signedOut;
+    _message = message;
+    notifyListeners();
+
+    bool cleanupFailed = false;
+    try {
+      try {
+        await _persistence.clearSession();
+      } on Object {
+        cleanupFailed = true;
+      }
+      try {
+        await _cachePruner.clearAll();
+      } on Object {
+        cleanupFailed = true;
+      }
+
+      if (cleanupFailed && message == null) {
+        _message =
+            'Signed out locally, but secure local cleanup could not complete. Remote session revocation is being attempted.';
+      }
+    } finally {
+      _localTransitionInProgress = false;
+      notifyListeners();
+    }
+  }
+
+  int _beginAuthorizationTransition() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    _authorizationGeneration += 1;
+    return _authorizationGeneration;
+  }
+
+  bool _operationIsCurrent(AuthSession session, int generation) {
+    return _session == session &&
+        _authorizationGeneration == generation &&
+        !session.isExpired;
+  }
+
+  void _scheduleExpiry(AuthSession session) {
+    _expiryTimer?.cancel();
+    final Duration delay = session.expiresAt.toUtc().difference(DateTime.now().toUtc());
+    if (delay <= Duration.zero) {
+      unawaited(_expireSession(session));
+      return;
+    }
+    _expiryTimer = Timer(delay, () => unawaited(_expireSession(session)));
+  }
+
+  Future<void> _expireSession(AuthSession expected) async {
+    if (_session != expected || !expected.isExpired) return;
+    await _clearLocalSession(
+      message: 'Your DoseHearth session expired. Sign in again.',
+    );
   }
 
   void _setPhaseForSession() {
