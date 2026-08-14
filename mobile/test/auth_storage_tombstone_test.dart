@@ -6,6 +6,14 @@ import 'test_support.dart';
 
 class _DeleteFailingSessionStore extends FakeSecureStore {
   @override
+  Future<void> put(String key, String value) async {
+    if (key == 'auth.session.v1' && value.trim().isEmpty) {
+      throw StateError('Android secure store rejects blank values');
+    }
+    await super.put(key, value);
+  }
+
+  @override
   Future<void> delete(String key) async {
     if (key == 'auth.session.v1') {
       throw StateError('secure-store delete failed');
@@ -15,7 +23,7 @@ class _DeleteFailingSessionStore extends FakeSecureStore {
 }
 
 void main() {
-  test('session clear tombstones bearer when physical deletion fails', () async {
+  test('session clear uses a non-empty tombstone when physical deletion fails', () async {
     final _DeleteFailingSessionStore store = _DeleteFailingSessionStore();
     final SecureAuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
     final AuthSession session = sessionFor();
@@ -23,7 +31,10 @@ void main() {
 
     await persistence.clearSession();
 
-    expect(store.values['auth.session.v1'], '');
+    final String? tombstone = store.values['auth.session.v1'];
+    expect(tombstone, isNotNull);
+    expect(tombstone, isNotEmpty);
+    expect(tombstone, isNot(session.encode()));
     expect(await persistence.loadSession(), isNull);
   });
 }

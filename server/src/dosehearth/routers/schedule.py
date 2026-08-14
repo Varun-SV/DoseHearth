@@ -15,6 +15,7 @@ from dosehearth.domain.scheduling import (
     generate_fixed_occurrences,
     generate_interval_occurrences,
 )
+from dosehearth.schedule_context import build_schedule_with_travel_timezone
 from dosehearth.schemas import (
     FixedScheduleRule,
     IntervalScheduleRule,
@@ -54,12 +55,46 @@ def _to_response(item: ScheduledDose) -> ScheduledDoseResponse:
     )
 
 
+def _stored_schedule(
+    session: Session,
+    principal: CurrentPrincipal,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    profile_id: UUID | None,
+    profile_ids: set[UUID] | None,
+    travel_timezone: str | None,
+    now: datetime | None = None,
+) -> list[ScheduledDose]:
+    if travel_timezone is None:
+        return build_schedule(
+            session,
+            principal.household_id,
+            window_start,
+            window_end,
+            profile_id=profile_id,
+            profile_ids=profile_ids,
+            now=now,
+        )
+    return build_schedule_with_travel_timezone(
+        session,
+        principal.household_id,
+        window_start,
+        window_end,
+        profile_id=profile_id,
+        profile_ids=profile_ids,
+        travel_timezone=travel_timezone,
+        now=now,
+    )
+
+
 @router.get("", response_model=list[ScheduledDoseResponse])
 def get_schedule(
     principal: CurrentPrincipal,
     window_start: datetime = Query(...),
     window_end: datetime = Query(...),
     profile_id: UUID | None = None,
+    travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
     if window_end <= window_start:
@@ -72,13 +107,14 @@ def get_schedule(
             scope = None
         else:
             scope = accessible_profile_ids(session, principal)
-        scheduled = build_schedule(
+        scheduled = _stored_schedule(
             session,
-            principal.household_id,
+            principal,
             window_start,
             window_end,
             profile_id=profile_id,
             profile_ids=scope,
+            travel_timezone=travel_timezone,
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
@@ -135,10 +171,15 @@ def preview(
 def get_today(
     principal: CurrentPrincipal,
     profile_id: UUID | None = None,
+    travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
     """The rolling day used by the dashboard: recent history plus what is still
-    ahead, so an overdue dose from this morning stays visible."""
+    ahead, so an overdue dose from this morning stays visible.
+
+    ``travel_timezone`` must come from verified travel context. It is never
+    inferred from a transient server or device timezone setting.
+    """
 
     now = datetime.now(UTC)
     try:
@@ -147,13 +188,14 @@ def get_today(
             scope = None
         else:
             scope = accessible_profile_ids(session, principal)
-        scheduled = build_schedule(
+        scheduled = _stored_schedule(
             session,
-            principal.household_id,
+            principal,
             now - timedelta(hours=12),
             now + timedelta(hours=24),
             profile_id=profile_id,
             profile_ids=scope,
+            travel_timezone=travel_timezone,
             now=now,
         )
     except ServiceError as error:

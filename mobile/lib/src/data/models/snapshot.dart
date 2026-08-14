@@ -15,6 +15,7 @@ class MobileSnapshot {
     required this.today,
     required this.doseHistory,
     required this.stockLots,
+    this.todayUnavailableReason,
   });
 
   factory MobileSnapshot.fromJson(Map<String, Object?> json) => MobileSnapshot(
@@ -26,6 +27,7 @@ class MobileSnapshot {
         today: objectList(json['today']).map(MobileScheduledDose.fromJson).toList(growable: false),
         doseHistory: objectList(json['dose_history']).map(MobileDoseRecord.fromJson).toList(growable: false),
         stockLots: objectList(json['stock_lots']).map(MobileStockLot.fromJson).toList(growable: false),
+        todayUnavailableReason: json['today_unavailable_reason']?.toString(),
       );
 
   final String householdId;
@@ -36,6 +38,7 @@ class MobileSnapshot {
   final List<MobileScheduledDose> today;
   final List<MobileDoseRecord> doseHistory;
   final List<MobileStockLot> stockLots;
+  final String? todayUnavailableReason;
 
   MobileSnapshot forProfile(String profileId) => forProfiles(<String>{profileId});
 
@@ -70,6 +73,7 @@ class MobileSnapshot {
       stockLots: stockLots
           .where((MobileStockLot item) => medicationIds.contains(item.medicationId))
           .toList(growable: false),
+      todayUnavailableReason: todayUnavailableReason,
     );
   }
 
@@ -82,6 +86,8 @@ class MobileSnapshot {
         'today': today.map((MobileScheduledDose item) => item.toJson()).toList(growable: false),
         'dose_history': doseHistory.map((MobileDoseRecord item) => item.toJson()).toList(growable: false),
         'stock_lots': stockLots.map((MobileStockLot item) => item.toJson()).toList(growable: false),
+        if (todayUnavailableReason != null)
+          'today_unavailable_reason': todayUnavailableReason,
       };
 
   String encode() => jsonEncode(toJson());

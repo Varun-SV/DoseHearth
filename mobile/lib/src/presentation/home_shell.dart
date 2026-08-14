@@ -106,7 +106,12 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                   data.today.length +
                   data.doseHistory.length +
                   data.stockLots.length;
-          final bool cached = _controller.usingCachedData || widget.authorizationOffline;
+          final bool showingCached = _controller.usingCachedData;
+          final bool offline = widget.authorizationOffline;
+          final bool persisted = _controller.snapshotPersisted;
+          final bool encryptedOffline =
+              data != null && (showingCached || (offline && persisted));
+          final bool inMemoryOnlyOffline = data != null && offline && !persisted;
           final Map<String, MobileProfile> profilesById = <String, MobileProfile>{
             for (final MobileProfile profile in data?.profiles ?? const <MobileProfile>[])
               profile.id: profile,
@@ -170,9 +175,13 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                             Text(
                               data == null
                                   ? 'No previous server snapshot is available for this verified scope.'
-                                  : cached
+                                  : showingCached
                                       ? 'Showing the last successful encrypted snapshot.'
-                                      : 'The signed-in view is populated from the household server.',
+                                      : offline && persisted
+                                          ? 'Offline · showing the last server data loaded in this session; this generation is stored encrypted.'
+                                          : offline
+                                              ? 'Offline · showing live data from this session; this generation was not saved to the encrypted cache.'
+                                              : 'The signed-in view is populated from the household server.',
                               textAlign: TextAlign.center,
                               style: const TextStyle(color: AppPalette.muted),
                             ),
@@ -197,7 +206,8 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                       const SizedBox(height: 20),
                       _RecordSection(
                         title: 'Today',
-                        emptyMessage: 'No scheduled doses were returned for today.',
+                        emptyMessage: data?.todayUnavailableReason ??
+                            'No scheduled doses were returned for today.',
                         children: <Widget>[
                           for (final MobileScheduledDose dose
                               in data?.today ?? const <MobileScheduledDose>[])
@@ -264,7 +274,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
               padding: const EdgeInsets.all(8),
               color: initialLoading
                   ? AppPalette.violetSoft
-                  : cached
+                  : encryptedOffline || inMemoryOnlyOffline
                       ? AppPalette.orangeSoft
                       : AppPalette.greenSoft,
               child: Text(
@@ -272,9 +282,13 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                     ? 'Loading verified server data'
                     : data == null
                         ? 'No synthetic fallback'
-                        : cached
+                        : showingCached
                             ? 'Encrypted offline cache'
-                            : 'Live server-backed data',
+                            : offline && persisted
+                                ? 'Offline · encrypted last server sync'
+                                : offline
+                                    ? 'Offline · in-memory live data (not cached)'
+                                    : 'Live server-backed data',
                 textAlign: TextAlign.center,
               ),
             ),

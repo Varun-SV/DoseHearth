@@ -18,6 +18,7 @@ class SecureAuthSessionPersistence implements AuthSessionPersistence {
 
   static const String _serverUrlKey = 'auth.server_url.v1';
   static const String _sessionKey = 'auth.session.v1';
+  static const String _clearedSessionMarker = 'dosehearth.session.invalidated.v1';
 
   final SecureKeyValueStore _store;
 
@@ -30,7 +31,7 @@ class SecureAuthSessionPersistence implements AuthSessionPersistence {
   @override
   Future<AuthSession?> loadSession() async {
     final String? encoded = await _store.get(_sessionKey);
-    if (encoded == null || encoded.isEmpty) {
+    if (encoded == null || encoded.isEmpty || encoded == _clearedSessionMarker) {
       return null;
     }
     try {
@@ -50,10 +51,10 @@ class SecureAuthSessionPersistence implements AuthSessionPersistence {
   Future<void> clearSession() async {
     Object? overwriteError;
     try {
-      // Overwrite the bearer before deleting the key. If a secure-store
-      // backend can write but cannot delete, a later offline launch still sees
-      // a tombstone rather than a restorable authenticated session.
-      await _store.put(_sessionKey, '');
+      // Overwrite the bearer before deleting the key. The Android secure-store
+      // bridge rejects blank strings, so the tombstone must be a non-empty
+      // value that loadSession recognizes as explicitly unauthenticated.
+      await _store.put(_sessionKey, _clearedSessionMarker);
     } on Object catch (error) {
       overwriteError = error;
     }
@@ -67,8 +68,8 @@ class SecureAuthSessionPersistence implements AuthSessionPersistence {
         // session cleanup as failed and remain signed out in memory.
         throw deleteError;
       }
-      // The empty tombstone is already durable, so the bearer cannot be
-      // restored even though physical key deletion failed.
+      // The non-empty invalid-session marker is already durable, so the bearer
+      // cannot be restored even though physical key deletion failed.
     }
   }
 }
