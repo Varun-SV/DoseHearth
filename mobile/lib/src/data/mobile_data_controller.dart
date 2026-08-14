@@ -17,10 +17,12 @@ class MobileDataController extends ChangeNotifier {
     required bool authorizationOffline,
     required bool Function(int generation) authorizationIsCurrent,
     this.onAuthorizationRejected,
+    Duration requestTimeout = const Duration(seconds: 15),
   })  : _cache = cache,
         _apiFactory = apiFactory,
         _authorizationOffline = authorizationOffline,
-        _authorizationIsCurrent = authorizationIsCurrent;
+        _authorizationIsCurrent = authorizationIsCurrent,
+        _requestTimeout = requestTimeout;
 
   final AuthSession session;
   final int authorizationGeneration;
@@ -28,6 +30,7 @@ class MobileDataController extends ChangeNotifier {
   final DoseHearthDataApiFactory _apiFactory;
   final bool Function(int generation) _authorizationIsCurrent;
   final Future<void> Function()? onAuthorizationRejected;
+  final Duration _requestTimeout;
 
   bool _authorizationOffline;
   bool _disposed = false;
@@ -56,6 +59,14 @@ class MobileDataController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     super.dispose();
+  }
+
+  Future<T> _bounded<T>(Future<T> operation) async {
+    try {
+      return await operation.timeout(_requestTimeout);
+    } on TimeoutException {
+      throw const AuthApiNetworkException('DoseHearth server request timed out.');
+    }
   }
 
   Future<void> initialize() async {
@@ -93,14 +104,17 @@ class MobileDataController extends ChangeNotifier {
     try {
       final DoseHearthDataApi api = _apiFactory(session.serverUrl);
       final String token = session.accessToken;
-      final List<Object> core = await Future.wait<Object>(<Future<Object>>[
-        api.profiles(token),
-        api.medications(token),
-        api.regimens(token),
-        api.today(token),
-        api.doseHistory(token),
-        api.stockLots(token),
-      ]);
+      final List<Object> core = await Future.wait<Object>(
+        <Future<Object>>[
+          _bounded<List<MobileProfile>>(api.profiles(token)),
+          _bounded<List<MobileMedication>>(api.medications(token)),
+          _bounded<List<MobileRegimen>>(api.regimens(token)),
+          _bounded<List<MobileScheduledDose>>(api.today(token)),
+          _bounded<List<MobileDoseRecord>>(api.doseHistory(token)),
+          _bounded<List<MobileStockLot>>(api.stockLots(token)),
+        ],
+        eagerError: true,
+      );
 
       if (!_valid) return;
 
@@ -151,11 +165,27 @@ class MobileDataController extends ChangeNotifier {
       if (error.statusCode == 401 || error.statusCode == 403) {
         _snapshot = null;
         _usingCachedData = false;
-        await _cache.clear(session);
-        if (!_valid) return;
         _message = 'Your server authorization changed. Revalidating access…';
+
+        // Authorization revalidation is the security boundary. Start it before
+        // touching the encrypted cache so a storage failure can never suppress
+        // invalidation of a server-rejected session.
         final Future<void> Function()? callback = onAuthorizationRejected;
-        if (callback != null) unawaited(callback());
+        if (callback != null) {
+          try {
+            await callback();
+          } on Object {
+            // The auth controller owns fail-closed state. Cache cleanup below
+            // remains best effort and must not restore this snapshot.
+          }
+        }
+
+        try {
+          await _cache.clear(session);
+        } on Object {
+          // Best effort only. Authorization transition is independent of local
+          // cache deletion and has already been started above.
+        }
       } else {
         _usingCachedData = _snapshot != null;
         _message = 'Server data sync failed: ${error.message}';

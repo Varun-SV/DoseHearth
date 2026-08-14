@@ -117,4 +117,31 @@ void main() {
     expect(loaded?.medications.single.exactWording, 'authoritative copy');
     expect(loaded?.stockLots.single.quantity, 12);
   });
+
+  test('unreadable authoritative household row blocks stale fallback', () async {
+    final _ThrowingReadStore store = _ThrowingReadStore();
+    final MobileSnapshotCache cache = MobileSnapshotCache(store);
+    const String householdKey = 'cache.profile:__household__:mobile-snapshot.v1';
+    const String staleKey = 'cache.profile:profile-2:mobile-snapshot.v1';
+    store.values[householdKey] = 'encrypted-household-row';
+    store.failingKey = householdKey;
+    store.values[staleKey] = _snapshot(
+      syncedAt: DateTime.utc(2026, 8, 13, 18),
+      profileId: 'profile-2',
+      wording: 'stale copy',
+      quantity: 4,
+    ).encode();
+
+    final MobileSnapshot? loaded = await cache.load(
+      sessionFor(
+        role: 'manager',
+        mode: ProfileScopeMode.household,
+        profileIds: const <String>[],
+      ),
+    );
+
+    expect(loaded, isNull);
+    expect(store.values.containsKey(householdKey), isTrue);
+    expect(store.values.containsKey(staleKey), isTrue);
+  });
 }

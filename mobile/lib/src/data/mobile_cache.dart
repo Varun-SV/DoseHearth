@@ -2,6 +2,21 @@ import '../auth/auth_models.dart';
 import '../platform/secure_local_store.dart';
 import 'mobile_models.dart';
 
+class _SnapshotRead {
+  const _SnapshotRead.absent()
+      : present = false,
+        snapshot = null;
+
+  const _SnapshotRead.invalid()
+      : present = true,
+        snapshot = null;
+
+  const _SnapshotRead.valid(this.snapshot) : present = true;
+
+  final bool present;
+  final MobileSnapshot? snapshot;
+}
+
 class MobileSnapshotCache {
   MobileSnapshotCache(this._store);
 
@@ -17,8 +32,18 @@ class MobileSnapshotCache {
       // Once a whole-household snapshot exists it is authoritative. Per-profile
       // rows may be leftovers from an interrupted cleanup and must never be
       // merged back into a newer household view.
-      final MobileSnapshot? household = await _loadKey(_householdKey, session);
-      if (household != null) return household;
+      final _SnapshotRead household = await _readKey(
+        _householdKey,
+        session,
+        deleteInvalid: false,
+      );
+      if (household.snapshot != null) return household.snapshot;
+      if (household.present) {
+        // A present but unreadable/invalid authoritative row is a fail-closed
+        // barrier. Do not delete it and then resurrect stale legacy rows on a
+        // later offline launch; the next live sync will overwrite it.
+        return null;
+      }
     }
 
     final List<String> keys;
@@ -41,29 +66,51 @@ class MobileSnapshotCache {
     final List<MobileSnapshot> snapshots = <MobileSnapshot>[];
     for (final String key in keys) {
       if (!key.endsWith(_suffix)) continue;
-      final MobileSnapshot? snapshot = await _loadKey(key, session);
-      if (snapshot != null) snapshots.add(snapshot);
+      final _SnapshotRead read = await _readKey(key, session);
+      if (read.snapshot != null) snapshots.add(read.snapshot!);
     }
     if (snapshots.isEmpty) return null;
     return MobileSnapshot.merge(snapshots);
   }
 
-  Future<MobileSnapshot?> _loadKey(String key, AuthSession session) async {
+  Future<_SnapshotRead> _readKey(
+    String key,
+    AuthSession session, {
+    bool deleteInvalid = true,
+  }) async {
+    final String? encoded;
     try {
-      final String? encoded = await _store.get(key);
-      if (encoded == null || encoded.isEmpty) return null;
-      final MobileSnapshot snapshot = MobileSnapshot.decode(encoded);
-      if (snapshot.householdId == session.householdId) return snapshot;
+      encoded = await _store.get(key);
     } on Object {
-      // Treat secure-store decryption failures and malformed JSON identically:
-      // discard the unreadable cache row and continue toward a live refresh.
+      if (deleteInvalid) await _deleteBestEffort(key);
+      return const _SnapshotRead.invalid();
     }
+
+    if (encoded == null) return const _SnapshotRead.absent();
+    if (encoded.isEmpty) {
+      if (deleteInvalid) await _deleteBestEffort(key);
+      return const _SnapshotRead.invalid();
+    }
+
+    try {
+      final MobileSnapshot snapshot = MobileSnapshot.decode(encoded);
+      if (snapshot.householdId == session.householdId) {
+        return _SnapshotRead.valid(snapshot);
+      }
+    } on Object {
+      // Malformed/decryption-invalid cache material is handled below.
+    }
+
+    if (deleteInvalid) await _deleteBestEffort(key);
+    return const _SnapshotRead.invalid();
+  }
+
+  Future<void> _deleteBestEffort(String key) async {
     try {
       await _store.delete(key);
     } on Object {
-      // Cache cleanup is best effort. The invalid row is never returned.
+      // Cache cleanup is best effort. Invalid data is never returned.
     }
-    return null;
   }
 
   Future<void> clear(AuthSession session) async {

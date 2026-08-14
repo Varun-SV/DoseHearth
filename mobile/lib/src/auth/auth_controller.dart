@@ -234,11 +234,13 @@ class AuthController extends ChangeNotifier {
     try {
       await _clearLocalSession();
     } finally {
+      // Remote revocation must not depend on successful local secure-storage
+      // cleanup. The local UI boundary is already signed out at this point.
+      if (current != null) {
+        unawaited(_revokeRemoteSession(current));
+      }
       _busy = false;
       notifyListeners();
-    }
-    if (current != null) {
-      unawaited(_revokeRemoteSession(current));
     }
   }
 
@@ -348,8 +350,24 @@ class AuthController extends ChangeNotifier {
     _phase = AuthPhase.signedOut;
     _message = message;
     notifyListeners();
-    await _persistence.clearSession();
-    await _cachePruner.clearAll();
+
+    bool cleanupFailed = false;
+    try {
+      await _persistence.clearSession();
+    } on Object {
+      cleanupFailed = true;
+    }
+    try {
+      await _cachePruner.clearAll();
+    } on Object {
+      cleanupFailed = true;
+    }
+
+    if (cleanupFailed && message == null) {
+      _message =
+          'Signed out locally, but secure local cleanup could not complete. Remote session revocation is being attempted.';
+      notifyListeners();
+    }
   }
 
   int _beginAuthorizationTransition() {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -16,12 +17,17 @@ abstract interface class DoseHearthDataApi {
 typedef DoseHearthDataApiFactory = DoseHearthDataApi Function(String serverUrl);
 
 class IoDoseHearthDataApi implements DoseHearthDataApi {
-  IoDoseHearthDataApi(String serverUrl, {HttpClient? httpClient})
-      : _serverUrl = normalizeDoseHearthServerUrl(serverUrl),
-        _httpClient = httpClient;
+  IoDoseHearthDataApi(
+    String serverUrl, {
+    HttpClient? httpClient,
+    Duration requestTimeout = const Duration(seconds: 15),
+  })  : _serverUrl = normalizeDoseHearthServerUrl(serverUrl),
+        _httpClient = httpClient,
+        _requestTimeout = requestTimeout;
 
   final String _serverUrl;
   final HttpClient? _httpClient;
+  final Duration _requestTimeout;
 
   @override
   Future<List<MobileProfile>> profiles(String accessToken) async =>
@@ -66,21 +72,35 @@ class IoDoseHearthDataApi implements DoseHearthDataApi {
     final bool ownsClient = _httpClient == null;
     final HttpClient client = _httpClient ?? HttpClient();
     try {
-      final HttpClientRequest request = await client.getUrl(Uri.parse('$_serverUrl$path'));
-      request.headers.set(HttpHeaders.acceptHeader, ContentType.json.mimeType);
-      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $accessToken');
-      final HttpClientResponse response = await request.close();
-      final String body = await utf8.decoder.bind(response).join();
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw AuthApiHttpException(response.statusCode, _errorMessage(body, response.statusCode));
-      }
-      try {
-        return jsonDecode(body);
-      } on FormatException {
-        throw const AuthApiNetworkException('DoseHearth returned invalid JSON.');
-      }
+      final Future<Object?> operation = () async {
+        final HttpClientRequest request = await client.getUrl(Uri.parse('$_serverUrl$path'));
+        request.headers.set(HttpHeaders.acceptHeader, ContentType.json.mimeType);
+        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $accessToken');
+        final HttpClientResponse response = await request.close();
+        final String body = await utf8.decoder.bind(response).join();
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw AuthApiHttpException(response.statusCode, _errorMessage(body, response.statusCode));
+        }
+        try {
+          return jsonDecode(body);
+        } on FormatException {
+          throw const AuthApiNetworkException('DoseHearth returned invalid JSON.');
+        }
+      }();
+
+      return await operation.timeout(
+        _requestTimeout,
+        onTimeout: () {
+          if (ownsClient) client.close(force: true);
+          throw const AuthApiNetworkException('DoseHearth server request timed out.');
+        },
+      );
     } on AuthApiHttpException {
       rethrow;
+    } on AuthApiNetworkException {
+      rethrow;
+    } on TimeoutException {
+      throw const AuthApiNetworkException('DoseHearth server request timed out.');
     } on HandshakeException catch (error) {
       throw AuthApiNetworkException('TLS verification failed: ${error.message}');
     } on SocketException catch (error) {
