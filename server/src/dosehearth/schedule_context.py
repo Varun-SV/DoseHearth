@@ -2,9 +2,9 @@
 
 The core scheduling service intentionally requires explicit travel context for
 ``travel_local`` fixed regimens. Travel-zone changes are not inferred from a
-transient device clock setting. This helper mirrors the normal stored-regimen
-projection while threading a caller-supplied, verified IANA zone through the
-pure occurrence generator.
+transient device clock setting. A verified travel zone is always bound to one
+explicit profile so a multi-profile request can never project several people
+through the same travel context accidentally.
 """
 
 from __future__ import annotations
@@ -31,23 +31,17 @@ def build_schedule_with_travel_timezone(
     window_end: datetime,
     *,
     travel_timezone: str,
-    profile_id: UUID | None = None,
-    profile_ids: set[UUID] | None = None,
+    profile_id: UUID,
     now: datetime | None = None,
 ) -> list[ScheduledDose]:
-    """Build a schedule using an explicitly verified current travel zone."""
+    """Build one profile's schedule using its explicitly verified travel zone."""
 
     moment = now or datetime.now(UTC)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
         Regimen.status == "active",
+        Regimen.profile_id == profile_id,
     )
-    if profile_id is not None:
-        statement = statement.where(Regimen.profile_id == profile_id)
-    if profile_ids is not None:
-        if not profile_ids:
-            return []
-        statement = statement.where(Regimen.profile_id.in_(profile_ids))
 
     regimens = list(session.scalars(statement))
     if not regimens:

@@ -29,10 +29,6 @@ from dosehearth.services import ScheduledDose, ServiceError, build_schedule
 router = APIRouter(prefix="/api/v1/schedule", tags=["scheduling"])
 
 MAX_WINDOW = timedelta(days=62)
-
-# A preview is a pure function of the rule and window, so it stands in for the
-# not-yet-existing regimen id with a fixed value. Identical input then yields
-# identical occurrence ids, which lets a client diff two candidate schedules.
 PREVIEW_REGIMEN_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
@@ -76,13 +72,17 @@ def _stored_schedule(
             profile_ids=profile_ids,
             now=now,
         )
+    if profile_id is None:
+        raise ServiceError(
+            "profile_id is required when travel_timezone is supplied",
+            status_code=422,
+        )
     return build_schedule_with_travel_timezone(
         session,
         principal.household_id,
         window_start,
         window_end,
         profile_id=profile_id,
-        profile_ids=profile_ids,
         travel_timezone=travel_timezone,
         now=now,
     )
@@ -135,7 +135,6 @@ def preview(
 
     rule = payload.schedule_rule
     if isinstance(rule, PrnScheduleRule):
-        # As-needed rules have no scheduled instants to preview.
         return []
 
     preview_id = PREVIEW_REGIMEN_ID
@@ -174,11 +173,11 @@ def get_today(
     travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
-    """The rolling day used by the dashboard: recent history plus what is still
-    ahead, so an overdue dose from this morning stays visible.
+    """Return the rolling dashboard window.
 
-    ``travel_timezone`` must come from verified travel context. It is never
-    inferred from a transient server or device timezone setting.
+    ``travel_timezone`` must come from verified travel context and is valid only
+    for the explicitly selected ``profile_id``. A household-wide request cannot
+    safely apply one travel zone to several profiles.
     """
 
     now = datetime.now(UTC)

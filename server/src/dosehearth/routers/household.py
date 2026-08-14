@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_medication_ids, accessible_profile_ids
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import AuditEvent, Medication, Profile
+from dosehearth.models import AuditEvent, DoseEvent, Medication, Profile, Regimen, StockLot
 from dosehearth.schemas import (
     MedicationCreate,
     MedicationResponse,
@@ -23,23 +24,72 @@ from dosehearth.services import record_audit
 router = APIRouter(prefix="/api/v1", tags=["household"])
 
 
+def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> int:
+    """Return an opaque mutation token for only the caller-visible mobile data."""
+
+    profile_scope = accessible_profile_ids(session, principal)
+    if profile_scope is None:
+        count = session.scalar(
+            select(func.count(AuditEvent.id)).where(
+                AuditEvent.household_id == principal.household_id
+            )
+        )
+        scope_label = "household"
+    else:
+        medication_scope = accessible_medication_ids(session, principal) or set()
+        regimen_ids = select(Regimen.id).where(
+            Regimen.household_id == principal.household_id,
+            Regimen.profile_id.in_(profile_scope),
+        )
+        dose_ids = select(DoseEvent.id).where(
+            DoseEvent.household_id == principal.household_id,
+            DoseEvent.profile_id.in_(profile_scope),
+        )
+        stock_lot_ids = select(StockLot.id).where(
+            StockLot.household_id == principal.household_id,
+            StockLot.medication_id.in_(medication_scope),
+        )
+        visible_target = or_(
+            and_(AuditEvent.target_type == "profile", AuditEvent.target_id.in_(profile_scope)),
+            and_(AuditEvent.target_type == "regimen", AuditEvent.target_id.in_(regimen_ids)),
+            and_(AuditEvent.target_type == "dose_event", AuditEvent.target_id.in_(dose_ids)),
+            and_(
+                AuditEvent.target_type == "medication",
+                AuditEvent.target_id.in_(medication_scope),
+            ),
+            and_(
+                AuditEvent.target_type == "stock_lot",
+                AuditEvent.target_id.in_(stock_lot_ids),
+            ),
+        )
+        count = session.scalar(
+            select(func.count(AuditEvent.id)).where(
+                AuditEvent.household_id == principal.household_id,
+                visible_target,
+            )
+        )
+        scope_label = ",".join(sorted(str(profile_id) for profile_id in profile_scope))
+
+    # Do not expose the audit-row count itself. The client only needs an opaque
+    # equality token before and after its correlated reads.
+    payload = f"{scope_label}|{int(count or 0)}".encode()
+    digest = hashlib.sha256(payload).digest()
+    return int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF
+
+
 @router.get("/mobile/data-revision")
 def mobile_data_revision(
     principal: CurrentPrincipal,
     session: Session = Depends(get_db),
 ) -> dict[str, int]:
-    """Return a household mutation revision for coherent mobile fan-out reads.
+    """Return an opaque caller-scoped revision for coherent mobile fan-out reads.
 
-    Household medical mutations append an audit event in the same transaction.
-    Mobile reads this value before and after its correlated read requests and
-    retries if it changed, so a mixed pre/post-mutation snapshot is never
-    published as one successful sync.
+    The token changes when a mutation visible to this principal commits, or
+    when the principal's authorized profile scope itself changes. Activity in
+    unrelated household profiles is deliberately excluded for scoped users.
     """
 
-    revision = session.scalar(
-        select(func.count(AuditEvent.id)).where(AuditEvent.household_id == principal.household_id)
-    )
-    return {"revision": int(revision or 0)}
+    return {"revision": _scoped_mobile_revision(session, principal)}
 
 
 @router.get("/profiles", response_model=list[ProfileResponse])

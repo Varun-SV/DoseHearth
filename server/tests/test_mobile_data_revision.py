@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 
-def test_mobile_data_revision_advances_after_household_mutation(
+def test_mobile_data_revision_changes_after_household_mutation(
     client: TestClient,
     manager: dict[str, str],
 ) -> None:
@@ -23,4 +23,4 @@ def test_mobile_data_revision_advances_after_household_mutation(
 
     after = client.get("/api/v1/mobile/data-revision", headers=manager)
     assert after.status_code == 200, after.text
-    assert after.json()["revision"] > before.json()["revision"]
+    assert after.json()["revision"] != before.json()["revision"]
