@@ -37,6 +37,7 @@ class MobileDataController extends ChangeNotifier {
   bool _loading = true;
   bool _syncing = false;
   bool _usingCachedData = false;
+  bool _handlingAuthorizationRejection = false;
   String? _message;
   MobileSnapshot? _snapshot;
 
@@ -66,6 +67,47 @@ class MobileDataController extends ChangeNotifier {
       return await operation.timeout(_requestTimeout);
     } on TimeoutException {
       throw const AuthApiNetworkException('DoseHearth server request timed out.');
+    }
+  }
+
+  Future<T> _requestForSync<T>(Future<T> operation) async {
+    try {
+      return await _bounded<T>(operation);
+    } on AuthApiHttpException catch (error) {
+      if (error.statusCode == 401 || error.statusCode == 403) {
+        await _handleAuthorizationRejection();
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _handleAuthorizationRejection() async {
+    if (_handlingAuthorizationRejection || !_valid) return;
+    _handlingAuthorizationRejection = true;
+    _snapshot = null;
+    _usingCachedData = false;
+    _message = 'Your server authorization changed. Signing out…';
+    _notify();
+
+    final Future<void> Function()? callback = onAuthorizationRejected;
+    if (callback != null) {
+      try {
+        await callback();
+      } on Object {
+        // The auth layer owns the fail-closed transition. Cache cleanup below
+        // remains best effort even if the callback itself reports a failure.
+      }
+    }
+
+    try {
+      await _cache.clear(session);
+    } on Object {
+      // Best effort only. Server rejection has already invalidated the visible
+      // snapshot and started the authorization transition above.
+    }
+
+    if (_valid) {
+      _handlingAuthorizationRejection = false;
     }
   }
 
@@ -106,12 +148,12 @@ class MobileDataController extends ChangeNotifier {
       final String token = session.accessToken;
       final List<Object> core = await Future.wait<Object>(
         <Future<Object>>[
-          _bounded<List<MobileProfile>>(api.profiles(token)),
-          _bounded<List<MobileMedication>>(api.medications(token)),
-          _bounded<List<MobileRegimen>>(api.regimens(token)),
-          _bounded<List<MobileScheduledDose>>(api.today(token)),
-          _bounded<List<MobileDoseRecord>>(api.doseHistory(token)),
-          _bounded<List<MobileStockLot>>(api.stockLots(token)),
+          _requestForSync<List<MobileProfile>>(api.profiles(token)),
+          _requestForSync<List<MobileMedication>>(api.medications(token)),
+          _requestForSync<List<MobileRegimen>>(api.regimens(token)),
+          _requestForSync<List<MobileScheduledDose>>(api.today(token)),
+          _requestForSync<List<MobileDoseRecord>>(api.doseHistory(token)),
+          _requestForSync<List<MobileStockLot>>(api.stockLots(token)),
         ],
         eagerError: true,
       );
@@ -150,10 +192,20 @@ class MobileDataController extends ChangeNotifier {
         stockLots: List<MobileStockLot>.unmodifiable(lots),
       );
       if (!_valid) return;
-      await _cache.save(session, next, stillValid: () => _valid);
-      if (!_valid) return;
+
+      // Valid live data is authoritative for the in-memory view. Encrypted
+      // cache persistence is secondary and must never gate what the user sees.
       _snapshot = next;
       _usingCachedData = false;
+      _notify();
+
+      try {
+        await _cache.save(session, next, stillValid: () => _valid);
+      } on Object {
+        if (!_valid) return;
+        _message =
+            'Live server data is shown, but the encrypted offline cache could not be updated.';
+      }
     } on AuthApiNetworkException catch (error) {
       if (!_valid) return;
       _usingCachedData = _snapshot != null;
@@ -163,33 +215,12 @@ class MobileDataController extends ChangeNotifier {
     } on AuthApiHttpException catch (error) {
       if (!_valid) return;
       if (error.statusCode == 401 || error.statusCode == 403) {
-        _snapshot = null;
-        _usingCachedData = false;
-        _message = 'Your server authorization changed. Revalidating access…';
-
-        // Authorization revalidation is the security boundary. Start it before
-        // touching the encrypted cache so a storage failure can never suppress
-        // invalidation of a server-rejected session.
-        final Future<void> Function()? callback = onAuthorizationRejected;
-        if (callback != null) {
-          try {
-            await callback();
-          } on Object {
-            // The auth controller owns fail-closed state. Cache cleanup below
-            // remains best effort and must not restore this snapshot.
-          }
-        }
-
-        try {
-          await _cache.clear(session);
-        } on Object {
-          // Best effort only. Authorization transition is independent of local
-          // cache deletion and has already been started above.
-        }
-      } else {
-        _usingCachedData = _snapshot != null;
-        _message = 'Server data sync failed: ${error.message}';
+        // Every request observes authorization failures before reaching this
+        // aggregate catch, so there is nothing left to do here.
+        return;
       }
+      _usingCachedData = _snapshot != null;
+      _message = 'Server data sync failed: ${error.message}';
     } on Object {
       if (!_valid) return;
       _usingCachedData = _snapshot != null;

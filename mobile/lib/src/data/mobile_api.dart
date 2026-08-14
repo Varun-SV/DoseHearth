@@ -31,7 +31,7 @@ class IoDoseHearthDataApi implements DoseHearthDataApi {
 
   @override
   Future<List<MobileProfile>> profiles(String accessToken) async =>
-      (await _getList('/api/v1/profiles', accessToken)).map(MobileProfile.fromJson).toList(growable: false);
+      (await _getList('/api/v1/profiles?include_archived=true', accessToken)).map(MobileProfile.fromJson).toList(growable: false);
 
   @override
   Future<List<MobileMedication>> medications(String accessToken) async =>

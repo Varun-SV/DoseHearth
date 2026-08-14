@@ -151,21 +151,16 @@ class MobileSnapshotCache {
       return;
     }
 
-    final Set<String> liveIds = snapshot.profiles.map((MobileProfile item) => item.id).toSet();
-    for (final MobileProfile profile in snapshot.profiles) {
+    // Cache by the server-verified authorization scope, not only by profile
+    // metadata returned in this particular sync. /profiles requests archived
+    // rows, but this also preserves scoped history if metadata is ever omitted.
+    for (final String profileId in session.profileScope.profileIdSet) {
       if (!valid()) return;
-      final String key = '$_prefix${profile.id}$_suffix';
-      await _store.put(key, snapshot.forProfile(profile.id).encode());
+      final String key = '$_prefix$profileId$_suffix';
+      await _store.put(key, snapshot.forProfile(profileId).encode());
       if (!valid()) {
         await _store.delete(key);
         return;
-      }
-    }
-    if (!valid()) return;
-
-    for (final String profileId in session.profileScope.profileIds) {
-      if (!liveIds.contains(profileId)) {
-        await _store.delete('$_prefix$profileId$_suffix');
       }
     }
   }

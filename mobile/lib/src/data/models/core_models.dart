@@ -3,15 +3,17 @@
 import 'model_parsing.dart';
 
 class MobileProfile {
-  const MobileProfile({required this.id, required this.displayName, required this.profileType, this.timezone, this.locale});
-  factory MobileProfile.fromJson(Map<String, Object?> json) => MobileProfile(id: requiredText(json, 'id'), displayName: requiredText(json, 'display_name'), profileType: requiredText(json, 'profile_type'), timezone: json['timezone']?.toString(), locale: json['locale']?.toString());
+  const MobileProfile({required this.id, required this.displayName, required this.profileType, this.timezone, this.locale, this.archivedAt});
+  factory MobileProfile.fromJson(Map<String, Object?> json) => MobileProfile(id: requiredText(json, 'id'), displayName: requiredText(json, 'display_name'), profileType: requiredText(json, 'profile_type'), timezone: json['timezone']?.toString(), locale: json['locale']?.toString(), archivedAt: optionalDate(json['archived_at']));
   final String id;
   final String displayName;
   final String profileType;
   final String? timezone;
   final String? locale;
+  final DateTime? archivedAt;
   bool get isPet => profileType == 'pet';
-  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'display_name': displayName, 'profile_type': profileType, 'timezone': timezone, 'locale': locale};
+  bool get isArchived => archivedAt != null;
+  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'display_name': displayName, 'profile_type': profileType, 'timezone': timezone, 'locale': locale, if (archivedAt != null) 'archived_at': archivedAt!.toUtc().toIso8601String()};
 }
 
 class MobileMedication {

@@ -22,6 +22,7 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
   late final AuthController _controller;
   late final SecureKeyValueStore _store;
   late final DoseHearthDataApiFactory _dataApiFactory;
+  int _dataRefreshRequest = 0;
 
   @override
   void initState() {
@@ -39,7 +40,19 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _controller.refreshAuthorization();
+    if (state == AppLifecycleState.resumed) _refreshAfterResume();
+  }
+
+  Future<void> _refreshAfterResume() async {
+    if (_controller.busy) return;
+    final int generation = _controller.authorizationGeneration;
+    await _controller.refreshAuthorization();
+    if (!mounted) return;
+    if (_controller.phase == AuthPhase.signedIn &&
+        !_controller.offline &&
+        _controller.authorizationGeneration == generation) {
+      setState(() => _dataRefreshRequest += 1);
+    }
   }
 
   @override
@@ -60,6 +73,7 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
               controller: _controller,
               store: _store,
               dataApiFactory: _dataApiFactory,
+              dataRefreshRequest: _dataRefreshRequest,
             ),
         },
       );
@@ -218,10 +232,11 @@ class _PasswordPageState extends State<_PasswordPage> {
 }
 
 class _SessionRouter extends StatelessWidget {
-  const _SessionRouter({required this.controller, required this.store, required this.dataApiFactory});
+  const _SessionRouter({required this.controller, required this.store, required this.dataApiFactory, required this.dataRefreshRequest});
   final AuthController controller;
   final SecureKeyValueStore store;
   final DoseHearthDataApiFactory dataApiFactory;
+  final int dataRefreshRequest;
 
   @override
   Widget build(BuildContext context) {
@@ -242,6 +257,7 @@ class _SessionRouter extends StatelessWidget {
             secureStore: store,
             dataApiFactory: dataApiFactory,
             authorizationOffline: controller.offline,
+            refreshRequest: dataRefreshRequest,
             // A data endpoint has already rejected this bearer. Fail closed
             // immediately instead of relying on a second /auth/me request that
             // could itself be unavailable.

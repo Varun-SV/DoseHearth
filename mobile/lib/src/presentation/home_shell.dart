@@ -17,6 +17,7 @@ class ServerDrivenHome extends StatefulWidget {
     required this.secureStore,
     required this.dataApiFactory,
     required this.authorizationOffline,
+    this.refreshRequest = 0,
     required this.onAuthorizationRejected,
   });
 
@@ -26,6 +27,7 @@ class ServerDrivenHome extends StatefulWidget {
   final SecureKeyValueStore secureStore;
   final DoseHearthDataApiFactory dataApiFactory;
   final bool authorizationOffline;
+  final int refreshRequest;
   final Future<void> Function() onAuthorizationRejected;
 
   @override
@@ -53,8 +55,14 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
   @override
   void didUpdateWidget(covariant ServerDrivenHome oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.authorizationOffline != widget.authorizationOffline) {
+    final bool offlineChanged = oldWidget.authorizationOffline != widget.authorizationOffline;
+    if (offlineChanged) {
       _controller.updateAuthorizationOffline(widget.authorizationOffline);
+    }
+    if (!widget.authorizationOffline &&
+        !offlineChanged &&
+        oldWidget.refreshRequest != widget.refreshRequest) {
+      _controller.refresh();
     }
   }
 
@@ -174,6 +182,7 @@ class _AuthorizedProfileTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final String typeLabel = profile.profileType.replaceAll('_', ' ');
+    final String stateLabel = profile.isArchived ? '$typeLabel profile · archived' : '$typeLabel profile';
     return ListTile(
       key: Key('authorized-profile-${profile.id}'),
       leading: CircleAvatar(
@@ -187,8 +196,12 @@ class _AuthorizedProfileTile extends StatelessWidget {
         profile.displayName,
         style: const TextStyle(fontWeight: FontWeight.w800),
       ),
-      subtitle: Text('$typeLabel profile'),
-      trailing: const Icon(Icons.verified_user_outlined, color: AppPalette.green, size: 19),
+      subtitle: Text(stateLabel),
+      trailing: Icon(
+        profile.isArchived ? Icons.archive_outlined : Icons.verified_user_outlined,
+        color: profile.isArchived ? AppPalette.muted : AppPalette.green,
+        size: 19,
+      ),
     );
   }
 }
