@@ -39,6 +39,9 @@ class _RecordDataApi implements DoseHearthDataApi {
   final DateTime now = DateTime.utc(2026, 8, 14, 4, 0);
 
   @override
+  Future<int> dataRevision(String accessToken) async => 1;
+
+  @override
   Future<List<MobileProfile>> profiles(String accessToken) async => <MobileProfile>[
         const MobileProfile(
           id: 'profile-1',
@@ -90,6 +93,7 @@ class _RecordDataApi implements DoseHearthDataApi {
           medicationId: 'med-1',
           medicationWording: 'Medication Alpha',
           scheduledAt: now,
+          nominalLocal: '2026-08-14T09:30:00',
           doseQuantity: 1,
           doseUnit: 'tablet',
           status: 'due',

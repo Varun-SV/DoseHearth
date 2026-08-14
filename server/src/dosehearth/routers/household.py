@@ -5,13 +5,13 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_medication_ids, accessible_profile_ids
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Medication, Profile
+from dosehearth.models import AuditEvent, Medication, Profile
 from dosehearth.schemas import (
     MedicationCreate,
     MedicationResponse,
@@ -21,6 +21,25 @@ from dosehearth.schemas import (
 from dosehearth.services import record_audit
 
 router = APIRouter(prefix="/api/v1", tags=["household"])
+
+
+@router.get("/mobile/data-revision")
+def mobile_data_revision(
+    principal: CurrentPrincipal,
+    session: Session = Depends(get_db),
+) -> dict[str, int]:
+    """Return a household mutation revision for coherent mobile fan-out reads.
+
+    Household medical mutations append an audit event in the same transaction.
+    Mobile reads this value before and after its correlated read requests and
+    retries if it changed, so a mixed pre/post-mutation snapshot is never
+    published as one successful sync.
+    """
+
+    revision = session.scalar(
+        select(func.count(AuditEvent.id)).where(AuditEvent.household_id == principal.household_id)
+    )
+    return {"revision": int(revision or 0)}
 
 
 @router.get("/profiles", response_model=list[ProfileResponse])

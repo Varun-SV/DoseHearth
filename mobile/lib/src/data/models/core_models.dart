@@ -45,16 +45,59 @@ class MobileRegimen {
   final String? instructionsAsWritten;
   final DateTime? startAt;
   final DateTime? endAt;
+
   String get scheduleSummary {
     final String kind = scheduleRule['kind']?.toString() ?? 'schedule';
+    final String behavior = timezoneBehavior.replaceAll('_', ' ');
     if (kind == 'fixed') {
-      final Object? raw = scheduleRule['local_times'];
-      final List<String> times = raw is List<Object?> ? raw.map((Object? item) => item.toString()).toList(growable: false) : const <String>[];
-      return times.isEmpty ? 'Fixed schedule' : times.join(', ');
+      final Object? rawTimes = scheduleRule['local_times'];
+      final List<String> times = rawTimes is List<Object?>
+          ? rawTimes.map((Object? item) => item.toString()).toList(growable: false)
+          : const <String>[];
+      final Object? rawWeekdays = scheduleRule['weekdays'];
+      final List<int> weekdays = rawWeekdays is List<Object?>
+          ? rawWeekdays
+              .map((Object? item) => int.tryParse(item.toString()))
+              .whereType<int>()
+              .toList(growable: false)
+          : List<int>.generate(7, (int index) => index);
+      final List<String> dayNames = <String>[
+        for (final int day in weekdays)
+          if (day >= 0 && day < _weekdayNames.length) _weekdayNames[day],
+      ];
+      final String days = dayNames.length == 7 ? 'Daily' : dayNames.join(', ');
+      final String timeText = times.isEmpty ? 'unspecified times' : times.join(', ');
+      final String ambiguity = scheduleRule['ambiguous_time_policy']?.toString() ?? 'earlier';
+      return '$days at $timeText · $homeTimezone · $behavior · DST overlap: $ambiguity';
     }
-    if (kind == 'interval') return 'Every ${formatNumber(optionalDouble(scheduleRule['every_hours']) ?? 0)} hours';
-    if (kind == 'prn') return 'As needed';
-    return 'Scheduled';
+    if (kind == 'interval') {
+      final double? hours = optionalDouble(scheduleRule['every_hours']);
+      final String interval = hours == null ? 'Interval schedule' : 'Every ${formatNumber(hours)} hours';
+      final String anchor = scheduleRule['anchor_utc']?.toString().trim() ?? '';
+      return '$interval${anchor.isEmpty ? '' : ' from $anchor'} · $behavior';
+    }
+    if (kind == 'prn') {
+      final String maxDoses = scheduleRule['max_doses']?.toString() ?? '?';
+      final double? window = optionalDouble(scheduleRule['rolling_window_hours']);
+      final double? minimum = optionalDouble(scheduleRule['minimum_interval_hours']);
+      final String windowText = window == null ? '? hours' : '${formatNumber(window)} hours';
+      final String minimumText = minimum == null
+          ? 'no minimum interval recorded'
+          : 'minimum interval ${formatNumber(minimum)} hours';
+      return 'As needed · max $maxDoses doses per $windowText · $minimumText · $behavior';
+    }
+    return 'Scheduled · $homeTimezone · $behavior';
   }
+
   Map<String, Object?> toJson() => <String, Object?>{'id': id, 'profile_id': profileId, 'medication_id': medicationId, 'medication_wording': medicationWording, 'status': status, 'schedule_rule': scheduleRule, 'dose_quantity': doseQuantity, 'dose_unit': doseUnit, 'home_timezone': homeTimezone, 'timezone_behavior': timezoneBehavior, 'instructions_as_written': instructionsAsWritten, 'start_at': startAt?.toUtc().toIso8601String(), 'end_at': endAt?.toUtc().toIso8601String()};
 }
+
+const List<String> _weekdayNames = <String>[
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+  'Sun',
+];

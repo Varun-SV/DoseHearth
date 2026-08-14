@@ -37,24 +37,39 @@ class MobileSnapshot {
   final List<MobileDoseRecord> doseHistory;
   final List<MobileStockLot> stockLots;
 
-  MobileSnapshot forProfile(String profileId) {
-    final List<MobileRegimen> scopedRegimens =
-        regimens.where((MobileRegimen item) => item.profileId == profileId).toList(growable: false);
-    final Set<String> medicationIds = scopedRegimens.map((MobileRegimen item) => item.medicationId).toSet()
+  MobileSnapshot forProfile(String profileId) => forProfiles(<String>{profileId});
+
+  MobileSnapshot forProfiles(Set<String> profileIds) {
+    final List<MobileRegimen> scopedRegimens = regimens
+        .where((MobileRegimen item) => profileIds.contains(item.profileId))
+        .toList(growable: false);
+    final Set<String> medicationIds = scopedRegimens
+        .map((MobileRegimen item) => item.medicationId)
+        .toSet()
       ..addAll(
         today
-            .where((MobileScheduledDose item) => item.profileId == profileId)
+            .where((MobileScheduledDose item) => profileIds.contains(item.profileId))
             .map((MobileScheduledDose item) => item.medicationId),
       );
     return MobileSnapshot(
       householdId: householdId,
       syncedAt: syncedAt,
-      profiles: profiles.where((MobileProfile item) => item.id == profileId).toList(growable: false),
-      medications: medications.where((MobileMedication item) => medicationIds.contains(item.id)).toList(growable: false),
+      profiles: profiles
+          .where((MobileProfile item) => profileIds.contains(item.id))
+          .toList(growable: false),
+      medications: medications
+          .where((MobileMedication item) => medicationIds.contains(item.id))
+          .toList(growable: false),
       regimens: scopedRegimens,
-      today: today.where((MobileScheduledDose item) => item.profileId == profileId).toList(growable: false),
-      doseHistory: doseHistory.where((MobileDoseRecord item) => item.profileId == profileId).toList(growable: false),
-      stockLots: stockLots.where((MobileStockLot item) => medicationIds.contains(item.medicationId)).toList(growable: false),
+      today: today
+          .where((MobileScheduledDose item) => profileIds.contains(item.profileId))
+          .toList(growable: false),
+      doseHistory: doseHistory
+          .where((MobileDoseRecord item) => profileIds.contains(item.profileId))
+          .toList(growable: false),
+      stockLots: stockLots
+          .where((MobileStockLot item) => medicationIds.contains(item.medicationId))
+          .toList(growable: false),
     );
   }
 
@@ -76,41 +91,4 @@ class MobileSnapshot {
     if (decoded is! Map<Object?, Object?>) throw const FormatException('Invalid mobile snapshot.');
     return MobileSnapshot.fromJson(Map<String, Object?>.from(decoded));
   }
-
-  static MobileSnapshot merge(Iterable<MobileSnapshot> snapshots) {
-    // Cache writes for delegated profiles are sequential, so a partial write
-    // can leave copies from different sync generations. Sort oldest -> newest
-    // because _dedupe intentionally lets the last copy win for each record id.
-    final List<MobileSnapshot> values = snapshots.toList()
-      ..sort((MobileSnapshot left, MobileSnapshot right) => left.syncedAt.compareTo(right.syncedAt));
-    if (values.isEmpty) {
-      return MobileSnapshot(
-        householdId: '',
-        syncedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-        profiles: const <MobileProfile>[],
-        medications: const <MobileMedication>[],
-        regimens: const <MobileRegimen>[],
-        today: const <MobileScheduledDose>[],
-        doseHistory: const <MobileDoseRecord>[],
-        stockLots: const <MobileStockLot>[],
-      );
-    }
-    final DateTime syncedAt = values.last.syncedAt;
-    return MobileSnapshot(
-      householdId: values.last.householdId,
-      syncedAt: syncedAt,
-      profiles: _dedupe(values.expand((MobileSnapshot item) => item.profiles), (MobileProfile item) => item.id),
-      medications: _dedupe(values.expand((MobileSnapshot item) => item.medications), (MobileMedication item) => item.id),
-      regimens: _dedupe(values.expand((MobileSnapshot item) => item.regimens), (MobileRegimen item) => item.id),
-      today: _dedupe(values.expand((MobileSnapshot item) => item.today), (MobileScheduledDose item) => item.occurrenceId),
-      doseHistory: _dedupe(values.expand((MobileSnapshot item) => item.doseHistory), (MobileDoseRecord item) => item.id),
-      stockLots: _dedupe(values.expand((MobileSnapshot item) => item.stockLots), (MobileStockLot item) => item.id),
-    );
-  }
-}
-
-List<T> _dedupe<T>(Iterable<T> values, String Function(T item) keyOf) {
-  final Map<String, T> keyed = <String, T>{};
-  for (final T value in values) keyed[keyOf(value)] = value;
-  return List<T>.unmodifiable(keyed.values);
 }

@@ -16,17 +16,28 @@ class _ThrowingReadStore extends FakeSecureStore {
   }
 }
 
+class _CleanupFailingStore extends FakeSecureStore {
+  bool failEnumeration = false;
+
+  @override
+  Future<List<String>> keys({String prefix = ''}) async {
+    if (failEnumeration) throw StateError('cache cleanup interrupted');
+    return super.keys(prefix: prefix);
+  }
+}
+
 MobileSnapshot _snapshot({
   required DateTime syncedAt,
-  required String profileId,
+  required List<String> profileIds,
   required String wording,
-  required double quantity,
+  required List<MobileStockLot> stockLots,
 }) =>
     MobileSnapshot(
       householdId: 'household-1',
       syncedAt: syncedAt,
       profiles: <MobileProfile>[
-        MobileProfile(id: profileId, displayName: profileId, profileType: 'adult'),
+        for (final String profileId in profileIds)
+          MobileProfile(id: profileId, displayName: profileId, profileType: 'adult'),
       ],
       medications: <MobileMedication>[
         MobileMedication(
@@ -35,42 +46,32 @@ MobileSnapshot _snapshot({
           canonicalUnit: 'tablet',
         ),
       ],
-      regimens: const <MobileRegimen>[],
+      regimens: <MobileRegimen>[
+        for (final String profileId in profileIds)
+          MobileRegimen(
+            id: 'regimen-$profileId',
+            profileId: profileId,
+            medicationId: 'medication-1',
+            medicationWording: wording,
+            status: 'active',
+            scheduleRule: const <String, Object?>{
+              'kind': 'fixed',
+              'local_times': <String>['08:00'],
+            },
+            doseQuantity: 1,
+            doseUnit: 'tablet',
+            homeTimezone: 'Asia/Kolkata',
+            timezoneBehavior: 'home',
+            startAt: syncedAt,
+          ),
+      ],
       today: const <MobileScheduledDose>[],
       doseHistory: const <MobileDoseRecord>[],
-      stockLots: <MobileStockLot>[
-        MobileStockLot(
-          id: 'lot-1',
-          medicationId: 'medication-1',
-          quantity: quantity,
-          canonicalUnit: 'tablet',
-        ),
-      ],
+      stockLots: stockLots,
     );
 
 void main() {
-  test('newest snapshot wins duplicate records regardless of input order', () {
-    final MobileSnapshot newer = _snapshot(
-      syncedAt: DateTime.utc(2026, 8, 13, 18),
-      profileId: 'profile-1',
-      wording: 'newer copy',
-      quantity: 9,
-    );
-    final MobileSnapshot older = _snapshot(
-      syncedAt: DateTime.utc(2026, 8, 13, 17),
-      profileId: 'profile-2',
-      wording: 'older copy',
-      quantity: 3,
-    );
-
-    final MobileSnapshot merged = MobileSnapshot.merge(<MobileSnapshot>[newer, older]);
-
-    expect(merged.syncedAt, newer.syncedAt);
-    expect(merged.medications.single.exactWording, 'newer copy');
-    expect(merged.stockLots.single.quantity, 9);
-  });
-
-  test('unreadable encrypted cache row is discarded without escaping load', () async {
+  test('unreadable encrypted single-profile legacy row is discarded', () async {
     final _ThrowingReadStore store = _ThrowingReadStore();
     final MobileSnapshotCache cache = MobileSnapshotCache(store);
     const String key = 'cache.profile:profile-1:mobile-snapshot.v1';
@@ -86,15 +87,22 @@ void main() {
     final MobileSnapshotCache cache = MobileSnapshotCache(store);
     final MobileSnapshot authoritative = _snapshot(
       syncedAt: DateTime.utc(2026, 8, 13, 19),
-      profileId: 'profile-1',
+      profileIds: const <String>['profile-1'],
       wording: 'authoritative copy',
-      quantity: 12,
+      stockLots: const <MobileStockLot>[],
     );
     final MobileSnapshot stale = _snapshot(
       syncedAt: DateTime.utc(2026, 8, 13, 18),
-      profileId: 'profile-2',
+      profileIds: const <String>['profile-2'],
       wording: 'stale copy',
-      quantity: 4,
+      stockLots: const <MobileStockLot>[
+        MobileStockLot(
+          id: 'deleted-lot',
+          medicationId: 'medication-1',
+          quantity: 4,
+          canonicalUnit: 'tablet',
+        ),
+      ],
     );
     await store.put(
       'cache.profile:__household__:mobile-snapshot.v1',
@@ -114,8 +122,7 @@ void main() {
     );
 
     expect(loaded?.profiles.map((MobileProfile item) => item.id), <String>['profile-1']);
-    expect(loaded?.medications.single.exactWording, 'authoritative copy');
-    expect(loaded?.stockLots.single.quantity, 12);
+    expect(loaded?.stockLots, isEmpty);
   });
 
   test('unreadable authoritative household row blocks stale fallback', () async {
@@ -127,9 +134,9 @@ void main() {
     store.failingKey = householdKey;
     store.values[staleKey] = _snapshot(
       syncedAt: DateTime.utc(2026, 8, 13, 18),
-      profileId: 'profile-2',
+      profileIds: const <String>['profile-2'],
       wording: 'stale copy',
-      quantity: 4,
+      stockLots: const <MobileStockLot>[],
     ).encode();
 
     final MobileSnapshot? loaded = await cache.load(
@@ -143,5 +150,70 @@ void main() {
     expect(loaded, isNull);
     expect(store.values.containsKey(householdKey), isTrue);
     expect(store.values.containsKey(staleKey), isTrue);
+  });
+
+  test('scoped authoritative snapshot ignores stale rows after interrupted cleanup', () async {
+    final _CleanupFailingStore store = _CleanupFailingStore();
+    final MobileSnapshotCache cache = MobileSnapshotCache(store);
+    final AuthSession session = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1', 'profile-2'],
+    );
+    const String staleKey = 'cache.profile:profile-2:mobile-snapshot.v1';
+    store.values[staleKey] = _snapshot(
+      syncedAt: DateTime.utc(2026, 8, 13, 18),
+      profileIds: const <String>['profile-2'],
+      wording: 'stale copy',
+      stockLots: const <MobileStockLot>[
+        MobileStockLot(
+          id: 'deleted-lot',
+          medicationId: 'medication-1',
+          quantity: 4,
+          canonicalUnit: 'tablet',
+        ),
+      ],
+    ).encode();
+
+    final MobileSnapshot authoritative = _snapshot(
+      syncedAt: DateTime.utc(2026, 8, 13, 19),
+      profileIds: const <String>['profile-1', 'profile-2'],
+      wording: 'current copy',
+      stockLots: const <MobileStockLot>[],
+    );
+    store.failEnumeration = true;
+    await cache.save(session, authoritative);
+    store.failEnumeration = false;
+
+    expect(store.values.containsKey(staleKey), isTrue);
+    final MobileSnapshot? loaded = await cache.load(session);
+    expect(loaded?.profiles.length, 2);
+    expect(loaded?.stockLots, isEmpty);
+  });
+
+  test('scoped envelope is rejected when authorization profile set differs', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final MobileSnapshotCache cache = MobileSnapshotCache(store);
+    final AuthSession original = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1', 'profile-2'],
+    );
+    await cache.save(
+      original,
+      _snapshot(
+        syncedAt: DateTime.utc(2026, 8, 13, 19),
+        profileIds: const <String>['profile-1', 'profile-2'],
+        wording: 'scoped copy',
+        stockLots: const <MobileStockLot>[],
+      ),
+    );
+
+    final AuthSession narrowed = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1'],
+    );
+    expect(await cache.load(narrowed), isNull);
   });
 }

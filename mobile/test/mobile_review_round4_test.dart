@@ -11,6 +11,9 @@ import 'test_support.dart';
 
 class _MaskedAuthorizationApi implements DoseHearthDataApi {
   @override
+  Future<int> dataRevision(String accessToken) async => 1;
+
+  @override
   Future<List<MobileProfile>> profiles(String accessToken) async {
     throw const AuthApiNetworkException('temporary network failure');
   }
@@ -40,6 +43,9 @@ class _MaskedAuthorizationApi implements DoseHearthDataApi {
 
 class _LiveDataApi implements DoseHearthDataApi {
   int profileCalls = 0;
+
+  @override
+  Future<int> dataRevision(String accessToken) async => 1;
 
   @override
   Future<List<MobileProfile>> profiles(String accessToken) async {

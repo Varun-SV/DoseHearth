@@ -57,5 +57,13 @@ List<String> stringList(Object? raw) {
 }
 
 String formatNumber(double value) {
-  return value == value.roundToDouble() ? value.toInt().toString() : value.toStringAsFixed(1);
+  if (value == value.roundToDouble()) return value.toInt().toString();
+  return value.toString();
+}
+
+String formatUtcCalendarDate(DateTime value) {
+  final DateTime utc = value.toUtc();
+  return '${utc.year.toString().padLeft(4, '0')}-'
+      '${utc.month.toString().padLeft(2, '0')}-'
+      '${utc.day.toString().padLeft(2, '0')}';
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../auth/auth_models.dart';
@@ -5,6 +7,7 @@ import '../data/mobile_api.dart';
 import '../data/mobile_cache.dart';
 import '../data/mobile_data_controller.dart';
 import '../data/mobile_models.dart';
+import '../data/models/model_parsing.dart';
 import '../platform/secure_local_store.dart';
 import 'ui.dart';
 
@@ -18,6 +21,7 @@ class ServerDrivenHome extends StatefulWidget {
     required this.dataApiFactory,
     required this.authorizationOffline,
     this.refreshRequest = 0,
+    this.autoRefreshInterval = const Duration(minutes: 1),
     required this.onAuthorizationRejected,
   });
 
@@ -28,6 +32,7 @@ class ServerDrivenHome extends StatefulWidget {
   final DoseHearthDataApiFactory dataApiFactory;
   final bool authorizationOffline;
   final int refreshRequest;
+  final Duration autoRefreshInterval;
   final Future<void> Function() onAuthorizationRejected;
 
   @override
@@ -36,6 +41,7 @@ class ServerDrivenHome extends StatefulWidget {
 
 class _ServerDrivenHomeState extends State<ServerDrivenHome> {
   late final MobileDataController _controller;
+  Timer? _refreshTimer;
 
   @override
   void initState() {
@@ -49,7 +55,17 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
       authorizationOffline: widget.authorizationOffline,
       onAuthorizationRejected: widget.onAuthorizationRejected,
     );
-    _controller.initialize();
+    unawaited(_controller.initialize());
+    _scheduleAutomaticRefresh();
+  }
+
+  void _scheduleAutomaticRefresh() {
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer.periodic(widget.autoRefreshInterval, (Timer timer) {
+      if (!widget.authorizationOffline) {
+        unawaited(_controller.refresh());
+      }
+    });
   }
 
   @override
@@ -57,17 +73,21 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
     super.didUpdateWidget(oldWidget);
     final bool offlineChanged = oldWidget.authorizationOffline != widget.authorizationOffline;
     if (offlineChanged) {
-      _controller.updateAuthorizationOffline(widget.authorizationOffline);
+      unawaited(_controller.updateAuthorizationOffline(widget.authorizationOffline));
     }
     if (!widget.authorizationOffline &&
         !offlineChanged &&
         oldWidget.refreshRequest != widget.refreshRequest) {
-      _controller.refresh();
+      unawaited(_controller.refresh());
+    }
+    if (oldWidget.autoRefreshInterval != widget.autoRefreshInterval) {
+      _scheduleAutomaticRefresh();
     }
   }
 
   @override
   void dispose() {
+    _refreshTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -77,6 +97,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
         listenable: _controller,
         builder: (BuildContext context, Widget? child) {
           final MobileSnapshot? data = _controller.snapshot;
+          final bool initialLoading = _controller.loading && data == null;
           final int totalRecords = data == null
               ? 0
               : data.profiles.length +
@@ -113,112 +134,147 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                 ),
               ],
             ),
-            body: ListView(
-              padding: const EdgeInsets.fromLTRB(20, 20, 20, 96),
-              children: <Widget>[
-                SoftCard(
-                  child: Column(
-                    children: <Widget>[
-                      const Icon(Icons.cloud_done_outlined, size: 38, color: AppPalette.violet),
-                      const SizedBox(height: 10),
-                      Text(
-                        '$totalRecords authorized server records',
-                        key: const Key('server-record-count'),
-                        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        data == null
-                            ? 'No previous server snapshot is available for this verified scope.'
-                            : cached
-                                ? 'Showing the last successful encrypted snapshot.'
-                                : 'The signed-in view is populated from the household server.',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: AppPalette.muted),
-                      ),
-                      if (_controller.message != null) ...<Widget>[
-                        const SizedBox(height: 8),
-                        Text(_controller.message!, textAlign: TextAlign.center),
+            body: initialLoading
+                ? const Center(
+                    child: Column(
+                      key: Key('server-data-loading'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        CircularProgressIndicator(),
+                        SizedBox(height: 14),
+                        Text('Loading authorized server data…'),
                       ],
+                    ),
+                  )
+                : ListView(
+                    padding: const EdgeInsets.fromLTRB(20, 20, 20, 96),
+                    children: <Widget>[
+                      SoftCard(
+                        child: Column(
+                          children: <Widget>[
+                            const Icon(
+                              Icons.cloud_done_outlined,
+                              size: 38,
+                              color: AppPalette.violet,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              '$totalRecords authorized server records',
+                              key: const Key('server-record-count'),
+                              style: const TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w900,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              data == null
+                                  ? 'No previous server snapshot is available for this verified scope.'
+                                  : cached
+                                      ? 'Showing the last successful encrypted snapshot.'
+                                      : 'The signed-in view is populated from the household server.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: AppPalette.muted),
+                            ),
+                            if (_controller.message != null) ...<Widget>[
+                              const SizedBox(height: 8),
+                              Text(_controller.message!, textAlign: TextAlign.center),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      _RecordSection(
+                        title: 'Authorized profiles',
+                        emptyMessage:
+                            'No authorized profiles were returned for this signed-in scope.',
+                        children: <Widget>[
+                          for (final MobileProfile profile
+                              in data?.profiles ?? const <MobileProfile>[])
+                            _AuthorizedProfileTile(profile: profile),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      _RecordSection(
+                        title: 'Today',
+                        emptyMessage: 'No scheduled doses were returned for today.',
+                        children: <Widget>[
+                          for (final MobileScheduledDose dose
+                              in data?.today ?? const <MobileScheduledDose>[])
+                            _ScheduledDoseTile(dose: dose),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      _RecordSection(
+                        title: 'Medications',
+                        emptyMessage:
+                            'No medications were returned for this authorized scope.',
+                        children: <Widget>[
+                          for (final MobileMedication medication
+                              in data?.medications ?? const <MobileMedication>[])
+                            _MedicationTile(medication: medication),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      _RecordSection(
+                        title: 'Regimens',
+                        emptyMessage: 'No regimens were returned for this authorized scope.',
+                        children: <Widget>[
+                          for (final MobileRegimen regimen
+                              in data?.regimens ?? const <MobileRegimen>[])
+                            _RegimenTile(
+                              regimen: regimen,
+                              profile: profilesById[regimen.profileId],
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      _RecordSection(
+                        title: 'Dose history',
+                        emptyMessage:
+                            'No dose history was returned for this authorized scope.',
+                        children: <Widget>[
+                          for (final MobileDoseRecord record
+                              in data?.doseHistory ?? const <MobileDoseRecord>[])
+                            _DoseHistoryTile(
+                              record: record,
+                              profile: profilesById[record.profileId],
+                              regimen: regimensById[record.regimenId],
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                      _RecordSection(
+                        title: 'Inventory',
+                        emptyMessage:
+                            'No stock lots were returned for this authorized scope.',
+                        children: <Widget>[
+                          for (final MobileStockLot lot
+                              in data?.stockLots ?? const <MobileStockLot>[])
+                            _StockLotTile(
+                              lot: lot,
+                              medication: medicationsById[lot.medicationId],
+                            ),
+                        ],
+                      ),
                     ],
                   ),
-                ),
-                const SizedBox(height: 20),
-                _RecordSection(
-                  title: 'Authorized profiles',
-                  emptyMessage: 'No authorized profiles were returned for this signed-in scope.',
-                  children: <Widget>[
-                    for (final MobileProfile profile in data?.profiles ?? const <MobileProfile>[])
-                      _AuthorizedProfileTile(profile: profile),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                _RecordSection(
-                  title: 'Today',
-                  emptyMessage: 'No scheduled doses were returned for today.',
-                  children: <Widget>[
-                    for (final MobileScheduledDose dose in data?.today ?? const <MobileScheduledDose>[])
-                      _ScheduledDoseTile(dose: dose),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                _RecordSection(
-                  title: 'Medications',
-                  emptyMessage: 'No medications were returned for this authorized scope.',
-                  children: <Widget>[
-                    for (final MobileMedication medication in data?.medications ?? const <MobileMedication>[])
-                      _MedicationTile(medication: medication),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                _RecordSection(
-                  title: 'Regimens',
-                  emptyMessage: 'No regimens were returned for this authorized scope.',
-                  children: <Widget>[
-                    for (final MobileRegimen regimen in data?.regimens ?? const <MobileRegimen>[])
-                      _RegimenTile(
-                        regimen: regimen,
-                        profile: profilesById[regimen.profileId],
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                _RecordSection(
-                  title: 'Dose history',
-                  emptyMessage: 'No dose history was returned for this authorized scope.',
-                  children: <Widget>[
-                    for (final MobileDoseRecord record in data?.doseHistory ?? const <MobileDoseRecord>[])
-                      _DoseHistoryTile(
-                        record: record,
-                        profile: profilesById[record.profileId],
-                        regimen: regimensById[record.regimenId],
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                _RecordSection(
-                  title: 'Inventory',
-                  emptyMessage: 'No stock lots were returned for this authorized scope.',
-                  children: <Widget>[
-                    for (final MobileStockLot lot in data?.stockLots ?? const <MobileStockLot>[])
-                      _StockLotTile(
-                        lot: lot,
-                        medication: medicationsById[lot.medicationId],
-                      ),
-                  ],
-                ),
-              ],
-            ),
             bottomNavigationBar: Container(
               key: const Key('data-provenance'),
               padding: const EdgeInsets.all(8),
-              color: cached ? AppPalette.orangeSoft : AppPalette.greenSoft,
+              color: initialLoading
+                  ? AppPalette.violetSoft
+                  : cached
+                      ? AppPalette.orangeSoft
+                      : AppPalette.greenSoft,
               child: Text(
-                data == null
-                    ? 'No synthetic fallback'
-                    : cached
-                        ? 'Encrypted offline cache'
-                        : 'Live server-backed data',
+                initialLoading
+                    ? 'Loading verified server data'
+                    : data == null
+                        ? 'No synthetic fallback'
+                        : cached
+                            ? 'Encrypted offline cache'
+                            : 'Live server-backed data',
                 textAlign: TextAlign.center,
               ),
             ),
@@ -276,7 +332,8 @@ class _AuthorizedProfileTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final String typeLabel = profile.profileType.replaceAll('_', ' ');
-    final String stateLabel = profile.isArchived ? '$typeLabel profile · archived' : '$typeLabel profile';
+    final String stateLabel =
+        profile.isArchived ? '$typeLabel profile · archived' : '$typeLabel profile';
     return ListTile(
       key: Key('authorized-profile-${profile.id}'),
       leading: CircleAvatar(
@@ -311,9 +368,8 @@ class _MedicationTile extends StatelessWidget {
       if (medication.activeIngredient?.trim().isNotEmpty ?? false)
         medication.activeIngredient!.trim(),
       if (medication.strengthValue != null)
-        '${_formatNumber(medication.strengthValue!)}${medication.strengthUnit == null ? '' : ' ${medication.strengthUnit}'}',
-      if (medication.doseForm?.trim().isNotEmpty ?? false)
-        medication.doseForm!.trim(),
+        '${formatNumber(medication.strengthValue!)}${medication.strengthUnit == null ? '' : ' ${medication.strengthUnit}'}',
+      if (medication.doseForm?.trim().isNotEmpty ?? false) medication.doseForm!.trim(),
       'unit: ${medication.canonicalUnit}',
     ];
     return ListTile(
@@ -336,7 +392,7 @@ class _RegimenTile extends StatelessWidget {
     final String profileLabel = profile?.displayName ?? 'Profile ${regimen.profileId}';
     final List<String> details = <String>[
       profileLabel,
-      '${_formatNumber(regimen.doseQuantity)} ${regimen.doseUnit}',
+      '${formatNumber(regimen.doseQuantity)} ${regimen.doseUnit}',
       regimen.scheduleSummary,
       regimen.status,
       if (regimen.instructionsAsWritten?.trim().isNotEmpty ?? false)
@@ -359,10 +415,9 @@ class _ScheduledDoseTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final List<String> details = <String>[
-      _formatDateTime(dose.scheduledAt),
-      '${_formatNumber(dose.doseQuantity)} ${dose.doseUnit}',
+      _formatScheduledDoseTime(dose),
+      '${formatNumber(dose.doseQuantity)} ${dose.doseUnit}',
       dose.status,
-      if (dose.timezone?.trim().isNotEmpty ?? false) dose.timezone!.trim(),
     ];
     return ListTile(
       key: Key('today-dose-${dose.occurrenceId}'),
@@ -390,7 +445,7 @@ class _DoseHistoryTile extends StatelessWidget {
     final List<String> details = <String>[
       profile?.displayName ?? 'Profile ${record.profileId}',
       record.action.replaceAll('_', ' '),
-      _formatDateTime(record.occurredAt),
+      _formatDeviceDateTime(record.occurredAt),
       if (record.note?.trim().isNotEmpty ?? false) record.note!.trim(),
     ];
     return ListTile(
@@ -411,10 +466,10 @@ class _StockLotTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final List<String> details = <String>[
-      '${_formatNumber(lot.quantity)} ${lot.canonicalUnit}',
+      '${formatNumber(lot.quantity)} ${lot.canonicalUnit}',
       if (lot.batchNumber?.trim().isNotEmpty ?? false) 'batch ${lot.batchNumber!.trim()}',
       if (lot.location?.trim().isNotEmpty ?? false) lot.location!.trim(),
-      if (lot.expiresOn != null) 'expires ${_formatDate(lot.expiresOn!)}',
+      if (lot.expiresOn != null) 'expires ${formatUtcCalendarDate(lot.expiresOn!)}',
     ];
     return ListTile(
       key: Key('stock-lot-${lot.id}'),
@@ -425,19 +480,24 @@ class _StockLotTile extends StatelessWidget {
   }
 }
 
-String _formatNumber(double value) =>
-    value == value.roundToDouble() ? value.toInt().toString() : value.toStringAsFixed(1);
-
-String _formatDateTime(DateTime value) {
-  final DateTime local = value.toLocal();
-  return '${_four(local.year)}-${_two(local.month)}-${_two(local.day)} '
-      '${_two(local.hour)}:${_two(local.minute)}';
+String _formatScheduledDoseTime(MobileScheduledDose dose) {
+  final String nominal = dose.nominalLocal?.trim() ?? '';
+  final String timezone = dose.timezone?.trim() ?? '';
+  if (nominal.isNotEmpty) {
+    final DateTime? localWallTime = DateTime.tryParse(nominal);
+    final String wallTime = localWallTime == null
+        ? nominal
+        : _formatDateTimeParts(localWallTime);
+    return timezone.isEmpty ? wallTime : '$wallTime $timezone';
+  }
+  return '${_formatDateTimeParts(dose.scheduledAt.toUtc())} UTC';
 }
 
-String _formatDate(DateTime value) {
-  final DateTime local = value.toLocal();
-  return '${_four(local.year)}-${_two(local.month)}-${_two(local.day)}';
-}
+String _formatDeviceDateTime(DateTime value) => _formatDateTimeParts(value.toLocal());
+
+String _formatDateTimeParts(DateTime value) =>
+    '${_four(value.year)}-${_two(value.month)}-${_two(value.day)} '
+    '${_two(value.hour)}:${_two(value.minute)}';
 
 String _two(int value) => value.toString().padLeft(2, '0');
 String _four(int value) => value.toString().padLeft(4, '0');

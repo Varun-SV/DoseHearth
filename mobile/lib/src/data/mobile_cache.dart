@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../auth/auth_models.dart';
 import '../platform/secure_local_store.dart';
 import 'mobile_models.dart';
@@ -17,63 +19,114 @@ class _SnapshotRead {
   final MobileSnapshot? snapshot;
 }
 
+class _ScopedSnapshotEnvelope {
+  const _ScopedSnapshotEnvelope({
+    required this.profileIds,
+    required this.snapshot,
+  });
+
+  factory _ScopedSnapshotEnvelope.decode(String value) {
+    final Object? decoded = jsonDecode(value);
+    if (decoded is! Map<Object?, Object?>) {
+      throw const FormatException('Invalid scoped mobile snapshot.');
+    }
+    final Object? rawProfileIds = decoded['profile_ids'];
+    final Object? rawSnapshot = decoded['snapshot'];
+    if (rawProfileIds is! List<Object?> || rawSnapshot is! Map<Object?, Object?>) {
+      throw const FormatException('Invalid scoped mobile snapshot.');
+    }
+    return _ScopedSnapshotEnvelope(
+      profileIds: List<String>.unmodifiable(
+        rawProfileIds.map((Object? item) => item.toString()),
+      ),
+      snapshot: MobileSnapshot.fromJson(Map<String, Object?>.from(rawSnapshot)),
+    );
+  }
+
+  final List<String> profileIds;
+  final MobileSnapshot snapshot;
+
+  bool matchesScope(Set<String> expected) {
+    final Set<String> stored = profileIds.toSet();
+    return stored.length == profileIds.length &&
+        stored.length == expected.length &&
+        stored.containsAll(expected);
+  }
+
+  String encode() => jsonEncode(<String, Object?>{
+        'profile_ids': profileIds,
+        'snapshot': snapshot.toJson(),
+      });
+}
+
+class _ScopedSnapshotRead {
+  const _ScopedSnapshotRead.absent()
+      : present = false,
+        envelope = null;
+
+  const _ScopedSnapshotRead.invalid()
+      : present = true,
+        envelope = null;
+
+  const _ScopedSnapshotRead.valid(this.envelope) : present = true;
+
+  final bool present;
+  final _ScopedSnapshotEnvelope? envelope;
+}
+
 class MobileSnapshotCache {
   MobileSnapshotCache(this._store);
 
   static const String _prefix = 'cache.profile:';
-  static const String _suffix = ':mobile-snapshot.v1';
+  static const String _legacySuffix = ':mobile-snapshot.v1';
   static const String _householdProfileId = '__household__';
-  static const String _householdKey = '$_prefix$_householdProfileId$_suffix';
+  static const String _householdKey = '$_prefix$_householdProfileId$_legacySuffix';
+  static const String _scopedKey = '${_prefix}__scope__:mobile-snapshot.v2';
 
   final SecureKeyValueStore _store;
 
   Future<MobileSnapshot?> load(AuthSession session) async {
     if (session.profileScope.householdWide) {
-      // Once a whole-household snapshot exists it is authoritative. Per-profile
-      // rows may be leftovers from an interrupted cleanup and must never be
-      // merged back into a newer household view.
-      final _SnapshotRead household = await _readKey(
+      // A whole-household row is the only authoritative manager cache. Legacy
+      // multi-profile rows are deliberately not merged: an interrupted old
+      // generation can otherwise resurrect records deleted by a newer write.
+      final _SnapshotRead household = await _readSnapshotKey(
         _householdKey,
         session,
         deleteInvalid: false,
       );
-      if (household.snapshot != null) return household.snapshot;
-      if (household.present) {
-        // A present but unreadable/invalid authoritative row is a fail-closed
-        // barrier. Do not delete it and then resurrect stale legacy rows on a
-        // later offline launch; the next live sync will overwrite it.
-        return null;
-      }
+      return household.snapshot;
     }
 
-    final List<String> keys;
-    if (session.profileScope.householdWide) {
-      try {
-        keys = (await _store.keys(prefix: _prefix))
-            .where((String key) => key != _householdKey)
-            .toList(growable: false);
-      } on Object {
-        // Cache enumeration is optional for an online refresh. If secure
-        // storage cannot enumerate legacy rows, do not block fresh server data.
-        return null;
+    // Scoped sessions commit one encrypted envelope for the entire verified
+    // authorization scope. The single key is the generation commit point, so
+    // stale per-profile rows left by cleanup can never participate in a load.
+    final _ScopedSnapshotRead scoped = await _readScopedKey(session);
+    if (scoped.envelope != null) {
+      final _ScopedSnapshotEnvelope envelope = scoped.envelope!;
+      if (envelope.matchesScope(session.profileScope.profileIdSet)) {
+        return envelope.snapshot;
       }
-    } else {
-      keys = session.profileScope.profileIds
-          .map((String id) => '$_prefix$id$_suffix')
-          .toList(growable: false);
+      return null;
+    }
+    if (scoped.present) {
+      // A present but unreadable or mismatched authoritative envelope is a
+      // fail-closed barrier until a live sync overwrites it.
+      return null;
     }
 
-    final List<MobileSnapshot> snapshots = <MobileSnapshot>[];
-    for (final String key in keys) {
-      if (!key.endsWith(_suffix)) continue;
-      final _SnapshotRead read = await _readKey(key, session);
-      if (read.snapshot != null) snapshots.add(read.snapshot!);
-    }
-    if (snapshots.isEmpty) return null;
-    return MobileSnapshot.merge(snapshots);
+    // Safe migration path for the old format: a single authorized profile has
+    // exactly one row, so there is no partial multi-key generation to merge.
+    if (session.profileScope.profileIds.length != 1) return null;
+    final String profileId = session.profileScope.profileIds.single;
+    final _SnapshotRead legacy = await _readSnapshotKey(
+      '$_prefix$profileId$_legacySuffix',
+      session,
+    );
+    return legacy.snapshot?.forProfile(profileId);
   }
 
-  Future<_SnapshotRead> _readKey(
+  Future<_SnapshotRead> _readSnapshotKey(
     String key,
     AuthSession session, {
     bool deleteInvalid = true,
@@ -105,6 +158,28 @@ class MobileSnapshotCache {
     return const _SnapshotRead.invalid();
   }
 
+  Future<_ScopedSnapshotRead> _readScopedKey(AuthSession session) async {
+    final String? encoded;
+    try {
+      encoded = await _store.get(_scopedKey);
+    } on Object {
+      return const _ScopedSnapshotRead.invalid();
+    }
+    if (encoded == null) return const _ScopedSnapshotRead.absent();
+    if (encoded.isEmpty) return const _ScopedSnapshotRead.invalid();
+
+    try {
+      final _ScopedSnapshotEnvelope envelope = _ScopedSnapshotEnvelope.decode(encoded);
+      if (envelope.snapshot.householdId == session.householdId) {
+        return _ScopedSnapshotRead.valid(envelope);
+      }
+    } on Object {
+      // Keep an invalid authoritative row as a fail-closed barrier. A live
+      // server sync can safely overwrite the whole envelope later.
+    }
+    return const _ScopedSnapshotRead.invalid();
+  }
+
   Future<void> _deleteBestEffort(String key) async {
     try {
       await _store.delete(key);
@@ -113,15 +188,36 @@ class MobileSnapshotCache {
     }
   }
 
+  bool _isMobileSnapshotKey(String key) {
+    return key == _scopedKey || key.endsWith(_legacySuffix);
+  }
+
+  Future<void> _cleanupSupersededKeys(String authoritativeKey) async {
+    final List<String> keys;
+    try {
+      keys = await _store.keys(prefix: _prefix);
+    } on Object {
+      // The authoritative single-key write already committed. Leftovers are
+      // ignored by load(), so enumeration cleanup is optional.
+      return;
+    }
+    for (final String key in keys) {
+      if (key == authoritativeKey || !_isMobileSnapshotKey(key)) continue;
+      await _deleteBestEffort(key);
+    }
+  }
+
   Future<void> clear(AuthSession session) async {
     if (session.profileScope.householdWide) {
       for (final String key in await _store.keys(prefix: _prefix)) {
-        if (key.endsWith(_suffix)) await _store.delete(key);
+        if (_isMobileSnapshotKey(key)) await _store.delete(key);
       }
       return;
     }
+
+    await _store.delete(_scopedKey);
     for (final String profileId in session.profileScope.profileIds) {
-      await _store.delete('$_prefix$profileId$_suffix');
+      await _store.delete('$_prefix$profileId$_legacySuffix');
     }
   }
 
@@ -140,28 +236,27 @@ class MobileSnapshotCache {
         return;
       }
 
-      // Keep one authoritative whole-household snapshot. This preserves
-      // catalogue medications and stock lots that are not yet attached to a
-      // regimen, including a household that currently has no active profiles.
-      for (final String key in await _store.keys(prefix: _prefix)) {
-        if (!valid()) return;
-        if (!key.endsWith(_suffix) || key == _householdKey) continue;
-        await _store.delete(key);
-      }
+      // One whole-household key is the commit point. Catalogue medications and
+      // stock not attached to a regimen are retained, and stale scoped/legacy
+      // rows are irrelevant even if best-effort cleanup is interrupted.
+      await _cleanupSupersededKeys(_householdKey);
       return;
     }
 
-    // Cache by the server-verified authorization scope, not only by profile
-    // metadata returned in this particular sync. /profiles requests archived
-    // rows, but this also preserves scoped history if metadata is ever omitted.
-    for (final String profileId in session.profileScope.profileIdSet) {
-      if (!valid()) return;
-      final String key = '$_prefix$profileId$_suffix';
-      await _store.put(key, snapshot.forProfile(profileId).encode());
-      if (!valid()) {
-        await _store.delete(key);
-        return;
-      }
+    final List<String> profileIds = session.profileScope.profileIdSet.toList()..sort();
+    final MobileSnapshot scoped = snapshot.forProfiles(profileIds.toSet());
+    final _ScopedSnapshotEnvelope envelope = _ScopedSnapshotEnvelope(
+      profileIds: List<String>.unmodifiable(profileIds),
+      snapshot: scoped,
+    );
+    await _store.put(_scopedKey, envelope.encode());
+    if (!valid()) {
+      await _store.delete(_scopedKey);
+      return;
     }
+
+    // The authoritative envelope committed atomically as one secure-store row.
+    // Cleanup may fail or the process may stop here without affecting loads.
+    await _cleanupSupersededKeys(_scopedKey);
   }
 }

@@ -146,18 +146,35 @@ class MobileDataController extends ChangeNotifier {
     try {
       final DoseHearthDataApi api = _apiFactory(session.serverUrl);
       final String token = session.accessToken;
-      final List<Object> core = await Future.wait<Object>(
-        <Future<Object>>[
-          _requestForSync<List<MobileProfile>>(api.profiles(token)),
-          _requestForSync<List<MobileMedication>>(api.medications(token)),
-          _requestForSync<List<MobileRegimen>>(api.regimens(token)),
-          _requestForSync<List<MobileScheduledDose>>(api.today(token)),
-          _requestForSync<List<MobileDoseRecord>>(api.doseHistory(token)),
-          _requestForSync<List<MobileStockLot>>(api.stockLots(token)),
-        ],
-        eagerError: true,
-      );
+      const int maxSnapshotAttempts = 3;
+      List<Object>? core;
 
+      for (int attempt = 0; attempt < maxSnapshotAttempts; attempt++) {
+        final int revisionBefore = await _requestForSync<int>(api.dataRevision(token));
+        final List<Object> candidate = await Future.wait<Object>(
+          <Future<Object>>[
+            _requestForSync<List<MobileProfile>>(api.profiles(token)),
+            _requestForSync<List<MobileMedication>>(api.medications(token)),
+            _requestForSync<List<MobileRegimen>>(api.regimens(token)),
+            _requestForSync<List<MobileScheduledDose>>(api.today(token)),
+            _requestForSync<List<MobileDoseRecord>>(api.doseHistory(token)),
+            _requestForSync<List<MobileStockLot>>(api.stockLots(token)),
+          ],
+          eagerError: true,
+        );
+        final int revisionAfter = await _requestForSync<int>(api.dataRevision(token));
+        if (!_valid) return;
+        if (revisionBefore == revisionAfter) {
+          core = candidate;
+          break;
+        }
+      }
+
+      if (core == null) {
+        throw const AuthApiNetworkException(
+          'Household records changed repeatedly during sync. Try refreshing again.',
+        );
+      }
       if (!_valid) return;
 
       List<MobileProfile> profiles = core[0] as List<MobileProfile>;

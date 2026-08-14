@@ -4,26 +4,33 @@ This directory contains the shared Flutter application plus the retained Android
 
 The signed-in application is server-driven. After authentication, the client requests only resources authorized by the server and renders those returned records; production screens do not contain synthetic household names, medications, schedules, stock counts, or OCR results.
 
-Current real-data surfaces use the existing DoseHearth API for:
+Current real-data surfaces use the DoseHearth API for:
 
-- authorized profiles (`GET /api/v1/profiles`);
+- the household mobile-data revision used to reject mixed read generations (`GET /api/v1/mobile/data-revision`);
+- authorized profiles, including archived profiles that remain in scope (`GET /api/v1/profiles?include_archived=true`);
 - medications (`GET /api/v1/medications`);
 - regimens, including stopped regimens needed to describe dose history (`GET /api/v1/regimens?include_stopped=true`);
 - the rolling Today schedule (`GET /api/v1/schedule/today`);
-- recent dose history (`GET /api/v1/doses`);
+- recent dose history (`GET /api/v1/doses?limit=100`);
 - stock lots (`GET /api/v1/inventory/lots`).
 
+A successful sync must observe the same household data revision before and after the six correlated resource reads. If a household mutation commits during that fan-out, the pass is discarded and retried rather than being published or cached as one mixed snapshot.
+
 Manager accounts receive household-wide data, normal members receive only their linked self profile, and caregiver/guest accounts receive only explicitly delegated profiles. The client also applies a fail-closed profile filter to returned data as defense in depth; the server remains the authorization authority.
+
+The signed-in surface renders authorized profiles, Today, medications, regimens, dose history, and inventory as read-only server records. Scheduled doses preserve the server-returned local wall time and timezone, decimal quantities are not rounded to one decimal place, date-only inventory expiry values keep their stored calendar date, and regimen summaries include their stored scheduling constraints. While the signed-in surface remains open and online, data is refreshed periodically so rolling Today statuses do not remain stale indefinitely.
 
 Document capture/OCR, a dedicated attention feed, and document records are not implemented by the server yet. Mobile surfaces say so rather than displaying placeholder medical records.
 
 ## Offline data
 
-A successful sync is split into encrypted per-profile snapshots under the `cache.profile:<profile-id>:...` namespace already owned by the authorization cache-pruner contract. On Android those values are AES-GCM encrypted in SQLite and the encryption key is held by Android Keystore.
+Successful server data is stored through the encrypted `cache.profile:...` namespace owned by the authorization cache-pruner contract. On Android those values are AES-GCM encrypted in SQLite and the encryption key is held by Android Keystore.
+
+Manager sessions use one authoritative whole-household snapshot. Member/caregiver/guest sessions use one authoritative encrypted scoped envelope containing the complete current snapshot plus the exact server-verified profile-ID set. That single secure-store row is the generation commit point, so an interrupted cleanup cannot combine a new profile row with an older row and resurrect a deleted medication, dose, or stock record. Legacy multi-profile rows are never merged; only a single-profile v1 row has a safe migration fallback.
 
 The app may display the last successful encrypted snapshot while offline only while the previously verified authentication session remains non-expired. If authorization refresh reports the device offline, the data layer does **not** perform new server requests until authorization can be revalidated. Revoked profile scopes are pruned by the authentication layer, and logout/account switching clears profile caches and the pending dose outbox.
 
-There is no synthetic fallback when a server has no records or a device has no cache: the UI shows an honest empty/offline state.
+There is no synthetic fallback when a server has no records or a device has no cache. An uncached online launch displays an explicit loading state until the initial request finishes; only a completed response may produce empty-record messages.
 
 ## Android host
 

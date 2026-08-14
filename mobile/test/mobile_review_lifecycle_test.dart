@@ -49,6 +49,9 @@ class _ThrowingDeleteStore extends FakeSecureStore {
 
 class _RejectingDataApi implements DoseHearthDataApi {
   @override
+  Future<int> dataRevision(String accessToken) async => 1;
+
+  @override
   Future<List<MobileProfile>> profiles(String accessToken) async {
     throw const AuthApiHttpException(401, 'authentication required');
   }
@@ -71,6 +74,9 @@ class _RejectingDataApi implements DoseHearthDataApi {
 
 class _StallingDataApi implements DoseHearthDataApi {
   final Completer<List<MobileProfile>> stalled = Completer<List<MobileProfile>>();
+
+  @override
+  Future<int> dataRevision(String accessToken) async => 1;
 
   @override
   Future<List<MobileProfile>> profiles(String accessToken) => stalled.future;

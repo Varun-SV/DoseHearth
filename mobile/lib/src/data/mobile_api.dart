@@ -6,6 +6,7 @@ import '../auth/auth_api.dart';
 import 'mobile_models.dart';
 
 abstract interface class DoseHearthDataApi {
+  Future<int> dataRevision(String accessToken);
   Future<List<MobileProfile>> profiles(String accessToken);
   Future<List<MobileMedication>> medications(String accessToken);
   Future<List<MobileRegimen>> regimens(String accessToken);
@@ -28,6 +29,19 @@ class IoDoseHearthDataApi implements DoseHearthDataApi {
   final String _serverUrl;
   final HttpClient? _httpClient;
   final Duration _requestTimeout;
+
+  @override
+  Future<int> dataRevision(String accessToken) async {
+    final Object? decoded = await _get('/api/v1/mobile/data-revision', accessToken);
+    if (decoded is! Map<Object?, Object?>) {
+      throw const AuthApiNetworkException('DoseHearth returned an invalid data revision.');
+    }
+    final int? revision = int.tryParse(decoded['revision']?.toString() ?? '');
+    if (revision == null || revision < 0) {
+      throw const AuthApiNetworkException('DoseHearth returned an invalid data revision.');
+    }
+    return revision;
+  }
 
   @override
   Future<List<MobileProfile>> profiles(String accessToken) async =>

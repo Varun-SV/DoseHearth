@@ -12,6 +12,7 @@ class MobileScheduledDose {
     required this.doseQuantity,
     required this.doseUnit,
     required this.status,
+    this.nominalLocal,
     this.timezone,
     this.recordedAction,
     this.recordedAt,
@@ -28,6 +29,7 @@ class MobileScheduledDose {
         doseQuantity: requiredDouble(json, 'dose_quantity'),
         doseUnit: requiredText(json, 'dose_unit'),
         status: requiredText(json, 'status'),
+        nominalLocal: json['nominal_local']?.toString(),
         timezone: json['timezone']?.toString(),
         recordedAction: json['recorded_action']?.toString(),
         recordedAt: optionalDate(json['recorded_at']),
@@ -43,6 +45,7 @@ class MobileScheduledDose {
   final double doseQuantity;
   final String doseUnit;
   final String status;
+  final String? nominalLocal;
   final String? timezone;
   final String? recordedAction;
   final DateTime? recordedAt;
@@ -59,6 +62,7 @@ class MobileScheduledDose {
         'medication_id': medicationId,
         'medication_wording': medicationWording,
         'scheduled_at': scheduledAt.toUtc().toIso8601String(),
+        'nominal_local': nominalLocal,
         'dose_quantity': doseQuantity,
         'dose_unit': doseUnit,
         'status': status,
