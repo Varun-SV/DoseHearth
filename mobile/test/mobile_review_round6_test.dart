@@ -261,6 +261,44 @@ void main() {
     );
     expect(prn.scheduleSummary, contains('max 3 doses per 24 hours'));
     expect(prn.scheduleSummary, contains('minimum interval 6 hours'));
+
+    final MobileRegimen alternateDays = MobileRegimen(
+      id: 'alternate-days',
+      profileId: 'profile-1',
+      medicationId: 'med-1',
+      medicationWording: 'Alternate-day medicine',
+      status: 'active',
+      scheduleRule: const <String, Object?>{
+        'kind': 'calendar',
+        'local_times': <Object?>['08:00'],
+        'recurrence': <String, Object?>{
+          'kind': 'daily',
+          'anchor_date': '2026-08-21',
+          'interval': 2,
+        },
+      },
+      schedule: const <String, Object?>{
+        'version': 2,
+        'rules': <Object?>[
+          <String, Object?>{
+            'kind': 'calendar',
+            'local_times': <Object?>['08:00'],
+            'recurrence': <String, Object?>{
+              'kind': 'daily',
+              'anchor_date': '2026-08-21',
+              'interval': 2,
+            },
+          },
+        ],
+      },
+      doseQuantity: 1,
+      doseUnit: 'tablet',
+      homeTimezone: 'Europe/London',
+      timezoneBehavior: 'home',
+      startAt: DateTime.utc(2026, 8, 21),
+    );
+    expect(alternateDays.scheduleSummary, contains('Every 2 calendar days'));
+    expect(alternateDays.scheduleSummary, contains('08:00'));
   });
 
   test('controller retries when household revision changes during fan-out', () async {

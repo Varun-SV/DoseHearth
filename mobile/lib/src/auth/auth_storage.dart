@@ -93,12 +93,23 @@ class SecureProfileCachePruner implements ProfileCachePruner {
   /// logout must explicitly purge it to prevent one account's pending action
   /// from being replayed after another account signs in on the same device.
   static const String outboxPrefix = 'outbox/';
+  static const String reminderOutboxPrefix = 'reminder-outbox/';
+  static const String reminderSchedulePrefix = 'reminder/';
+  static const String nativeReminderActionPrefix = 'native-reminder-action/';
+  static const String deliveredReminderMarkerPrefix = 'delivered-reminder/';
 
   final SecureKeyValueStore _store;
 
   @override
   Future<void> clearAll() async {
-    for (final String prefix in <String>[profilePrefix, outboxPrefix]) {
+    for (final String prefix in <String>[
+      profilePrefix,
+      outboxPrefix,
+      reminderOutboxPrefix,
+      reminderSchedulePrefix,
+      nativeReminderActionPrefix,
+      deliveredReminderMarkerPrefix,
+    ]) {
       final List<String> keys = await _store.keys(prefix: prefix);
       for (final String key in keys) {
         await _store.delete(key);
@@ -111,6 +122,25 @@ class SecureProfileCachePruner implements ProfileCachePruner {
     Set<String> profileIds, {
     required bool householdWide,
   }) async {
+    // Outbox and native reminder records predate profile-keyed storage. A
+    // verified authorization change must therefore discard them rather than
+    // risk replaying an action created for a profile that is no longer in
+    // scope. The native bridge also cancels platform alarms/notifications;
+    // deleting these durable records remains the fail-closed fallback if that
+    // bridge is temporarily unavailable.
+    for (final String prefix in <String>[
+      outboxPrefix,
+      reminderOutboxPrefix,
+      reminderSchedulePrefix,
+      nativeReminderActionPrefix,
+      deliveredReminderMarkerPrefix,
+    ]) {
+      final List<String> keys = await _store.keys(prefix: prefix);
+      for (final String key in keys) {
+        await _store.delete(key);
+      }
+    }
+
     if (householdWide) {
       return;
     }

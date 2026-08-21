@@ -73,6 +73,11 @@ def _to_response(item: ScheduledDose) -> ScheduledDoseResponse:
         recorded_at=item.recorded_at,
         resolution_revision=item.resolution_revision,
         inventory_status=item.inventory_status,
+        reminder_policy=item.regimen.reminder_policy,
+        reminder_status=item.reminder_status,
+        reminder_revision=item.reminder_revision,
+        reminder_re_alert_count=item.reminder_re_alert_count,
+        reminder_next_alert_at=item.reminder_next_alert_at,
     )
 
 
@@ -131,6 +136,7 @@ def get_schedule(
     window_end: AwareDatetime = Query(...),
     profile_id: UUID | None = None,
     travel_timezone: str | None = Query(default=None, min_length=1, max_length=64),
+    omit_unresolved_travel_local: bool = False,
     session: Session = Depends(get_db),
 ) -> list[ScheduledDoseResponse]:
     if window_end <= window_start:
@@ -151,6 +157,7 @@ def get_schedule(
             profile_id=profile_id,
             profile_ids=scope,
             travel_timezone=travel_timezone,
+            omit_unresolved_travel_local=omit_unresolved_travel_local,
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error

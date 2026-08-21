@@ -13,7 +13,16 @@ from sqlalchemy.orm import Session
 from dosehearth.access import accessible_medication_ids, accessible_profile_ids
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import AuditEvent, DoseEvent, Medication, Profile, Regimen, StockLot
+from dosehearth.models import (
+    AuditEvent,
+    CaregiverAlert,
+    DoseEvent,
+    Medication,
+    Profile,
+    Regimen,
+    ReminderInteraction,
+    StockLot,
+)
 from dosehearth.schemas import (
     MedicationCreate,
     MedicationResponse,
@@ -30,6 +39,8 @@ MOBILE_AUDIT_TARGET_TYPES = (
     "regimen",
     "dose_event",
     "stock_lot",
+    "reminder_interaction",
+    "caregiver_alert",
 )
 
 
@@ -59,6 +70,14 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             StockLot.household_id == principal.household_id,
             StockLot.medication_id.in_(medication_scope),
         )
+        reminder_interaction_ids = select(ReminderInteraction.id).where(
+            ReminderInteraction.household_id == principal.household_id,
+            ReminderInteraction.profile_id.in_(profile_scope),
+        )
+        caregiver_alert_ids = select(CaregiverAlert.id).where(
+            CaregiverAlert.household_id == principal.household_id,
+            CaregiverAlert.profile_id.in_(profile_scope),
+        )
         visible_target = or_(
             and_(AuditEvent.target_type == "profile", AuditEvent.target_id.in_(profile_scope)),
             and_(AuditEvent.target_type == "regimen", AuditEvent.target_id.in_(regimen_ids)),
@@ -70,6 +89,14 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             and_(
                 AuditEvent.target_type == "stock_lot",
                 AuditEvent.target_id.in_(stock_lot_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "reminder_interaction",
+                AuditEvent.target_id.in_(reminder_interaction_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "caregiver_alert",
+                AuditEvent.target_id.in_(caregiver_alert_ids),
             ),
         )
         count = session.scalar(

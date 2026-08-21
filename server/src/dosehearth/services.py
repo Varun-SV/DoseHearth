@@ -7,12 +7,11 @@ functions, and persists the results.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select
@@ -39,14 +38,22 @@ from dosehearth.domain.scheduling import (
 )
 from dosehearth.domain.scheduling import RoutineAnchor as DomainRoutineAnchor
 from dosehearth.models import (
+    Account,
     AuditEvent,
+    CaregiverAlert,
     DoseEvent,
     Household,
     InventoryTransaction,
     Medication,
+    Membership,
+    NotificationDelivery,
+    NotificationSettings,
     OccurrenceState,
     Profile,
+    PushSubscription,
     Regimen,
+    ReminderInteraction,
+    ReminderState,
     RoutineAnchor,
     RoutineAnchorOverride,
     RoutineEvent,
@@ -59,12 +66,9 @@ from dosehearth.schemas import (
     ElapsedScheduleRuleV2,
     PrnScheduleRuleV2,
     RelativeScheduleRuleV2,
+    ReminderPolicy,
     SchedulePlanV2,
 )
-
-# How long after its scheduled instant a dose is still presented as "due"
-# rather than "overdue". Escalation policy is a separate concern.
-DUE_GRACE = timedelta(minutes=int(os.getenv("DOSEHEARTH_DUE_GRACE_MINUTES", "60")))
 
 NOT_MEDICAL_ADVICE = "Forecast from recorded inventory and regimen only; it is not medical advice."
 
@@ -89,6 +93,10 @@ class ScheduledDose:
     recorded_at: datetime | None
     resolution_revision: int
     inventory_status: str
+    reminder_status: str
+    reminder_revision: int
+    reminder_re_alert_count: int
+    reminder_next_alert_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +104,21 @@ class RecordedDose:
     event: DoseEvent
     inventory_applied: bool
     duplicate: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedReminderInteraction:
+    interaction: ReminderInteraction
+    state: ReminderState
+    duplicate: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReminderAdvanceResult:
+    scanned_occurrences: int = 0
+    alerts_created: int = 0
+    alerts_resolved: int = 0
+    deliveries_queued: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +137,13 @@ def parse_schedule_plan(raw: dict[str, Any]) -> SchedulePlanV2:
         return SchedulePlanV2.model_validate(raw)
     except ValueError as error:
         raise ServiceError("stored regimen has an invalid Schedule Model V2 document") from error
+
+
+def parse_reminder_policy(raw: dict[str, Any] | None) -> ReminderPolicy:
+    try:
+        return ReminderPolicy.model_validate(raw or {})
+    except ValueError as error:
+        raise ServiceError("stored regimen has an invalid reminder policy") from error
 
 
 def conversion_graph(medication: Medication) -> ConversionGraph:
@@ -349,6 +379,9 @@ def build_schedule(
 
     events_by_occurrence = _events_by_occurrence(session, household_id, regimens)
     states_by_occurrence = _states_by_occurrence(session, household_id, regimens)
+    reminder_states_by_occurrence = _reminder_states_by_occurrence(
+        session, household_id, regimens
+    )
 
     scheduled: list[ScheduledDose] = []
     for regimen in regimens:
@@ -358,6 +391,7 @@ def build_schedule(
         ):
             event = events_by_occurrence.get(occurrence.occurrence_id)
             state = states_by_occurrence.get(occurrence.occurrence_id)
+            reminder_state = reminder_states_by_occurrence.get(occurrence.occurrence_id)
             scheduled.append(
                 ScheduledDose(
                     occurrence=occurrence,
@@ -365,11 +399,24 @@ def build_schedule(
                     profile=regimen.profile,
                     medication=regimen.medication,
                     dose_variant=plan.variant(occurrence.dose_variant),
-                    status=_status_for(occurrence, event, moment),
+                    status=_status_for(
+                        occurrence,
+                        event,
+                        moment,
+                        parse_reminder_policy(regimen.reminder_policy),
+                    ),
                     recorded_action=event.action if event else None,
                     recorded_at=event.recorded_at if event else None,
                     resolution_revision=event.revision if event else 0,
                     inventory_status=(state.inventory_status if state else "not_required"),
+                    reminder_status=(reminder_state.status if reminder_state else "pending"),
+                    reminder_revision=(reminder_state.revision if reminder_state else 0),
+                    reminder_re_alert_count=(
+                        reminder_state.re_alert_count if reminder_state else 0
+                    ),
+                    reminder_next_alert_at=(
+                        reminder_state.next_alert_at if reminder_state else None
+                    ),
                 )
             )
 
@@ -403,12 +450,29 @@ def _states_by_occurrence(
     return {state.occurrence_id: state for state in states}
 
 
-def _status_for(occurrence: Occurrence, event: DoseEvent | None, moment: datetime) -> str:
+def _reminder_states_by_occurrence(
+    session: Session, household_id: UUID, regimens: list[Regimen]
+) -> dict[UUID, ReminderState]:
+    states = session.scalars(
+        select(ReminderState).where(
+            ReminderState.household_id == household_id,
+            ReminderState.regimen_id.in_([regimen.id for regimen in regimens]),
+        )
+    )
+    return {state.occurrence_id: state for state in states}
+
+
+def _status_for(
+    occurrence: Occurrence,
+    event: DoseEvent | None,
+    moment: datetime,
+    policy: ReminderPolicy,
+) -> str:
     if event is not None:
         return event.action
     if occurrence.scheduled_at > moment:
         return "upcoming"
-    if moment - occurrence.scheduled_at <= DUE_GRACE:
+    if moment - occurrence.scheduled_at <= timedelta(minutes=policy.due_grace_minutes):
         return "due"
     return "overdue"
 
@@ -562,12 +626,46 @@ def record_dose(
     device_id: UUID,
     device_sequence: int,
     note: str | None = None,
+    event_id: UUID | None = None,
 ) -> RecordedDose:
     """Record a dose action and, for a confirmed dose, consume stock.
 
     Idempotent on ``(household_id, device_id, device_sequence)`` so an offline
     client replaying its outbox cannot double-log a dose.
     """
+
+    existing_by_id = session.get(DoseEvent, event_id) if event_id is not None else None
+    if existing_by_id is not None:
+        same_request = (
+            existing_by_id.household_id == household_id
+            and existing_by_id.device_id == device_id
+            and existing_by_id.regimen_id == regimen.id
+            and existing_by_id.occurrence_id == occurrence_id
+            and (
+                occurrence_kind is None
+                or existing_by_id.occurrence_kind == occurrence_kind
+            )
+            and (rule_id is None or existing_by_id.rule_id == rule_id)
+            and (
+                dose_variant_id is None
+                or existing_by_id.dose_variant_id == dose_variant_id
+            )
+            and existing_by_id.action == action
+            and existing_by_id.occurred_at.astimezone(UTC)
+            == occurred_at.astimezone(UTC)
+            and existing_by_id.note == note
+        )
+        if not same_request:
+            raise ServiceError(
+                "event ID was already used with a different dose-event payload",
+                status_code=409,
+            )
+        return RecordedDose(
+            event=existing_by_id,
+            inventory_applied=existing_by_id.inventory_status
+            in {"applied", "compensated"},
+            duplicate=True,
+        )
 
     existing = session.scalar(
         select(DoseEvent).where(
@@ -654,6 +752,7 @@ def record_dose(
             )
 
     event = DoseEvent(
+        id=event_id or uuid4(),
         household_id=household_id,
         profile_id=regimen.profile_id,
         regimen_id=regimen.id,
@@ -717,6 +816,8 @@ def record_dose(
         state.action = event.action
         state.inventory_status = event.inventory_status
 
+    _resolve_reminder_after_dose(session, household_id, occurrence_id, event.recorded_at)
+
     session.add(
         AuditEvent(
             household_id=household_id,
@@ -740,6 +841,590 @@ def record_dose(
         event=event,
         inventory_applied=event.inventory_status in {"applied", "compensated"},
         duplicate=False,
+    )
+
+
+def _resolve_reminder_after_dose(
+    session: Session,
+    household_id: UUID,
+    occurrence_id: UUID,
+    resolved_at: datetime,
+) -> None:
+    reminder = session.scalar(
+        select(ReminderState)
+        .where(
+            ReminderState.household_id == household_id,
+            ReminderState.occurrence_id == occurrence_id,
+        )
+        .with_for_update()
+    )
+    if reminder is not None:
+        if reminder.status != "resolved":
+            reminder.revision += 1
+        reminder.status = "resolved"
+        reminder.next_alert_at = None
+        reminder.snoozed_until = None
+        reminder.updated_at = resolved_at
+
+    alert = session.scalar(
+        select(CaregiverAlert)
+        .where(
+            CaregiverAlert.household_id == household_id,
+            CaregiverAlert.occurrence_id == occurrence_id,
+        )
+        .with_for_update()
+    )
+    if alert is None or alert.status == "resolved":
+        return
+    alert.status = "resolved"
+    alert.resolved_at = resolved_at
+    alert.updated_at = resolved_at
+    for delivery in session.scalars(
+        select(NotificationDelivery).where(
+            NotificationDelivery.alert_id == alert.id,
+            NotificationDelivery.status == "pending",
+        )
+    ):
+        delivery.status = "cancelled"
+        delivery.last_error = "alert resolved before delivery"
+
+
+def _scheduled_occurrence_for_reminder(
+    session: Session,
+    regimen: Regimen,
+    occurrence_id: UUID,
+    scheduled_at: datetime,
+) -> Occurrence:
+    candidates = occurrences_for_regimen(
+        session,
+        regimen,
+        scheduled_at - timedelta(days=4),
+        scheduled_at + timedelta(days=4),
+    )
+    occurrence = next(
+        (item for item in candidates if item.occurrence_id == occurrence_id),
+        None,
+    )
+    if occurrence is None:
+        raise ServiceError(
+            "occurrence_id is not a generated scheduled occurrence for this regimen",
+            status_code=422,
+        )
+    return occurrence
+
+
+def record_reminder_interaction(
+    session: Session,
+    *,
+    household_id: UUID,
+    actor_account_id: UUID,
+    regimen: Regimen,
+    occurrence_id: UUID,
+    scheduled_at: datetime,
+    expected_revision: int,
+    interaction: str,
+    snooze_until: datetime | None,
+    occurred_at: datetime,
+    device_id: UUID,
+    device_sequence: int,
+    event_id: UUID | None = None,
+) -> RecordedReminderInteraction:
+    """Persist a reminder action without resolving the medicine occurrence."""
+
+    existing_by_id = (
+        session.get(ReminderInteraction, event_id) if event_id is not None else None
+    )
+    if existing_by_id is not None:
+        same_request = (
+            existing_by_id.household_id == household_id
+            and existing_by_id.device_id == device_id
+            and existing_by_id.regimen_id == regimen.id
+            and existing_by_id.occurrence_id == occurrence_id
+            and existing_by_id.interaction == interaction
+            and existing_by_id.occurred_at.astimezone(UTC)
+            == occurred_at.astimezone(UTC)
+            and (
+                (existing_by_id.snooze_until is None and snooze_until is None)
+                or (
+                    existing_by_id.snooze_until is not None
+                    and snooze_until is not None
+                    and existing_by_id.snooze_until.astimezone(UTC)
+                    == snooze_until.astimezone(UTC)
+                )
+            )
+        )
+        if not same_request:
+            raise ServiceError(
+                "event ID was already used with a different reminder payload",
+                status_code=409,
+            )
+        state = session.scalar(
+            select(ReminderState).where(
+                ReminderState.household_id == household_id,
+                ReminderState.occurrence_id == occurrence_id,
+            )
+        )
+        if state is None:
+            raise ServiceError("reminder state is missing", status_code=409)
+        return RecordedReminderInteraction(existing_by_id, state, True)
+
+    existing = session.scalar(
+        select(ReminderInteraction).where(
+            ReminderInteraction.household_id == household_id,
+            ReminderInteraction.device_id == device_id,
+            ReminderInteraction.device_sequence == device_sequence,
+        )
+    )
+    if existing is not None:
+        same_request = (
+            existing.regimen_id == regimen.id
+            and existing.occurrence_id == occurrence_id
+            and existing.interaction == interaction
+            and existing.occurred_at.astimezone(UTC) == occurred_at.astimezone(UTC)
+            and (
+                (existing.snooze_until is None and snooze_until is None)
+                or (
+                    existing.snooze_until is not None
+                    and snooze_until is not None
+                    and existing.snooze_until.astimezone(UTC)
+                    == snooze_until.astimezone(UTC)
+                )
+            )
+        )
+        if not same_request:
+            raise ServiceError(
+                "device sequence was already used with a different reminder payload",
+                status_code=409,
+            )
+        state = session.scalar(
+            select(ReminderState).where(
+                ReminderState.household_id == household_id,
+                ReminderState.occurrence_id == occurrence_id,
+            )
+        )
+        if state is None:
+            raise ServiceError("reminder state is missing", status_code=409)
+        return RecordedReminderInteraction(existing, state, True)
+
+    occurrence = _scheduled_occurrence_for_reminder(
+        session, regimen, occurrence_id, scheduled_at
+    )
+    state = session.scalar(
+        select(ReminderState)
+        .where(
+            ReminderState.household_id == household_id,
+            ReminderState.occurrence_id == occurrence_id,
+        )
+        .with_for_update()
+    )
+    current_revision = state.revision if state is not None else 0
+    if expected_revision != current_revision:
+        raise ServiceError(
+            f"reminder revision conflict: expected {expected_revision}, "
+            f"current revision is {current_revision}",
+            status_code=409,
+        )
+
+    row = ReminderInteraction(
+        id=event_id or uuid4(),
+        household_id=household_id,
+        profile_id=regimen.profile_id,
+        regimen_id=regimen.id,
+        occurrence_id=occurrence_id,
+        scheduled_at=occurrence.scheduled_at,
+        interaction=interaction,
+        snooze_until=snooze_until,
+        occurred_at=occurred_at,
+        recorded_by=actor_account_id,
+        device_id=device_id,
+        device_sequence=device_sequence,
+    )
+    session.add(row)
+    session.flush()
+
+    dose_state = session.scalar(
+        select(OccurrenceState.id).where(
+            OccurrenceState.household_id == household_id,
+            OccurrenceState.occurrence_id == occurrence_id,
+        )
+    )
+    policy = parse_reminder_policy(regimen.reminder_policy)
+    next_alert_at: datetime | None = None
+    re_alert_count = state.re_alert_count if state is not None else 0
+    terminal_status = (
+        state.status
+        if state is not None and state.status in {"acknowledged", "resolved"}
+        else None
+    )
+    status = "resolved" if dose_state is not None else (terminal_status or "due")
+    if dose_state is not None or terminal_status is not None:
+        next_alert_at = None
+    elif interaction == "snoozed":
+        status = "snoozed"
+        next_alert_at = snooze_until
+    elif interaction == "re_alerted":
+        re_alert_count += 1
+        if re_alert_count < policy.max_re_alerts:
+            next_alert_at = occurred_at + timedelta(
+                minutes=policy.re_alert_interval_minutes
+            )
+    elif re_alert_count < policy.max_re_alerts:
+        next_alert_at = occurred_at + timedelta(minutes=policy.re_alert_interval_minutes)
+    state_snoozed_until = snooze_until if status == "snoozed" else None
+
+    if state is None:
+        state = ReminderState(
+            household_id=household_id,
+            profile_id=regimen.profile_id,
+            regimen_id=regimen.id,
+            occurrence_id=occurrence_id,
+            scheduled_at=occurrence.scheduled_at,
+            status=status,
+            revision=1,
+            re_alert_count=re_alert_count,
+            next_alert_at=next_alert_at,
+            snoozed_until=state_snoozed_until,
+            last_interaction_id=row.id,
+        )
+        session.add(state)
+    else:
+        state.status = status
+        state.revision += 1
+        state.re_alert_count = re_alert_count
+        state.next_alert_at = next_alert_at
+        state.snoozed_until = state_snoozed_until
+        state.last_interaction_id = row.id
+    record_audit(
+        session,
+        household_id,
+        actor_account_id,
+        "reminder.interaction_recorded",
+        "reminder_interaction",
+        row.id,
+        {
+            "occurrence_id": str(occurrence_id),
+            "interaction": interaction,
+            "revision": state.revision,
+        },
+    )
+    try:
+        session.flush()
+    except IntegrityError as error:
+        session.rollback()
+        raise ServiceError(
+            "another device changed this reminder; refresh and retry",
+            status_code=409,
+        ) from error
+    return RecordedReminderInteraction(row, state, False)
+
+
+def _subscription_can_receive(
+    session: Session,
+    subscription: PushSubscription,
+    moment: datetime,
+) -> bool:
+    membership = session.scalar(
+        select(Membership).where(
+            Membership.household_id == subscription.household_id,
+            Membership.account_id == subscription.account_id,
+        )
+    )
+    account = session.get(Account, subscription.account_id)
+    return not (
+        membership is None
+        or not membership.is_current(moment)
+        or membership.role != "manager"
+        or account is None
+        or not account.is_active
+    )
+
+
+def _add_delivery(
+    session: Session,
+    alert: CaregiverAlert,
+    channel: str,
+    recipient_key: str,
+    moment: datetime,
+    *,
+    error: str | None = None,
+) -> bool:
+    existing = session.scalar(
+        select(NotificationDelivery).where(
+            NotificationDelivery.alert_id == alert.id,
+            NotificationDelivery.channel == channel,
+            NotificationDelivery.recipient_key == recipient_key,
+        )
+    )
+    if existing is not None:
+        if error is None and existing.status == "failed" and existing.attempts == 0:
+            existing.status = "pending"
+            existing.next_attempt_at = moment
+            existing.last_error = None
+            return True
+        return False
+    session.add(
+        NotificationDelivery(
+            household_id=alert.household_id,
+            alert_id=alert.id,
+            channel=channel,
+            recipient_key=recipient_key,
+            status="failed" if error else "pending",
+            attempts=0,
+            next_attempt_at=moment,
+            last_error=error,
+        )
+    )
+    return error is None
+
+
+def _cancel_configuration_placeholder(
+    session: Session,
+    alert: CaregiverAlert,
+    channel: str,
+) -> None:
+    """Retire the durable warning once a channel has real destinations.
+
+    A missing configuration is persisted as a failed delivery so it remains
+    visible in Delivery health. Once the operator fixes that channel, the
+    placeholder must not remain as a retryable phantom recipient alongside
+    the newly queued real deliveries.
+    """
+
+    placeholder = session.scalar(
+        select(NotificationDelivery).where(
+            NotificationDelivery.alert_id == alert.id,
+            NotificationDelivery.channel == channel,
+            NotificationDelivery.recipient_key == "configuration-missing",
+        )
+    )
+    if placeholder is not None and placeholder.status == "failed":
+        placeholder.status = "cancelled"
+        placeholder.last_error = "configuration resolved; real destinations queued"
+
+
+def _queue_alert_deliveries(
+    session: Session,
+    alert: CaregiverAlert,
+    policy: ReminderPolicy,
+    moment: datetime,
+) -> int:
+    settings = session.get(NotificationSettings, alert.household_id)
+    queued = 0
+    if "push" in policy.channels:
+        push_ready = bool(
+            settings
+            and settings.relay_mode != "disabled"
+            and settings.relay_url
+        )
+        subscriptions = [
+            item
+            for item in session.scalars(
+                select(PushSubscription).where(
+                    PushSubscription.household_id == alert.household_id,
+                    PushSubscription.enabled.is_(True),
+                )
+            )
+            if _subscription_can_receive(session, item, moment)
+        ]
+        if push_ready and subscriptions:
+            _cancel_configuration_placeholder(session, alert, "push")
+            for subscription in subscriptions:
+                queued += int(
+                    _add_delivery(
+                        session,
+                        alert,
+                        "push",
+                        subscription.opaque_handle,
+                        moment,
+                    )
+                )
+        else:
+            _add_delivery(
+                session,
+                alert,
+                "push",
+                "configuration-missing",
+                moment,
+                error=(
+                    "push relay is not configured"
+                    if not push_ready
+                    else "no authorized push subscriptions"
+                ),
+            )
+
+    if "smtp" in policy.channels:
+        smtp_ready = bool(
+            settings
+            and settings.smtp_enabled
+            and settings.smtp_host
+            and settings.smtp_from_address
+            and settings.smtp_recipients
+        )
+        if smtp_ready and settings is not None:
+            _cancel_configuration_placeholder(session, alert, "smtp")
+            for recipient in settings.smtp_recipients:
+                queued += int(
+                    _add_delivery(session, alert, "smtp", recipient, moment)
+                )
+        else:
+            _add_delivery(
+                session,
+                alert,
+                "smtp",
+                "configuration-missing",
+                moment,
+                error="SMTP delivery is not fully configured",
+            )
+
+    if "webhook" in policy.channels:
+        webhook_ready = bool(
+            settings and settings.webhook_enabled and settings.webhook_url
+        )
+        if webhook_ready and settings is not None and settings.webhook_url is not None:
+            _cancel_configuration_placeholder(session, alert, "webhook")
+            queued += int(
+                _add_delivery(
+                    session,
+                    alert,
+                    "webhook",
+                    settings.webhook_url,
+                    moment,
+                )
+            )
+        else:
+            _add_delivery(
+                session,
+                alert,
+                "webhook",
+                "configuration-missing",
+                moment,
+                error="webhook delivery is not configured",
+            )
+    return queued
+
+
+def advance_reminders(
+    session: Session,
+    household_id: UUID,
+    *,
+    now: datetime | None = None,
+) -> ReminderAdvanceResult:
+    """Advance unresolved occurrences into the caregiver Attention inbox."""
+
+    moment = now or datetime.now(UTC)
+    alerts_resolved = 0
+    open_alerts = list(
+        session.scalars(
+            select(CaregiverAlert).where(
+                CaregiverAlert.household_id == household_id,
+                CaregiverAlert.status != "resolved",
+            )
+        )
+    )
+    resolved_ids = set(
+        session.scalars(
+            select(OccurrenceState.occurrence_id).where(
+                OccurrenceState.household_id == household_id,
+                OccurrenceState.occurrence_id.in_(
+                    [item.occurrence_id for item in open_alerts]
+                ),
+            )
+        )
+    ) if open_alerts else set()
+    for alert in open_alerts:
+        if alert.occurrence_id in resolved_ids:
+            _resolve_reminder_after_dose(
+                session, household_id, alert.occurrence_id, moment
+            )
+            alerts_resolved += 1
+
+    scheduled = build_schedule(
+        session,
+        household_id,
+        moment - timedelta(days=8),
+        moment + timedelta(minutes=1),
+        now=moment,
+    )
+    alerts_created = 0
+    deliveries_queued = 0
+    for item in scheduled:
+        if item.recorded_action is not None:
+            continue
+        policy = parse_reminder_policy(item.regimen.reminder_policy)
+        if not policy.enabled or item.occurrence.scheduled_at > moment:
+            continue
+
+        state = session.scalar(
+            select(ReminderState).where(
+                ReminderState.household_id == household_id,
+                ReminderState.occurrence_id == item.occurrence.occurrence_id,
+            )
+        )
+        if state is None:
+            state = ReminderState(
+                household_id=household_id,
+                profile_id=item.profile.id,
+                regimen_id=item.regimen.id,
+                occurrence_id=item.occurrence.occurrence_id,
+                scheduled_at=item.occurrence.scheduled_at,
+                status="due",
+                revision=0,
+                re_alert_count=0,
+                next_alert_at=item.occurrence.scheduled_at
+                + timedelta(minutes=policy.re_alert_interval_minutes),
+            )
+            session.add(state)
+
+        escalation_at = item.occurrence.scheduled_at + timedelta(
+            minutes=policy.escalation_after_minutes
+        )
+        if moment < escalation_at or state.status in {"acknowledged", "resolved"}:
+            continue
+        was_notified = state.status == "notified"
+        if not was_notified:
+            state.status = "escalation_due"
+        alert = session.scalar(
+            select(CaregiverAlert).where(
+                CaregiverAlert.household_id == household_id,
+                CaregiverAlert.occurrence_id == item.occurrence.occurrence_id,
+            )
+        )
+        if alert is None:
+            alert = CaregiverAlert(
+                household_id=household_id,
+                profile_id=item.profile.id,
+                regimen_id=item.regimen.id,
+                occurrence_id=item.occurrence.occurrence_id,
+                scheduled_at=item.occurrence.scheduled_at,
+                status="open",
+                reason="unresolved_overdue",
+            )
+            session.add(alert)
+            session.flush()
+            alerts_created += 1
+            record_audit(
+                session,
+                household_id,
+                None,
+                "reminder.escalation_due",
+                "caregiver_alert",
+                alert.id,
+                {"occurrence_id": str(alert.occurrence_id)},
+            )
+        if alert.status == "open":
+            deliveries_queued += _queue_alert_deliveries(
+                session, alert, policy, moment
+            )
+            if not was_notified:
+                state.status = "notified"
+                state.revision += 1
+
+    session.flush()
+    return ReminderAdvanceResult(
+        scanned_occurrences=len(scheduled),
+        alerts_created=alerts_created,
+        alerts_resolved=alerts_resolved,
+        deliveries_queued=deliveries_queued,
     )
 
 

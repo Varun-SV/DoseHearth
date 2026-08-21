@@ -1,6 +1,7 @@
 // Administrative records returned by the user's self-hosted DoseHearth server.
 // These models display stored data only; they do not calculate or recommend treatment.
 import 'model_parsing.dart';
+import 'schedule_models.dart';
 
 class MobileProfile {
   const MobileProfile({required this.id, required this.displayName, required this.profileType, this.timezone, this.locale, this.archivedAt});
@@ -30,67 +31,233 @@ class MobileMedication {
 }
 
 class MobileRegimen {
-  const MobileRegimen({required this.id, required this.profileId, required this.medicationId, required this.medicationWording, required this.status, required this.scheduleRule, required this.doseQuantity, required this.doseUnit, required this.homeTimezone, required this.timezoneBehavior, this.instructionsAsWritten, this.startAt, this.endAt});
-  factory MobileRegimen.fromJson(Map<String, Object?> json) => MobileRegimen(id: requiredText(json, 'id'), profileId: requiredText(json, 'profile_id'), medicationId: requiredText(json, 'medication_id'), medicationWording: requiredText(json, 'medication_wording'), status: requiredText(json, 'status'), scheduleRule: requiredObjectMap(json, 'schedule_rule'), doseQuantity: requiredDouble(json, 'dose_quantity'), doseUnit: requiredText(json, 'dose_unit'), homeTimezone: requiredText(json, 'home_timezone'), timezoneBehavior: requiredText(json, 'timezone_behavior'), instructionsAsWritten: json['instructions_as_written']?.toString(), startAt: requiredDate(json, 'start_at'), endAt: optionalDate(json['end_at']));
+  const MobileRegimen({
+    required this.id,
+    required this.profileId,
+    required this.medicationId,
+    required this.medicationWording,
+    required this.status,
+    required this.scheduleRule,
+    required this.doseQuantity,
+    required this.doseUnit,
+    required this.homeTimezone,
+    required this.timezoneBehavior,
+    this.schedule = const <String, Object?>{},
+    this.reminderPolicy = const MobileReminderPolicy(),
+    this.instructionsAsWritten,
+    this.startAt,
+    this.endAt,
+    this.stoppedAt,
+  });
+
+  factory MobileRegimen.fromJson(Map<String, Object?> json) {
+    final Object? rawSchedule = json['schedule'];
+    final Object? rawPolicy = json['reminder_policy'];
+    return MobileRegimen(
+      id: requiredText(json, 'id'),
+      profileId: requiredText(json, 'profile_id'),
+      medicationId: requiredText(json, 'medication_id'),
+      medicationWording: requiredText(json, 'medication_wording'),
+      status: requiredText(json, 'status'),
+      scheduleRule: requiredObjectMap(json, 'schedule_rule'),
+      schedule: rawSchedule is Map<Object?, Object?>
+          ? Map<String, Object?>.from(rawSchedule)
+          : const <String, Object?>{},
+      doseQuantity: requiredDouble(json, 'dose_quantity'),
+      doseUnit: requiredText(json, 'dose_unit'),
+      homeTimezone: requiredText(json, 'home_timezone'),
+      timezoneBehavior: requiredText(json, 'timezone_behavior'),
+      reminderPolicy: rawPolicy is Map<Object?, Object?>
+          ? MobileReminderPolicy.fromJson(Map<String, Object?>.from(rawPolicy))
+          : const MobileReminderPolicy(),
+      instructionsAsWritten: json['instructions_as_written']?.toString(),
+      startAt: requiredDate(json, 'start_at'),
+      endAt: optionalDate(json['end_at']),
+      stoppedAt: optionalDate(json['stopped_at']),
+    );
+  }
   final String id;
   final String profileId;
   final String medicationId;
   final String medicationWording;
   final String status;
   final Map<String, Object?> scheduleRule;
+  final Map<String, Object?> schedule;
   final double doseQuantity;
   final String doseUnit;
   final String homeTimezone;
   final String timezoneBehavior;
+  final MobileReminderPolicy reminderPolicy;
   final String? instructionsAsWritten;
   final DateTime? startAt;
   final DateTime? endAt;
+  final DateTime? stoppedAt;
 
-  String get scheduleSummary {
-    final String kind = scheduleRule['kind']?.toString() ?? 'schedule';
-    final String behavior = timezoneBehavior.replaceAll('_', ' ');
-    if (kind == 'fixed') {
-      final Object? rawTimes = scheduleRule['local_times'];
-      final List<String> times = rawTimes is List<Object?>
-          ? rawTimes.map((Object? item) => item.toString()).toList(growable: false)
-          : const <String>[];
-      final Object? rawWeekdays = scheduleRule['weekdays'];
-      final List<int> weekdays = rawWeekdays is List<Object?>
-          ? rawWeekdays
-              .map((Object? item) => int.tryParse(item.toString()))
-              .whereType<int>()
-              .toList(growable: false)
-          : List<int>.generate(7, (int index) => index);
-      final List<String> dayNames = <String>[
-        for (final int day in weekdays)
-          if (day >= 0 && day < _weekdayNames.length) _weekdayNames[day],
-      ];
-      final String days = dayNames.length == 7 ? 'Daily' : dayNames.join(', ');
-      final String timeText = times.isEmpty ? 'unspecified times' : times.join(', ');
-      final String ambiguity = scheduleRule['ambiguous_time_policy']?.toString() ?? 'earlier';
-      return '$days at $timeText · $homeTimezone · $behavior · DST overlap: $ambiguity';
+  Map<String, Object?>? get firstPrnRule {
+    final Object? rawRules = schedule['rules'];
+    if (rawRules is List<Object?>) {
+      for (final Object? raw in rawRules) {
+        if (raw is Map<Object?, Object?> && raw['kind'] == 'prn') {
+          return Map<String, Object?>.from(raw);
+        }
+      }
     }
-    if (kind == 'interval') {
-      final double? hours = optionalDouble(scheduleRule['every_hours']);
-      final String interval = hours == null ? 'Interval schedule' : 'Every ${formatNumber(hours)} hours';
-      final String anchor = scheduleRule['anchor_utc']?.toString().trim() ?? '';
-      return '$interval${anchor.isEmpty ? '' : ' from $anchor'} · $behavior';
-    }
-    if (kind == 'prn') {
-      final String maxDoses = scheduleRule['max_doses']?.toString() ?? '?';
-      final double? window = optionalDouble(scheduleRule['rolling_window_hours']);
-      final double? minimum = optionalDouble(scheduleRule['minimum_interval_hours']);
-      final String windowText = window == null ? '? hours' : '${formatNumber(window)} hours';
-      final String minimumText = minimum == null
-          ? 'no minimum interval recorded'
-          : 'minimum interval ${formatNumber(minimum)} hours';
-      return 'As needed · max $maxDoses doses per $windowText · $minimumText · $behavior';
-    }
-    return 'Scheduled · $homeTimezone · $behavior';
+    return scheduleRule['kind'] == 'prn' ? scheduleRule : null;
   }
 
-  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'profile_id': profileId, 'medication_id': medicationId, 'medication_wording': medicationWording, 'status': status, 'schedule_rule': scheduleRule, 'dose_quantity': doseQuantity, 'dose_unit': doseUnit, 'home_timezone': homeTimezone, 'timezone_behavior': timezoneBehavior, 'instructions_as_written': instructionsAsWritten, 'start_at': startAt?.toUtc().toIso8601String(), 'end_at': endAt?.toUtc().toIso8601String()};
+  String get scheduleSummary {
+    final String behavior = timezoneBehavior.replaceAll('_', ' ');
+    final Object? rawRules = schedule['rules'];
+    final List<Map<String, Object?>> rules = rawRules is List<Object?>
+        ? rawRules
+            .whereType<Map<Object?, Object?>>()
+            .map(Map<String, Object?>.from)
+            .toList(growable: false)
+        : <Map<String, Object?>>[scheduleRule];
+    final List<String> descriptions = rules
+        .map(_describeScheduleRule)
+        .where((String item) => item.isNotEmpty)
+        .toList(growable: false);
+    final String rulesText = descriptions.isEmpty
+        ? 'Scheduled'
+        : descriptions.join(' + ');
+    return '$rulesText · $homeTimezone · $behavior';
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        'profile_id': profileId,
+        'medication_id': medicationId,
+        'medication_wording': medicationWording,
+        'status': status,
+        'schedule_rule': scheduleRule,
+        'schedule': schedule,
+        'dose_quantity': doseQuantity,
+        'dose_unit': doseUnit,
+        'home_timezone': homeTimezone,
+        'timezone_behavior': timezoneBehavior,
+        'reminder_policy': reminderPolicy.toJson(),
+        'instructions_as_written': instructionsAsWritten,
+        'start_at': startAt?.toUtc().toIso8601String(),
+        'end_at': endAt?.toUtc().toIso8601String(),
+        'stopped_at': stoppedAt?.toUtc().toIso8601String(),
+      };
 }
+
+String _describeScheduleRule(Map<String, Object?> rule) {
+  final String kind = rule['kind']?.toString() ?? 'schedule';
+  if (kind == 'fixed' || kind == 'calendar') {
+    final Object? rawTimes = rule['local_times'];
+    final List<String> times = rawTimes is List<Object?>
+        ? rawTimes
+            .map((Object? item) => item.toString())
+            .toList(growable: false)
+        : const <String>[];
+    final Map<String, Object?> recurrence =
+        rule['recurrence'] is Map<Object?, Object?>
+            ? Map<String, Object?>.from(
+                rule['recurrence']! as Map<Object?, Object?>,
+              )
+            : rule;
+    final String recurrenceText = _describeRecurrence(recurrence);
+    final String timeText =
+        times.isEmpty ? 'unspecified times' : times.join(', ');
+    final String ambiguity =
+        rule['ambiguous_time_policy']?.toString() ?? 'earlier';
+    final int included = _listLength(rule['included_dates']);
+    final int excluded = _listLength(rule['excluded_dates']);
+    final String exceptions = included == 0 && excluded == 0
+        ? ''
+        : ' · $included added / $excluded excluded dates';
+    return '$recurrenceText at $timeText$exceptions · DST overlap: $ambiguity';
+  }
+  if (kind == 'relative') {
+    final Map<String, Object?> recurrence =
+        rule['recurrence'] is Map<Object?, Object?>
+            ? Map<String, Object?>.from(
+                rule['recurrence']! as Map<Object?, Object?>,
+              )
+            : const <String, Object?>{};
+    final int offset =
+        int.tryParse(rule['offset_minutes']?.toString() ?? '') ?? 0;
+    final String relative = offset == 0
+        ? 'at routine time'
+        : offset < 0
+            ? '${offset.abs()} min before routine'
+            : '$offset min after routine';
+    return '${_describeRecurrence(recurrence)} · $relative';
+  }
+  if (kind == 'interval' || kind == 'elapsed_interval') {
+    final double? minutes = kind == 'interval'
+        ? optionalDouble(rule['every_hours']) == null
+            ? null
+            : optionalDouble(rule['every_hours'])! * 60
+        : optionalDouble(rule['every_minutes']);
+    final String interval = minutes == null
+        ? 'Elapsed interval'
+        : minutes % 60 == 0
+            ? 'Every ${formatNumber(minutes / 60)} elapsed hours'
+            : 'Every ${formatNumber(minutes)} elapsed minutes';
+    final String anchor = rule['anchor_utc']?.toString().trim() ?? '';
+    return '$interval${anchor.isEmpty ? '' : ' from $anchor'}';
+  }
+  if (kind == 'prn') {
+    final String maxDoses = rule['max_doses']?.toString() ?? '?';
+    final double? window = optionalDouble(rule['rolling_window_hours']);
+    final double? minimum = optionalDouble(rule['minimum_interval_hours']);
+    final String windowText =
+        window == null ? '? hours' : '${formatNumber(window)} hours';
+    final String minimumText = minimum == null
+        ? 'no minimum interval recorded'
+        : 'minimum interval ${formatNumber(minimum)} hours';
+    return 'As needed · max $maxDoses doses per $windowText · $minimumText';
+  }
+  return 'Scheduled';
+}
+
+String _describeRecurrence(Map<String, Object?> recurrence) {
+  final String kind = recurrence['kind']?.toString() ?? 'daily';
+  final int interval =
+      int.tryParse(recurrence['interval']?.toString() ?? '') ?? 1;
+  if (kind == 'weekly' || recurrence.containsKey('weekdays')) {
+    final Object? rawWeekdays = recurrence['weekdays'];
+    final List<int> weekdays = rawWeekdays is List<Object?>
+        ? rawWeekdays
+            .map((Object? item) => int.tryParse(item.toString()))
+            .whereType<int>()
+            .toList(growable: false)
+        : List<int>.generate(7, (int index) => index);
+    final List<String> dayNames = <String>[
+      for (final int day in weekdays)
+        if (day >= 0 && day < _weekdayNames.length) _weekdayNames[day],
+    ];
+    if (dayNames.length == 7 && interval == 1) return 'Daily';
+    final String cadence = interval == 1 ? '' : ' every $interval weeks';
+    return '${dayNames.join(', ')}$cadence';
+  }
+  if (kind == 'daily') {
+    return interval == 1 ? 'Daily' : 'Every $interval calendar days';
+  }
+  if (kind == 'specific_dates') {
+    final Object? rawDates = recurrence['specific_dates'];
+    final List<String> dates = rawDates is List<Object?>
+        ? rawDates
+            .map((Object? item) => item.toString())
+            .toList(growable: false)
+        : const <String>[];
+    return dates.length <= 4
+        ? 'Specific dates: ${dates.join(', ')}'
+        : '${dates.length} specific dates';
+  }
+  if (kind == 'cycle') {
+    final String onDays = recurrence['on_days']?.toString() ?? '?';
+    final String offDays = recurrence['off_days']?.toString() ?? '?';
+    return '$onDays days on / $offDays days off';
+  }
+  return 'Calendar schedule';
+}
+
+int _listLength(Object? value) => value is List<Object?> ? value.length : 0;
 
 const List<String> _weekdayNames = <String>[
   'Mon',

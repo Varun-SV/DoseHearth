@@ -1,0 +1,604 @@
+"""Reminder interactions, caregiver Attention inbox, and delivery settings."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
+from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
+from dosehearth.db import get_db
+from dosehearth.models import (
+    CaregiverAlert,
+    Household,
+    NotificationDelivery,
+    NotificationSettings,
+    PushSubscription,
+    ReminderState,
+)
+from dosehearth.notification_delivery import register_push_provider_token
+from dosehearth.schemas import (
+    CaregiverAlertResponse,
+    NotificationDeliveryResponse,
+    NotificationSettingsResponse,
+    NotificationSettingsUpdate,
+    PushRegistrationStatus,
+    PushSubscriptionRegister,
+    PushSubscriptionResponse,
+    ReminderAdvanceResponse,
+    ReminderInteractionCreate,
+    ReminderInteractionResponse,
+)
+from dosehearth.services import (
+    ServiceError,
+    advance_reminders,
+    record_audit,
+    record_reminder_interaction,
+)
+from dosehearth.url_validation import normalize_http_url
+
+router = APIRouter(prefix="/api/v1/reminders", tags=["reminders and escalation"])
+
+
+@router.post(
+    "/interactions",
+    response_model=ReminderInteractionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def log_interaction(
+    payload: ReminderInteractionCreate,
+    principal: RequireCaregiver,
+    session: Session = Depends(get_db),
+) -> ReminderInteractionResponse:
+    regimen = require_regimen_access(session, principal, payload.regimen_id)
+    try:
+        recorded = record_reminder_interaction(
+            session,
+            household_id=principal.household_id,
+            actor_account_id=principal.account_id,
+            regimen=regimen,
+            occurrence_id=payload.occurrence_id,
+            scheduled_at=payload.scheduled_at,
+            expected_revision=payload.expected_revision,
+            interaction=payload.interaction,
+            snooze_until=payload.snooze_until,
+            occurred_at=payload.occurred_at,
+            device_id=payload.device_id,
+            device_sequence=payload.device_sequence,
+            event_id=payload.event_id,
+        )
+    except ServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    row = recorded.interaction
+    state_row = recorded.state
+    return ReminderInteractionResponse(
+        id=row.id,
+        regimen_id=row.regimen_id,
+        profile_id=row.profile_id,
+        occurrence_id=row.occurrence_id,
+        scheduled_at=row.scheduled_at,
+        interaction=row.interaction,
+        snooze_until=row.snooze_until,
+        occurred_at=row.occurred_at,
+        recorded_at=row.recorded_at,
+        state_status=state_row.status,
+        revision=state_row.revision,
+        re_alert_count=state_row.re_alert_count,
+        next_alert_at=state_row.next_alert_at,
+        duplicate=recorded.duplicate,
+    )
+
+
+def _alert_response(alert: CaregiverAlert) -> CaregiverAlertResponse:
+    return CaregiverAlertResponse(
+        id=alert.id,
+        occurrence_id=alert.occurrence_id,
+        regimen_id=alert.regimen_id,
+        profile_id=alert.profile_id,
+        profile_name=alert.profile.display_name,
+        medication_wording=alert.regimen.medication.exact_wording,
+        scheduled_at=alert.scheduled_at,
+        status=alert.status,
+        reason=alert.reason,
+        acknowledged_by=alert.acknowledged_by,
+        acknowledged_at=alert.acknowledged_at,
+        resolved_at=alert.resolved_at,
+        created_at=alert.created_at,
+        updated_at=alert.updated_at,
+    )
+
+
+@router.get("/inbox", response_model=list[CaregiverAlertResponse])
+def caregiver_inbox(
+    principal: RequireManager,
+    include_resolved: bool = False,
+    limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_db),
+) -> list[CaregiverAlertResponse]:
+    statement = select(CaregiverAlert).where(
+        CaregiverAlert.household_id == principal.household_id
+    )
+    scope = accessible_profile_ids(session, principal)
+    if scope is not None:
+        if not scope:
+            return []
+        statement = statement.where(CaregiverAlert.profile_id.in_(scope))
+    if not include_resolved:
+        statement = statement.where(CaregiverAlert.status != "resolved")
+    alerts = session.scalars(
+        statement.order_by(CaregiverAlert.updated_at.desc()).limit(limit)
+    )
+    return [_alert_response(item) for item in alerts]
+
+
+@router.post(
+    "/inbox/{alert_id}/acknowledge",
+    response_model=CaregiverAlertResponse,
+)
+def acknowledge_alert(
+    alert_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> CaregiverAlertResponse:
+    alert = session.scalar(
+        select(CaregiverAlert)
+        .where(
+            CaregiverAlert.id == alert_id,
+            CaregiverAlert.household_id == principal.household_id,
+        )
+        .with_for_update()
+    )
+    if alert is None:
+        raise HTTPException(status_code=404, detail="caregiver alert not found")
+    require_profile_access(session, principal, alert.profile_id)
+    if alert.status == "resolved":
+        raise HTTPException(status_code=409, detail="caregiver alert is already resolved")
+    moment = datetime.now(UTC)
+    if alert.status == "open":
+        alert.status = "acknowledged"
+        alert.acknowledged_by = principal.account_id
+        alert.acknowledged_at = moment
+        alert.updated_at = moment
+        reminder = session.scalar(
+            select(ReminderState).where(
+                ReminderState.household_id == principal.household_id,
+                ReminderState.occurrence_id == alert.occurrence_id,
+            )
+        )
+        if reminder is not None and reminder.status != "resolved":
+            reminder.status = "acknowledged"
+            reminder.revision += 1
+            reminder.next_alert_at = None
+            reminder.snoozed_until = None
+            reminder.updated_at = moment
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "reminder.escalation_acknowledged",
+            "caregiver_alert",
+            alert.id,
+            {"occurrence_id": str(alert.occurrence_id)},
+        )
+        session.flush()
+    return _alert_response(alert)
+
+
+@router.post("/advance", response_model=ReminderAdvanceResponse)
+def advance(
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> ReminderAdvanceResponse:
+    result = advance_reminders(session, principal.household_id)
+    return ReminderAdvanceResponse(
+        scanned_occurrences=result.scanned_occurrences,
+        alerts_created=result.alerts_created,
+        alerts_resolved=result.alerts_resolved,
+        deliveries_queued=result.deliveries_queued,
+    )
+
+
+@router.get("/push-registration", response_model=PushRegistrationStatus)
+def push_registration_status(
+    principal: RequireManager,
+    device_id: UUID = Query(...),
+    session: Session = Depends(get_db),
+) -> PushRegistrationStatus:
+    settings = session.get(NotificationSettings, principal.household_id)
+    mode = settings.relay_mode if settings is not None else "disabled"
+    enabled = bool(settings and mode != "disabled" and settings.relay_url)
+    subscription = session.scalar(
+        select(PushSubscription.id).where(
+            PushSubscription.household_id == principal.household_id,
+            PushSubscription.account_id == principal.account_id,
+            PushSubscription.device_id == device_id,
+            PushSubscription.enabled.is_(True),
+        )
+    )
+    return PushRegistrationStatus(
+        enabled=enabled,
+        relay_mode=mode,
+        registration_required=enabled and subscription is None,
+    )
+
+
+@router.post(
+    "/push-subscriptions/register",
+    response_model=PushSubscriptionResponse,
+)
+def register_push_subscription(
+    payload: PushSubscriptionRegister,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> PushSubscription:
+    settings = session.get(NotificationSettings, principal.household_id)
+    if settings is None or settings.relay_mode == "disabled" or not settings.relay_url:
+        raise HTTPException(status_code=409, detail="push relay is not configured")
+    try:
+        handle = register_push_provider_token(
+            settings,
+            platform=payload.platform,
+            provider_token=payload.provider_token,
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail="push relay registration failed",
+        ) from error
+
+    row = session.scalar(
+        select(PushSubscription).where(
+            PushSubscription.household_id == principal.household_id,
+            PushSubscription.account_id == principal.account_id,
+            PushSubscription.device_id == payload.device_id,
+        )
+    )
+    if row is None:
+        row = PushSubscription(
+            household_id=principal.household_id,
+            account_id=principal.account_id,
+            device_id=payload.device_id,
+            platform=payload.platform,
+            opaque_handle=handle,
+        )
+        session.add(row)
+    else:
+        row.platform = payload.platform
+        row.opaque_handle = handle
+        row.enabled = True
+        row.updated_at = datetime.now(UTC)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "notification.push_subscription_registered",
+        "push_subscription",
+        row.id,
+        {"device_id": str(payload.device_id), "platform": payload.platform},
+    )
+    return row
+
+
+@router.delete("/push-subscriptions/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+def disable_push_subscription(
+    device_id: UUID,
+    principal: CurrentPrincipal,
+    session: Session = Depends(get_db),
+) -> None:
+    row = session.scalar(
+        select(PushSubscription).where(
+            PushSubscription.household_id == principal.household_id,
+            PushSubscription.account_id == principal.account_id,
+            PushSubscription.device_id == device_id,
+        )
+    )
+    if row is not None:
+        row.enabled = False
+        row.updated_at = datetime.now(UTC)
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "notification.push_subscription_disabled",
+            "push_subscription",
+            row.id,
+            {"device_id": str(device_id)},
+        )
+
+
+def _settings_response(row: NotificationSettings | None) -> NotificationSettingsResponse:
+    if row is None:
+        return NotificationSettingsResponse(
+            relay_mode="disabled",
+            relay_url=None,
+            relay_token_configured=False,
+            smtp_enabled=False,
+            smtp_host=None,
+            smtp_port=587,
+            smtp_security="starttls",
+            smtp_username=None,
+            smtp_password_configured=False,
+            smtp_from_address=None,
+            smtp_recipients=[],
+            webhook_enabled=False,
+            webhook_url=None,
+            webhook_secret_configured=False,
+            updated_at=None,
+        )
+    return NotificationSettingsResponse(
+        relay_mode=row.relay_mode,
+        relay_url=row.relay_url,
+        relay_token_configured=bool(row.relay_token),
+        smtp_enabled=row.smtp_enabled,
+        smtp_host=row.smtp_host,
+        smtp_port=row.smtp_port,
+        smtp_security=row.smtp_security,
+        smtp_username=row.smtp_username,
+        smtp_password_configured=bool(row.smtp_password),
+        smtp_from_address=row.smtp_from_address,
+        smtp_recipients=row.smtp_recipients,
+        webhook_enabled=row.webhook_enabled,
+        webhook_url=row.webhook_url,
+        webhook_secret_configured=bool(row.webhook_secret),
+        updated_at=row.updated_at,
+    )
+
+
+@router.get("/settings", response_model=NotificationSettingsResponse)
+def get_notification_settings(
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> NotificationSettingsResponse:
+    return _settings_response(session.get(NotificationSettings, principal.household_id))
+
+
+def _clean(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+@router.post("/settings", response_model=NotificationSettingsResponse)
+def update_notification_settings(
+    payload: NotificationSettingsUpdate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> NotificationSettingsResponse:
+    row = session.get(NotificationSettings, principal.household_id)
+    if row is None:
+        # SQLAlchemy column defaults run during INSERT, but this endpoint must
+        # validate the in-memory object before it is flushed. Seed every
+        # behavioral default explicitly so a safe partial update (for example,
+        # configuring only a webhook) cannot treat ``None`` as an enabled
+        # relay mode.
+        row = NotificationSettings(
+            household_id=principal.household_id,
+            relay_mode="disabled",
+            smtp_enabled=False,
+            smtp_port=587,
+            smtp_security="starttls",
+            smtp_recipients=[],
+            webhook_enabled=False,
+        )
+        session.add(row)
+    fields = payload.model_fields_set
+    previous_relay_mode = row.relay_mode
+    previous_relay_url = row.relay_url
+    relay_token_replacement = (
+        _clean(payload.relay_token) if "relay_token" in fields else None
+    )
+    smtp_password_replacement = (
+        _clean(payload.smtp_password) if "smtp_password" in fields else None
+    )
+    webhook_secret_replacement = (
+        _clean(payload.webhook_secret) if "webhook_secret" in fields else None
+    )
+
+    if "relay_mode" in fields and payload.relay_mode is not None:
+        row.relay_mode = payload.relay_mode
+    if "relay_url" in fields:
+        raw = _clean(payload.relay_url)
+        if raw is None:
+            row.relay_url = None
+            row.relay_token = None
+        else:
+            try:
+                normalized = normalize_http_url(
+                    raw, field_name="relay_url", allow_path=True
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            if row.relay_mode == "hosted_opaque" and not normalized.startswith("https://"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="hosted opaque relay URLs must use HTTPS",
+                )
+            if normalized != row.relay_url and relay_token_replacement is None:
+                row.relay_token = None
+            row.relay_url = normalized
+    if relay_token_replacement is not None:
+        row.relay_token = relay_token_replacement
+    elif payload.clear_relay_token:
+        row.relay_token = None
+
+    for name in (
+        "smtp_enabled",
+        "smtp_port",
+        "smtp_security",
+        "smtp_recipients",
+        "webhook_enabled",
+    ):
+        if name in fields and getattr(payload, name) is not None:
+            setattr(row, name, getattr(payload, name))
+    for name in ("smtp_username", "smtp_from_address"):
+        if name in fields:
+            cleaned = _clean(getattr(payload, name))
+            if (
+                name == "smtp_username"
+                and cleaned != row.smtp_username
+                and smtp_password_replacement is None
+            ):
+                row.smtp_password = None
+            setattr(row, name, cleaned)
+    if "smtp_host" in fields:
+        smtp_host = _clean(payload.smtp_host)
+        if smtp_host != row.smtp_host and smtp_password_replacement is None:
+            row.smtp_password = None
+        row.smtp_host = smtp_host
+    if smtp_password_replacement is not None:
+        row.smtp_password = smtp_password_replacement
+    elif payload.clear_smtp_password:
+        row.smtp_password = None
+
+    if "webhook_url" in fields:
+        raw = _clean(payload.webhook_url)
+        if raw is None:
+            row.webhook_url = None
+            row.webhook_secret = None
+        else:
+            try:
+                normalized = normalize_http_url(
+                    raw, field_name="webhook_url", allow_path=True
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            if normalized != row.webhook_url and webhook_secret_replacement is None:
+                row.webhook_secret = None
+            row.webhook_url = normalized
+    if webhook_secret_replacement is not None:
+        row.webhook_secret = webhook_secret_replacement
+    elif payload.clear_webhook_secret:
+        row.webhook_secret = None
+
+    if row.relay_mode != "disabled" and not row.relay_url:
+        raise HTTPException(status_code=422, detail="relay_url is required for push relay mode")
+    if (
+        row.relay_mode == "hosted_opaque"
+        and row.relay_url
+        and not row.relay_url.startswith("https://")
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="hosted opaque relay URLs must use HTTPS",
+        )
+    if row.smtp_enabled and not (
+        row.smtp_host and row.smtp_from_address and row.smtp_recipients
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="enabled SMTP requires host, from address, and recipients",
+        )
+    if row.smtp_enabled and row.smtp_username and not row.smtp_password:
+        raise HTTPException(
+            status_code=422,
+            detail="enabled authenticated SMTP requires a password",
+        )
+    if row.webhook_enabled and not (row.webhook_url and row.webhook_secret):
+        raise HTTPException(
+            status_code=422,
+            detail="enabled webhook requires webhook_url and an HMAC signing secret",
+        )
+
+    row.updated_at = datetime.now(UTC)
+    if (
+        row.relay_mode != previous_relay_mode
+        or row.relay_url != previous_relay_url
+    ):
+        for subscription in session.scalars(
+            select(PushSubscription).where(
+                PushSubscription.household_id == principal.household_id,
+                PushSubscription.enabled.is_(True),
+            )
+        ):
+            subscription.enabled = False
+            subscription.updated_at = row.updated_at
+    household = session.get(Household, principal.household_id)
+    if household is not None:
+        household.push_relay_enabled = row.relay_mode != "disabled"
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "notification.settings.updated",
+        "household",
+        principal.household_id,
+        {
+            "relay_mode": row.relay_mode,
+            "smtp_enabled": row.smtp_enabled,
+            "webhook_enabled": row.webhook_enabled,
+        },
+    )
+    return _settings_response(row)
+
+
+@router.get("/deliveries", response_model=list[NotificationDeliveryResponse])
+def list_deliveries(
+    principal: RequireManager,
+    limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_db),
+) -> list[NotificationDelivery]:
+    return list(
+        session.scalars(
+            select(NotificationDelivery)
+            .where(NotificationDelivery.household_id == principal.household_id)
+            .order_by(NotificationDelivery.created_at.desc())
+            .limit(limit)
+        )
+    )
+
+
+@router.post(
+    "/deliveries/{delivery_id}/retry",
+    response_model=NotificationDeliveryResponse,
+)
+def retry_delivery(
+    delivery_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> NotificationDelivery:
+    delivery = session.scalar(
+        select(NotificationDelivery)
+        .where(
+            NotificationDelivery.id == delivery_id,
+            NotificationDelivery.household_id == principal.household_id,
+        )
+        .with_for_update()
+    )
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="notification delivery not found")
+    alert = session.get(CaregiverAlert, delivery.alert_id)
+    if alert is None or alert.status != "open":
+        raise HTTPException(status_code=409, detail="caregiver alert is no longer open")
+    if delivery.status != "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="only failed notification deliveries can be retried",
+        )
+    if delivery.recipient_key == "configuration-missing":
+        raise HTTPException(
+            status_code=409,
+            detail="configure this channel; the reminder worker will queue its destinations",
+        )
+    delivery.status = "pending"
+    delivery.attempts = 0
+    delivery.next_attempt_at = datetime.now(UTC)
+    delivery.delivered_at = None
+    delivery.last_error = None
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "notification.delivery_retried",
+        "notification_delivery",
+        delivery.id,
+        {"channel": delivery.channel, "alert_id": str(delivery.alert_id)},
+    )
+    session.flush()
+    return delivery

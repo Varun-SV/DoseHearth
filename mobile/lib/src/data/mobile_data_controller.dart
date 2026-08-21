@@ -4,13 +4,36 @@ import 'package:flutter/foundation.dart';
 
 import '../auth/auth_api.dart';
 import '../auth/auth_models.dart';
+import '../domain/dose_event.dart';
+import '../domain/reminder_interaction.dart';
+import '../reminders/push_token_gateway.dart';
+import '../reminders/reminder_gateway.dart';
+import '../sync/device_identity.dart';
+import '../sync/encrypted_offline_outbox.dart';
+import '../sync/encrypted_reminder_outbox.dart';
 import 'mobile_api.dart';
 import 'mobile_cache.dart';
 import 'mobile_models.dart';
 
-const String _travelLocalTodayUnavailable =
-    'Some travel-local doses are unavailable because they require a verified travel timezone. '
-    'DoseHearth will not infer that timezone from the device clock.';
+class MobileDoseSyncConflict {
+  const MobileDoseSyncConflict({required this.event, required this.message});
+
+  final DoseEvent event;
+  final String message;
+}
+
+class MobileReminderSyncConflict {
+  const MobileReminderSyncConflict({required this.event, required this.message});
+
+  final ReminderInteractionEvent event;
+  final String message;
+}
+
+int _outboxSequence(Object command) => switch (command) {
+      DoseEvent event => event.deviceSequence,
+      ReminderInteractionEvent event => event.deviceSequence,
+      _ => throw StateError('Unsupported mobile outbox command.'),
+    };
 
 class _SyncCandidate {
   const _SyncCandidate({
@@ -20,6 +43,7 @@ class _SyncCandidate {
     required this.today,
     required this.doseHistory,
     required this.stockLots,
+    required this.caregiverInbox,
     this.todayUnavailableReason,
   });
 
@@ -29,7 +53,20 @@ class _SyncCandidate {
   final List<MobileScheduledDose> today;
   final List<MobileDoseRecord> doseHistory;
   final List<MobileStockLot> stockLots;
+  final List<MobileCaregiverAlert> caregiverInbox;
   final String? todayUnavailableReason;
+}
+
+class _LocalReminderProjection {
+  const _LocalReminderProjection({
+    required this.nextAlertAt,
+    required this.reAlertCount,
+    required this.hasBeenShown,
+  });
+
+  final DateTime? nextAlertAt;
+  final int reAlertCount;
+  final bool hasBeenShown;
 }
 
 class MobileDataController extends ChangeNotifier {
@@ -40,12 +77,22 @@ class MobileDataController extends ChangeNotifier {
     required DoseHearthDataApiFactory apiFactory,
     required bool authorizationOffline,
     required bool Function(int generation) authorizationIsCurrent,
+    EncryptedOfflineOutbox? doseOutbox,
+    EncryptedReminderOutbox? reminderOutbox,
+    DeviceIdentityStore? deviceIdentity,
+    ReminderGateway? reminderGateway,
+    PushTokenGateway? pushTokenGateway,
     this.onAuthorizationRejected,
     Duration requestTimeout = const Duration(seconds: 15),
   })  : _cache = cache,
         _apiFactory = apiFactory,
         _authorizationOffline = authorizationOffline,
         _authorizationIsCurrent = authorizationIsCurrent,
+        _doseOutbox = doseOutbox,
+        _reminderOutbox = reminderOutbox,
+        _deviceIdentity = deviceIdentity,
+        _reminderGateway = reminderGateway,
+        _pushTokenGateway = pushTokenGateway,
         _requestTimeout = requestTimeout;
 
   final AuthSession session;
@@ -53,6 +100,11 @@ class MobileDataController extends ChangeNotifier {
   final MobileSnapshotCache _cache;
   final DoseHearthDataApiFactory _apiFactory;
   final bool Function(int generation) _authorizationIsCurrent;
+  final EncryptedOfflineOutbox? _doseOutbox;
+  final EncryptedReminderOutbox? _reminderOutbox;
+  final DeviceIdentityStore? _deviceIdentity;
+  final ReminderGateway? _reminderGateway;
+  final PushTokenGateway? _pushTokenGateway;
   final Future<void> Function()? onAuthorizationRejected;
   final Duration _requestTimeout;
 
@@ -65,6 +117,20 @@ class MobileDataController extends ChangeNotifier {
   bool _handlingAuthorizationRejection = false;
   String? _message;
   MobileSnapshot? _snapshot;
+  final Set<String> _queuedOccurrenceIds = <String>{};
+  final Map<String, int> _pendingReminderCounts = <String, int>{};
+  final Map<String, List<ReminderInteractionEvent>>
+      _pendingReminderEventsByOccurrence =
+      <String, List<ReminderInteractionEvent>>{};
+  final Map<String, MobileDoseSyncConflict> _doseConflicts =
+      <String, MobileDoseSyncConflict>{};
+  final Map<String, MobileReminderSyncConflict> _reminderConflicts =
+      <String, MobileReminderSyncConflict>{};
+  bool? _notificationsAuthorized;
+  bool? _exactSchedulingAvailable;
+  bool _pushRegistered = false;
+  StreamSubscription<void>? _pushWakeSubscription;
+  StreamSubscription<String>? _pushTokenSubscription;
 
   bool get loading => _loading;
   bool get syncing => _syncing;
@@ -72,6 +138,17 @@ class MobileDataController extends ChangeNotifier {
   bool get snapshotPersisted => _snapshotPersisted;
   String? get message => _message;
   MobileSnapshot? get snapshot => _snapshot;
+  Set<String> get queuedOccurrenceIds =>
+      Set<String>.unmodifiable(_queuedOccurrenceIds);
+  bool? get notificationsAuthorized => _notificationsAuthorized;
+  bool? get exactSchedulingAvailable => _exactSchedulingAvailable;
+  bool get canResolveDoses => session.role != 'guest';
+  List<MobileDoseSyncConflict> get doseConflicts =>
+      List<MobileDoseSyncConflict>.unmodifiable(_doseConflicts.values);
+  List<MobileReminderSyncConflict> get reminderConflicts =>
+      List<MobileReminderSyncConflict>.unmodifiable(
+        _reminderConflicts.values,
+      );
 
   bool get _valid =>
       !_disposed &&
@@ -85,7 +162,22 @@ class MobileDataController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_pushWakeSubscription?.cancel());
+    unawaited(_pushTokenSubscription?.cancel());
+    unawaited(_pushTokenGateway?.dispose());
     super.dispose();
+  }
+
+  void _listenForPushChanges() {
+    final PushTokenGateway? gateway = _pushTokenGateway;
+    if (gateway == null || _pushWakeSubscription != null) return;
+    _pushWakeSubscription = gateway.wakeEvents.listen((_) {
+      if (!_authorizationOffline) unawaited(refresh());
+    });
+    _pushTokenSubscription = gateway.tokenChanges.listen((String _) {
+      _pushRegistered = false;
+      if (!_authorizationOffline) unawaited(refresh());
+    });
   }
 
   Future<T> _bounded<T>(Future<T> operation) async {
@@ -138,7 +230,10 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
-  Future<void> initialize() async {
+  Future<void> initialize({Future<void> Function()? onCacheReady}) async {
+    _listenForPushChanges();
+    await _loadQueuedOutboxState();
+    if (!_valid) return;
     final MobileSnapshot? cached = await _cache.load(session);
     if (!_valid) return;
     if (cached != null) {
@@ -147,11 +242,21 @@ class MobileDataController extends ChangeNotifier {
       _snapshotPersisted = true;
       _notify();
     }
+    if (onCacheReady != null) await onCacheReady();
+    if (!_valid) return;
+    // Rebuild native reminders from the last server-verified horizon even when
+    // the home server is currently offline. This is especially important on
+    // iOS, where each launch can refill the nearest slice allowed by the
+    // platform's pending-notification limit.
+    if (cached != null) {
+      await _replaceNativeReminderSchedule(cached);
+    }
+    if (!_valid) return;
     if (_authorizationOffline) {
       _loading = false;
-      _message = cached == null
-          ? 'No previously synced medication data is available offline.'
-          : null;
+      if (cached == null) {
+        _message = 'No previously synced medication data is available offline.';
+      }
       _notify();
       return;
     }
@@ -165,27 +270,13 @@ class MobileDataController extends ChangeNotifier {
     if (wasOffline && !value) await refresh();
   }
 
-  bool _needsVerifiedTravelTimezone(List<MobileRegimen> regimens) {
-    final Set<String>? allowed = session.profileScope.householdWide
-        ? null
-        : session.profileScope.profileIdSet;
-    return regimens.any(
-      (MobileRegimen item) =>
-          item.status == 'active' &&
-          item.scheduleRule['kind']?.toString() == 'fixed' &&
-          item.timezoneBehavior == 'travel_local' &&
-          (allowed == null || allowed.contains(item.profileId)),
-    );
-  }
-
   Future<_SyncCandidate> _readCandidate(
     DoseHearthDataApi api,
     String token,
   ) async {
-    // Regimens are read before Today so the client can label any unresolved
-    // travel-local schedules. The mobile Today endpoint deliberately omits only
-    // fixed travel-local occurrences that lack verified travel context; home
-    // and elapsed schedules remain visible for every authorized profile.
+    // Regimens are read alongside the occurrence horizon. Travel-local rules
+    // use the server's persisted, audited travel contexts; the phone never
+    // infers a schedule change from its own transient timezone.
     final List<Object> base = await Future.wait<Object>(
       <Future<Object>>[
         _requestForSync<List<MobileProfile>>(api.profiles(token)),
@@ -198,9 +289,14 @@ class MobileDataController extends ChangeNotifier {
     );
 
     final List<MobileRegimen> regimens = base[2] as List<MobileRegimen>;
-    final bool travelContextRequired = _needsVerifiedTravelTimezone(regimens);
     final List<MobileScheduledDose> today =
         await _requestForSync<List<MobileScheduledDose>>(api.today(token));
+    final List<MobileCaregiverAlert> caregiverInbox =
+        api is DoseHearthWriteApi && session.role == 'manager'
+            ? await _requestForSync<List<MobileCaregiverAlert>>(
+                api.caregiverInbox(token),
+              )
+            : const <MobileCaregiverAlert>[];
 
     return _SyncCandidate(
       profiles: base[0] as List<MobileProfile>,
@@ -209,8 +305,8 @@ class MobileDataController extends ChangeNotifier {
       today: today,
       doseHistory: base[3] as List<MobileDoseRecord>,
       stockLots: base[4] as List<MobileStockLot>,
-      todayUnavailableReason:
-          travelContextRequired ? _travelLocalTodayUnavailable : null,
+      caregiverInbox: caregiverInbox,
+      todayUnavailableReason: null,
     );
   }
 
@@ -223,6 +319,10 @@ class MobileDataController extends ChangeNotifier {
     try {
       final DoseHearthDataApi api = _apiFactory(session.serverUrl);
       final String token = session.accessToken;
+      if (api is DoseHearthWriteApi) {
+        await _replayOutboxes(api, token);
+        await _syncPushRegistration(api, token);
+      }
       const int maxSnapshotAttempts = 3;
       _SyncCandidate? core;
 
@@ -252,6 +352,7 @@ class MobileDataController extends ChangeNotifier {
       List<MobileScheduledDose> today = core.today;
       List<MobileDoseRecord> history = core.doseHistory;
       List<MobileStockLot> lots = core.stockLots;
+      List<MobileCaregiverAlert> caregiverInbox = core.caregiverInbox;
 
       if (!session.profileScope.householdWide) {
         final Set<String> allowed = session.profileScope.profileIdSet;
@@ -277,6 +378,9 @@ class MobileDataController extends ChangeNotifier {
         lots = lots
             .where((MobileStockLot item) => medicationIds.contains(item.medicationId))
             .toList();
+        caregiverInbox = caregiverInbox
+            .where((MobileCaregiverAlert item) => allowed.contains(item.profileId))
+            .toList();
       }
 
       final MobileSnapshot next = MobileSnapshot(
@@ -288,6 +392,7 @@ class MobileDataController extends ChangeNotifier {
         today: List<MobileScheduledDose>.unmodifiable(today),
         doseHistory: List<MobileDoseRecord>.unmodifiable(history),
         stockLots: List<MobileStockLot>.unmodifiable(lots),
+        caregiverInbox: List<MobileCaregiverAlert>.unmodifiable(caregiverInbox),
         todayUnavailableReason: core.todayUnavailableReason,
       );
       if (!_valid) return;
@@ -303,6 +408,7 @@ class MobileDataController extends ChangeNotifier {
         await _cache.save(session, next, stillValid: () => _valid);
         if (!_valid) return;
         _snapshotPersisted = true;
+        await _replaceNativeReminderSchedule(next);
       } on Object {
         if (!_valid) return;
         _message =
@@ -336,6 +442,677 @@ class MobileDataController extends ChangeNotifier {
       _loading = false;
       _syncing = false;
       _notify();
+    }
+  }
+
+  Future<void> _loadQueuedOutboxState() async {
+    try {
+      final List<DoseEvent> doses =
+          await _doseOutbox?.pending() ?? const <DoseEvent>[];
+      final List<ReminderInteractionEvent> reminders =
+          await _reminderOutbox?.pending() ??
+              const <ReminderInteractionEvent>[];
+      _queuedOccurrenceIds
+        ..addAll(doses.map((DoseEvent item) => item.occurrenceId));
+      for (final ReminderInteractionEvent event in reminders) {
+        _rememberPendingReminderEvent(event);
+      }
+    } on Object {
+      _message = 'The encrypted offline outbox could not be read safely.';
+    }
+  }
+
+  void _rememberPendingReminderEvent(ReminderInteractionEvent event) {
+    final List<ReminderInteractionEvent> events =
+        _pendingReminderEventsByOccurrence.putIfAbsent(
+      event.occurrenceId,
+      () => <ReminderInteractionEvent>[],
+    );
+    if (events.any((ReminderInteractionEvent item) => item.eventId == event.eventId)) {
+      return;
+    }
+    events.add(event);
+    events.sort(
+      (ReminderInteractionEvent left, ReminderInteractionEvent right) =>
+          left.deviceSequence.compareTo(right.deviceSequence),
+    );
+    _pendingReminderCounts[event.occurrenceId] = events.length;
+  }
+
+  void _forgetPendingReminderEvent(ReminderInteractionEvent event) {
+    final List<ReminderInteractionEvent>? events =
+        _pendingReminderEventsByOccurrence[event.occurrenceId];
+    if (events == null) return;
+    events.removeWhere(
+      (ReminderInteractionEvent item) => item.eventId == event.eventId,
+    );
+    if (events.isEmpty) {
+      _pendingReminderEventsByOccurrence.remove(event.occurrenceId);
+      _pendingReminderCounts.remove(event.occurrenceId);
+    } else {
+      _pendingReminderCounts[event.occurrenceId] = events.length;
+    }
+  }
+
+  Future<void> _replayOutboxes(
+    DoseHearthWriteApi api,
+    String accessToken,
+  ) async {
+    final EncryptedOfflineOutbox? doseOutbox = _doseOutbox;
+    final EncryptedReminderOutbox? reminderOutbox = _reminderOutbox;
+    final List<DoseEvent> doseCommands =
+        doseOutbox == null ? const <DoseEvent>[] : await doseOutbox.pending();
+    final List<ReminderInteractionEvent> reminderCommands =
+        reminderOutbox == null
+            ? const <ReminderInteractionEvent>[]
+            : await reminderOutbox.pending();
+    final List<Object> commands = <Object>[
+      ...doseCommands,
+      ...reminderCommands,
+    ]..sort(
+        (Object left, Object right) =>
+            _outboxSequence(left).compareTo(_outboxSequence(right)),
+      );
+
+    for (final Object command in commands) {
+      if (command is DoseEvent) {
+        if (doseOutbox == null || _doseConflicts.containsKey(command.eventId)) {
+          break;
+        }
+        try {
+          await _requestForSync<MobileDoseRecord>(
+            api.logDose(accessToken, command),
+          );
+          await doseOutbox.acknowledge(<String>[command.eventId]);
+          _doseConflicts.remove(command.eventId);
+          final bool anotherPending = (await doseOutbox.pending()).any(
+            (DoseEvent item) =>
+                item.occurrenceId == command.occurrenceId,
+          );
+          if (!anotherPending) {
+            _queuedOccurrenceIds.remove(command.occurrenceId);
+          }
+        } on AuthApiHttpException catch (error) {
+          if (error.statusCode == 409) {
+            _doseConflicts[command.eventId] = MobileDoseSyncConflict(
+              event: command,
+              message: error.message,
+            );
+            _message =
+                'A dose changed on another device. The encrypted action is retained; refresh and review before retrying.';
+            break;
+          }
+          rethrow;
+        }
+      } else if (command is ReminderInteractionEvent) {
+        if (reminderOutbox == null ||
+            _reminderConflicts.containsKey(command.eventId)) {
+          break;
+        }
+        try {
+          await _requestForSync<Map<String, Object?>>(
+            api.logReminderInteraction(accessToken, command),
+          );
+          await reminderOutbox.acknowledge(<String>[command.eventId]);
+          _reminderConflicts.remove(command.eventId);
+          _forgetPendingReminderEvent(command);
+        } on AuthApiHttpException catch (error) {
+          if (error.statusCode == 409) {
+            _reminderConflicts[command.eventId] = MobileReminderSyncConflict(
+              event: command,
+              message: error.message,
+            );
+            _message =
+                'A reminder changed on another device. The encrypted action is retained for review.';
+            break;
+          }
+          rethrow;
+        }
+      }
+    }
+  }
+
+  Future<void> keepServerDoseResult(String eventId) async {
+    final MobileDoseSyncConflict? conflict = _doseConflicts[eventId];
+    final EncryptedOfflineOutbox? outbox = _doseOutbox;
+    if (conflict == null || outbox == null) return;
+    try {
+      await outbox.acknowledge(<String>[eventId]);
+      _doseConflicts.remove(eventId);
+      final bool anotherPending = (await outbox.pending()).any(
+        (DoseEvent item) =>
+            item.occurrenceId == conflict.event.occurrenceId,
+      );
+      if (!anotherPending) {
+        _queuedOccurrenceIds.remove(conflict.event.occurrenceId);
+      }
+      _message = 'The server dose result was kept; the conflicting local action was removed.';
+      _notify();
+      if (!_authorizationOffline) await refresh();
+    } on Object {
+      _message = 'The conflicting encrypted dose action could not be removed safely.';
+      _notify();
+    }
+  }
+
+  Future<void> applyDoseConflictAsCorrection(String eventId) async {
+    final MobileDoseSyncConflict? conflict = _doseConflicts[eventId];
+    final EncryptedOfflineOutbox? outbox = _doseOutbox;
+    final DeviceIdentityStore? identity = _deviceIdentity;
+    if (conflict == null || outbox == null || identity == null) return;
+    MobileScheduledDose? current;
+    for (final MobileScheduledDose item
+        in _snapshot?.today ?? const <MobileScheduledDose>[]) {
+      if (item.occurrenceId == conflict.event.occurrenceId) {
+        current = item;
+        break;
+      }
+    }
+    if (current == null) {
+      _message =
+          'The occurrence is no longer in the verified schedule. Keep the server result or refresh before correcting it.';
+      _notify();
+      return;
+    }
+    try {
+      // Persist the replacement before removing the rejected command. If the
+      // app stops between those writes, a retry reuses the durable replacement
+      // instead of creating another correction.
+      final int currentRevision = current.resolutionRevision;
+      final bool replacementAlreadyDurable = (await outbox.pending()).any(
+        (DoseEvent item) =>
+            item.eventId != eventId &&
+            item.occurrenceId == conflict.event.occurrenceId &&
+            item.expectedRevision == currentRevision &&
+            item.resolution == conflict.event.resolution &&
+            item.deviceSequence > conflict.event.deviceSequence,
+      );
+      if (!replacementAlreadyDurable) {
+        final DoseEvent replacement = DoseEvent(
+          eventId: uuidV4(),
+          deviceId: await identity.deviceId(),
+          deviceSequence: await identity.nextSequence(),
+          regimenId: conflict.event.regimenId,
+          occurrenceId: conflict.event.occurrenceId,
+          occurrenceKind: conflict.event.occurrenceKind,
+          ruleId: conflict.event.ruleId,
+          doseVariantId: conflict.event.doseVariantId,
+          scheduledAt: conflict.event.scheduledAt,
+          expectedRevision: currentRevision,
+          resolution: conflict.event.resolution,
+          occurredAt: DateTime.now().toUtc(),
+          reason: conflict.event.reason,
+        );
+        await outbox.append(replacement);
+      }
+      await outbox.acknowledge(<String>[eventId]);
+      _doseConflicts.remove(eventId);
+      _queuedOccurrenceIds.add(conflict.event.occurrenceId);
+      _message = 'A new compensating dose correction was queued against the current server revision.';
+      _notify();
+      if (!_authorizationOffline) await refresh();
+    } on Object {
+      _message = 'The compensating correction could not be queued safely.';
+      _notify();
+    }
+  }
+
+  Future<void> discardReminderConflict(String eventId) async {
+    final MobileReminderSyncConflict? conflict = _reminderConflicts[eventId];
+    final EncryptedReminderOutbox? outbox = _reminderOutbox;
+    if (conflict == null || outbox == null) return;
+    try {
+      await outbox.acknowledge(<String>[eventId]);
+      _reminderConflicts.remove(eventId);
+      _forgetPendingReminderEvent(conflict.event);
+      _message = 'The current server reminder state was kept.';
+      _notify();
+      if (!_authorizationOffline) await refresh();
+    } on Object {
+      _message = 'The conflicting encrypted reminder action could not be removed safely.';
+      _notify();
+    }
+  }
+
+  Future<void> _syncPushRegistration(
+    DoseHearthWriteApi api,
+    String accessToken,
+  ) async {
+    if (session.role != 'manager') return;
+    try {
+      final PushTokenGateway? gateway = _pushTokenGateway;
+      final DeviceIdentityStore? identity = _deviceIdentity;
+      final String? platform = gateway?.platform;
+      if (gateway == null || identity == null || platform == null) return;
+      final String deviceId = await identity.deviceId();
+      final MobilePushRegistrationStatus registration =
+          await _requestForSync<MobilePushRegistrationStatus>(
+        api.pushRegistrationStatus(
+          accessToken,
+          deviceId: deviceId,
+        ),
+      );
+      if (!registration.enabled || !_valid) {
+        _pushRegistered = false;
+        return;
+      }
+      if (!registration.registrationRequired && _pushRegistered) return;
+      // A fresh controller still exchanges once to cover provider-token
+      // rotation that occurred while the application was not running.
+      if (!gateway.buildConfigured) {
+        _message =
+            'Remote push is enabled on the server, but this app build has no Firebase delivery configuration. Local reminders continue to work.';
+        return;
+      }
+      final String? token = await gateway.providerToken();
+      if (token == null || token.isEmpty || !_valid) return;
+      await _requestForSync<void>(
+        api.registerPushProviderToken(
+          accessToken,
+          deviceId: deviceId,
+          platform: platform,
+          providerToken: token,
+        ),
+      );
+      _pushRegistered = true;
+    } on AuthApiHttpException catch (error) {
+      if (error.statusCode == 401 || error.statusCode == 403) rethrow;
+      _message = 'Push registration is unavailable: ${error.message}';
+    } on AuthApiNetworkException catch (error) {
+      _message = 'Push registration is temporarily unavailable: ${error.message}';
+    } on Object {
+      _message = 'Push registration could not be completed safely.';
+    }
+  }
+
+  Future<bool> resolveDose(
+    MobileScheduledDose dose,
+    DoseResolution resolution, {
+    String? note,
+    String? sourceActionId,
+    bool synchronize = true,
+  }) async {
+    if (!canResolveDoses || !_valid) return false;
+    final EncryptedOfflineOutbox? outbox = _doseOutbox;
+    final DeviceIdentityStore? identity = _deviceIdentity;
+    if (outbox == null || identity == null) {
+      _message = 'Offline dose logging is unavailable on this device.';
+      _notify();
+      return false;
+    }
+    try {
+      if (sourceActionId != null &&
+          (await outbox.pending()).any(
+            (DoseEvent item) => item.sourceActionId == sourceActionId,
+          )) {
+        return true;
+      }
+      final DoseEvent event = DoseEvent(
+        eventId: sourceActionId ?? uuidV4(),
+        deviceId: await identity.deviceId(),
+        deviceSequence: await identity.nextSequence(),
+        regimenId: dose.regimenId,
+        occurrenceId: dose.occurrenceId,
+        occurrenceKind: 'scheduled',
+        ruleId: dose.ruleId.isEmpty ? null : dose.ruleId,
+        doseVariantId:
+            dose.doseVariantId.isEmpty ? null : dose.doseVariantId,
+        scheduledAt: dose.scheduledAt,
+        expectedRevision: dose.resolutionRevision,
+        resolution: resolution,
+        occurredAt: DateTime.now().toUtc(),
+        reason: note,
+        sourceActionId: sourceActionId,
+      );
+      await outbox.append(event);
+      _queuedOccurrenceIds.add(dose.occurrenceId);
+      bool localReminderCancelled = true;
+      try {
+        await _reminderGateway?.cancelOccurrence(dose.occurrenceId);
+      } on Object {
+        localReminderCancelled = false;
+      }
+      _message = localReminderCancelled
+          ? _authorizationOffline
+              ? 'Dose action saved encrypted on this device and will sync when online.'
+              : 'Dose action saved to the encrypted outbox; syncing…'
+          : 'Dose action was saved, but this device could not cancel its remaining local alerts.';
+      _notify();
+      if (synchronize && !_authorizationOffline) await refresh();
+      return true;
+    } on Object {
+      _message = 'DoseHearth could not save this dose action safely.';
+      _notify();
+      return false;
+    }
+  }
+
+  Future<bool> recordPrnDose(MobileRegimen regimen) async {
+    if (!canResolveDoses || !_valid) return false;
+    final Map<String, Object?>? rule = regimen.firstPrnRule;
+    final EncryptedOfflineOutbox? outbox = _doseOutbox;
+    final DeviceIdentityStore? identity = _deviceIdentity;
+    if (rule == null || outbox == null || identity == null) {
+      _message = 'This as-needed regimen cannot be recorded on this device.';
+      _notify();
+      return false;
+    }
+    try {
+      final DoseEvent event = DoseEvent(
+        eventId: uuidV4(),
+        deviceId: await identity.deviceId(),
+        deviceSequence: await identity.nextSequence(),
+        regimenId: regimen.id,
+        occurrenceId: uuidV4(),
+        occurrenceKind: 'prn',
+        ruleId: rule['rule_id']?.toString(),
+        doseVariantId: rule['dose_variant_id']?.toString(),
+        expectedRevision: 0,
+        resolution: DoseResolution.taken,
+        occurredAt: DateTime.now().toUtc(),
+      );
+      await outbox.append(event);
+      _message = _authorizationOffline
+          ? 'As-needed dose saved encrypted and will sync when online.'
+          : 'As-needed dose saved; syncing…';
+      _notify();
+      if (!_authorizationOffline) await refresh();
+      return true;
+    } on Object {
+      _message = 'DoseHearth could not save this as-needed dose safely.';
+      _notify();
+      return false;
+    }
+  }
+
+  Future<bool> snoozeDose(
+    MobileScheduledDose dose, {
+    Duration duration = const Duration(minutes: 10),
+    DateTime? occurredAt,
+    DateTime? snoozeUntil,
+    String? sourceActionId,
+    bool synchronize = true,
+  }) async {
+    final DateTime moment = occurredAt?.toUtc() ?? DateTime.now().toUtc();
+    final DateTime until = snoozeUntil?.toUtc() ?? moment.add(duration);
+    final bool saved = await _queueReminderInteraction(
+      dose,
+      ReminderInteraction.snoozed,
+      occurredAt: moment,
+      snoozeUntil: until,
+      sourceActionId: sourceActionId,
+      synchronize: synchronize,
+    );
+    if (!saved) return false;
+    try {
+      await _reminderGateway?.snoozeOccurrence(
+        dose.occurrenceId,
+        until.difference(moment),
+      );
+    } on Object {
+      _message =
+          'Snooze was saved, but this device could not reschedule the local alert.';
+      _notify();
+    }
+    return true;
+  }
+
+  Future<bool> _queueReminderInteraction(
+    MobileScheduledDose dose,
+    ReminderInteraction interaction, {
+    required DateTime occurredAt,
+    DateTime? snoozeUntil,
+    String? sourceActionId,
+    bool synchronize = true,
+  }) async {
+    if (!canResolveDoses || !_valid) return false;
+    final EncryptedReminderOutbox? outbox = _reminderOutbox;
+    final DeviceIdentityStore? identity = _deviceIdentity;
+    if (outbox == null || identity == null) {
+      _message = 'Offline reminder actions are unavailable on this device.';
+      _notify();
+      return false;
+    }
+    try {
+      if (sourceActionId != null &&
+          (await outbox.pending()).any(
+            (ReminderInteractionEvent item) =>
+                item.sourceActionId == sourceActionId,
+          )) {
+        return true;
+      }
+      final int pendingCount = _pendingReminderCounts[dose.occurrenceId] ?? 0;
+      final ReminderInteractionEvent event = ReminderInteractionEvent(
+        eventId: sourceActionId ?? uuidV4(),
+        deviceId: await identity.deviceId(),
+        deviceSequence: await identity.nextSequence(),
+        regimenId: dose.regimenId,
+        occurrenceId: dose.occurrenceId,
+        scheduledAt: dose.scheduledAt,
+        expectedRevision: dose.reminderRevision + pendingCount,
+        interaction: interaction,
+        snoozeUntil: snoozeUntil,
+        occurredAt: occurredAt,
+        sourceActionId: sourceActionId,
+      );
+      await outbox.append(event);
+      _rememberPendingReminderEvent(event);
+      _message = _authorizationOffline
+          ? 'Reminder action saved encrypted and will sync when online.'
+          : 'Reminder action saved; syncing…';
+      _notify();
+      if (synchronize && !_authorizationOffline) await refresh();
+      return true;
+    } on Object {
+      _message = 'DoseHearth could not save this reminder action safely.';
+      _notify();
+      return false;
+    }
+  }
+
+  Future<bool> handlePlatformAction(
+    String occurrenceId,
+    String action, {
+    DateTime? occurredAt,
+    DateTime? snoozeUntil,
+    String? sourceActionId,
+    bool synchronize = true,
+  }) async {
+    MobileScheduledDose? dose;
+    for (final MobileScheduledDose item
+        in _snapshot?.today ?? const <MobileScheduledDose>[]) {
+      if (item.occurrenceId == occurrenceId) {
+        dose = item;
+        break;
+      }
+    }
+    if (dose == null) {
+      _message = 'This reminder is no longer present in the verified schedule.';
+      _notify();
+      return false;
+    }
+    if (action == 'taken') {
+      return resolveDose(
+        dose,
+        DoseResolution.taken,
+        sourceActionId: sourceActionId,
+        synchronize: synchronize,
+      );
+    } else if (action == 'snoozed') {
+      return snoozeDose(
+        dose,
+        occurredAt: occurredAt,
+        snoozeUntil: snoozeUntil,
+        sourceActionId: sourceActionId,
+        synchronize: synchronize,
+      );
+    } else if (action == 'shown' ||
+        action == 'dismissed' ||
+        action == 're_alerted') {
+      return _queueReminderInteraction(
+        dose,
+        switch (action) {
+          'shown' => ReminderInteraction.shown,
+          'dismissed' => ReminderInteraction.dismissed,
+          _ => ReminderInteraction.reAlerted,
+        },
+        occurredAt: occurredAt?.toUtc() ?? DateTime.now().toUtc(),
+        sourceActionId: sourceActionId,
+        synchronize: synchronize,
+      );
+    }
+    return false;
+  }
+
+  Future<void> acknowledgeAlert(String alertId) async {
+    if (_authorizationOffline || !_valid) return;
+    final DoseHearthDataApi api = _apiFactory(session.serverUrl);
+    if (api is! DoseHearthWriteApi) return;
+    try {
+      await _requestForSync<void>(
+        api.acknowledgeCaregiverAlert(session.accessToken, alertId),
+      );
+      await refresh();
+    } on AuthApiHttpException catch (error) {
+      _message = 'Could not acknowledge caregiver alert: ${error.message}';
+      _notify();
+    } on AuthApiNetworkException catch (error) {
+      _message = 'Could not reach the server: ${error.message}';
+      _notify();
+    }
+  }
+
+  Future<void> requestNotificationAuthorization() async {
+    final ReminderGateway? gateway = _reminderGateway;
+    if (gateway == null) return;
+    _notificationsAuthorized = await gateway.requestNotificationAuthorization();
+    _notify();
+    if (_notificationsAuthorized == true && _snapshot != null) {
+      await _replaceNativeReminderSchedule(_snapshot!);
+    }
+  }
+
+  Future<void> openReminderPermissionSettings() async {
+    try {
+      await _reminderGateway?.openPlatformPermissionSettings();
+    } on Object {
+      _message = 'This device could not open its reminder permission settings.';
+      _notify();
+    }
+  }
+
+  _LocalReminderProjection _projectLocalReminder(MobileScheduledDose item) {
+    final bool terminal = item.reminderStatus == 'acknowledged' ||
+        item.reminderStatus == 'resolved';
+    DateTime? nextAlertAt = terminal
+        ? null
+        : item.reminderRevision == 0
+            ? item.scheduledAt
+            : item.reminderNextAlertAt;
+    int reAlertCount = item.reminderReAlertCount;
+    bool hasBeenShown = item.reminderRevision > 0;
+    if (terminal) {
+      return _LocalReminderProjection(
+        nextAlertAt: null,
+        reAlertCount: reAlertCount,
+        hasBeenShown: hasBeenShown,
+      );
+    }
+
+    final Duration interval = Duration(
+      minutes: item.reminderPolicy.reAlertIntervalMinutes,
+    );
+    for (final ReminderInteractionEvent event
+        in _pendingReminderEventsByOccurrence[item.occurrenceId] ??
+            const <ReminderInteractionEvent>[]) {
+      hasBeenShown = true;
+      switch (event.interaction) {
+        case ReminderInteraction.snoozed:
+          nextAlertAt = event.snoozeUntil;
+          break;
+        case ReminderInteraction.reAlerted:
+          reAlertCount += 1;
+          nextAlertAt = reAlertCount < item.reminderPolicy.maxReAlerts
+              ? event.occurredAt.add(interval)
+              : null;
+          break;
+        case ReminderInteraction.shown:
+        case ReminderInteraction.dismissed:
+          nextAlertAt = reAlertCount < item.reminderPolicy.maxReAlerts
+              ? event.occurredAt.add(interval)
+              : null;
+          break;
+      }
+    }
+    return _LocalReminderProjection(
+      nextAlertAt: nextAlertAt,
+      reAlertCount: reAlertCount,
+      hasBeenShown: hasBeenShown,
+    );
+  }
+
+  Future<void> _replaceNativeReminderSchedule(MobileSnapshot snapshot) async {
+    final ReminderGateway? gateway = _reminderGateway;
+    if (gateway == null) return;
+    try {
+      _notificationsAuthorized = await gateway.notificationAuthorizationGranted;
+      _exactSchedulingAvailable = await gateway.exactSchedulingAvailable;
+      if (_notificationsAuthorized != true) {
+        await gateway.replaceSchedule(const <ReminderOccurrence>[]);
+        return;
+      }
+      // Guest is the read-only role. Do not install native actions that the
+      // server will reject or retain unprocessable native action records on a
+      // shared device.
+      if (!canResolveDoses) {
+        await gateway.replaceSchedule(const <ReminderOccurrence>[]);
+        return;
+      }
+      final DateTime earliest = DateTime.now().toUtc().subtract(
+            const Duration(hours: 12),
+          );
+      final List<ReminderOccurrence> pending = <ReminderOccurrence>[];
+      for (final MobileScheduledDose item in snapshot.today) {
+        if (!item.pending ||
+            !item.reminderPolicy.enabled ||
+            !item.scheduledAt.isAfter(earliest) ||
+            _queuedOccurrenceIds.contains(item.occurrenceId)) {
+          continue;
+        }
+        final _LocalReminderProjection projection =
+            _projectLocalReminder(item);
+        if (projection.nextAlertAt == null) continue;
+        pending.add(
+          ReminderOccurrence(
+            occurrenceId: item.occurrenceId,
+            scheduledAt: projection.nextAlertAt!,
+            title: '${item.profileName} · ${item.medicationWording}',
+            allowedDoseActions: const <DoseResolution>{
+              DoseResolution.taken,
+            },
+            snoozeAllowed: true,
+            gracePeriod: Duration(
+              minutes: item.reminderPolicy.dueGraceMinutes,
+            ),
+            reAlertInterval: Duration(
+              minutes: item.reminderPolicy.reAlertIntervalMinutes,
+            ),
+            maxReAlerts: item.reminderPolicy.maxReAlerts,
+            reAlertCount: projection.reAlertCount,
+            hasBeenShown: projection.hasBeenShown,
+          ),
+        );
+      }
+      pending.sort(
+        (ReminderOccurrence left, ReminderOccurrence right) =>
+            left.scheduledAt.compareTo(right.scheduledAt),
+      );
+      await gateway.replaceSchedule(
+        List<ReminderOccurrence>.unmodifiable(pending),
+      );
+    } on Object {
+      _message =
+          'Server data synced, but native reminders could not be updated on this device.';
     }
   }
 }

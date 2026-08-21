@@ -1,6 +1,6 @@
 # DoseHearth mobile
 
-This directory contains the shared Flutter application plus the retained Android host for the DoseHearth mobile client.
+This directory contains the shared Flutter application and its Android and iOS hosts.
 
 The signed-in application is server-driven. After authentication, the client requests only resources authorized by the server and renders those returned records; production screens do not contain synthetic household names, medications, schedules, stock counts, or OCR results.
 
@@ -10,46 +10,48 @@ Current real-data surfaces use the DoseHearth API for:
 - authorized profiles, including archived profiles that remain in scope (`GET /api/v1/profiles?include_archived=true`);
 - medications (`GET /api/v1/medications`);
 - regimens, including stopped regimens needed to describe dose history (`GET /api/v1/regimens?include_stopped=true`);
-- the rolling Today schedule (`GET /api/v1/schedule/today`);
+- a 60-day verified occurrence horizon for offline reminders (`GET /api/v1/schedule`);
 - recent dose history (`GET /api/v1/doses?limit=100`);
-- stock lots (`GET /api/v1/inventory/lots`).
+- stock lots (`GET /api/v1/inventory/lots`); and
+- caregiver attention, dose-resolution, reminder-interaction, and opaque push-registration APIs.
 
-A successful sync must observe the same household data revision before and after the six correlated resource reads. If a household mutation commits during that fan-out, the pass is discarded and retried rather than being published or cached as one mixed snapshot.
+A successful sync must observe the same household data revision before and after the correlated resource reads. If a household mutation commits during that fan-out, the pass is discarded and retried rather than being published or cached as one mixed snapshot.
 
 Manager accounts receive household-wide data, normal members receive only their linked self profile, and caregiver/guest accounts receive only explicitly delegated profiles. The client also applies a fail-closed profile filter to returned data as defense in depth; the server remains the authorization authority.
 
-The signed-in surface renders authorized profiles, Today, medications, regimens, dose history, and inventory as read-only server records. Scheduled doses preserve the server-returned local wall time and timezone, decimal quantities are not rounded to one decimal place, date-only inventory expiry values keep their stored calendar date, and regimen summaries include their stored scheduling constraints. While the signed-in surface remains open and online, data is refreshed periodically so rolling Today statuses do not remain stale indefinitely.
+The signed-in surface renders authorized profiles, Today, medications, regimens, dose history, and inventory; managers also receive the caregiver Attention inbox. Authorized non-guest users can record scheduled and PRN doses, snooze reminders, and explicitly reconcile cross-device conflicts. Dose resolutions and reminder interactions use separate encrypted outboxes and a single durable device sequence. Scheduled doses preserve the server-returned local wall time and timezone, decimal quantities are not rounded to one decimal place, date-only inventory expiry values keep their stored calendar date, and regimen summaries include their stored scheduling constraints.
 
-Document capture/OCR, a dedicated attention feed, and document records are not implemented by the server yet. Mobile surfaces say so rather than displaying placeholder medical records.
+Document capture/OCR and document records are not implemented yet. Mobile surfaces say so rather than displaying placeholder medical records.
 
-## Offline data
+## Offline data and actions
 
-Successful server data is stored through the encrypted `cache.profile:...` namespace owned by the authorization cache-pruner contract. On Android those values are AES-GCM encrypted in SQLite and the encryption key is held by Android Keystore.
+Successful server data is stored through the encrypted `cache.profile:...` namespace owned by the authorization cache-pruner contract. Android encrypts values with AES-GCM and a non-exportable Android Keystore key; iOS uses AES-GCM with a Keychain-held key.
 
 Manager sessions use one authoritative whole-household snapshot. Member/caregiver/guest sessions use one authoritative encrypted scoped envelope containing the complete current snapshot plus the exact server-verified profile-ID set. That single secure-store row is the generation commit point, so an interrupted cleanup cannot combine a new profile row with an older row and resurrect a deleted medication, dose, or stock record. Legacy multi-profile rows are never merged; only a single-profile v1 row has a safe migration fallback.
 
-The app may display the last successful encrypted snapshot while offline only while the previously verified authentication session remains non-expired. If authorization refresh reports the device offline, the data layer does **not** perform new server requests until authorization can be revalidated. Revoked profile scopes are pruned by the authentication layer, and logout/account switching clears profile caches and the pending dose outbox.
+The app may display the last successful encrypted snapshot while offline only while the previously verified authentication session remains non-expired. If authorization refresh reports the device offline, the data layer does **not** perform new server requests until authorization can be revalidated. Revoked profile scopes are pruned by the authentication layer, and logout/account switching clears profile caches and both pending outboxes.
 
 There is no synthetic fallback when a server has no records or a device has no cache. An uncached online launch displays an explicit loading state until the initial request finishes; only a completed response may produce empty-record messages.
 
-## Android host
+## Native reminders
 
-The Android project is committed under `mobile/android` with the stable application ID `in.varunsv.dosehearth`. It is generated from and pinned to Flutter 3.44.9's Android template.
+Both native projects use the stable application ID/bundle ID `in.varunsv.dosehearth` and are pinned to Flutter 3.44.9.
 
-Native foundations include:
+Android provides:
 
-- exact `AlarmManager` scheduling when Android grants exact-alarm special access, with an inexact `setAndAllowWhileIdle` fallback;
-- reboot / exact-alarm-permission-change rescheduling;
+- exact `AlarmManager` scheduling when special access is granted, with an inexact `setAndAllowWhileIdle` fallback;
+- reboot and exact-alarm-permission-change rescheduling;
 - high-importance private reminder notifications and capability-checked full-screen intents;
-- Android 13+ notification-permission bridging;
-- notification/full-screen actions bridged back into Dart rather than silently recording a medical action natively; and
-- AES-GCM encrypted SQLite records with a non-exportable Android Keystore key for reminders and durable offline data.
+- Android 13+ notification-permission bridging; and
+- notification actions bridged back into Dart, with encrypted durable retention until acknowledged.
 
-Cloud backup is disabled for the Android application.
+iOS provides equivalent standard local notifications, notification categories and actions, encrypted native action retention, and Keychain-backed storage. DoseHearth does not require Apple's Critical Alerts entitlement for the first dependable release. iOS retains the nearest reminders within the platform's pending-notification limit; Android retains and reschedules the full synchronized horizon.
 
-The current transport remains HTTPS-only and uses normal certificate verification. Deliberate operator-approved HTTP support, with a strong warning and per-server consent, is a separate transport change and is not part of the server-driven-data work.
+Cloud backup is disabled for the Android application. HTTPS is the default and certificate verification is never silently downgraded. An operator may explicitly approve insecure HTTP per server after the app displays the transport warning; that consent does not apply to another server.
 
-## Running Android locally
+Remote wake-ups use Firebase Cloud Messaging only in builds supplied with Firebase project identifiers at compile time. The phone sends its provider token to the configured DoseHearth relay-registration endpoint; the household server persists only the returned opaque subscription handle. The relay must send a generic visible OS notification containing no medication, profile, dose, household, or server details. A foreground delivery, notification tap, or notification-launched app then performs the normal authenticated refresh. DoseHearth does not claim that a terminated mobile app silently fetches protected records in the background. Local reminders remain functional when remote push is disabled or unavailable.
+
+## Running locally
 
 Use Flutter 3.44.9 (the same version pinned by CI), then:
 
@@ -61,18 +63,16 @@ flutter test
 flutter run
 ```
 
-Keystores, certificates, provisioning profiles, and generated `key.properties` files must never be committed.
+To enable remote wake-ups, provide the `DOSEHEARTH_FIREBASE_*` Dart defines used by `FirebasePushTokenGateway` and configure APNs for the same Firebase iOS application. Omitting them deliberately produces a local-reminders-only build.
 
-## Android CI artifacts
+Keystores, certificates, provisioning profiles, Firebase configuration files, and generated `key.properties` files must never be committed.
 
-Pull-request CI builds a release-mode APK and AAB using Flutter 3.44.9 and uploads them as a **development-signed CI artifact**. This is a compile/installability gate and a convenient preview artifact; it is not a DoseHearth product release and is not published to GitHub Releases.
+## Mobile CI artifacts
 
-Production APK/AAB publication remains a later release-engineering step. The permanent Android signing key will be supplied through GitHub secrets and retained offline once configured.
+Pull-request CI builds release-mode APK/AAB artifacts and a no-codesign iOS application. These are compile/installability gates and previews; they are not DoseHearth product releases.
 
 ## Work still required
 
-- Wire real dose-resolution writes and offline outbox replay into the server-driven Today/reminder experience; the encrypted outbox and server idempotency contract already exist, but this PR keeps the new data surfaces read-only rather than retaining the old synthetic reminder action screen.
-- Deliberate insecure-HTTP opt-in for operator-approved LAN deployments while keeping HTTPS the default.
-- iOS local notifications, background reconciliation, notification categories, and optional Critical Alerts entitlement handling.
 - Camera/document picker, on-device OCR adapter, barcode scanning, HealthKit, and Health Connect.
-- Production Android signing and coordinated APK/AAB release publication.
+- Production Android and iOS signing, store provisioning, real-device notification qualification, and coordinated release publication.
+- Hosted relay deployment/operations and production APNs/FCM credential provisioning.

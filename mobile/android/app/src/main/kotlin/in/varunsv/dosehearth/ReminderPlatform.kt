@@ -18,6 +18,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 internal data class ReminderRecord(
     val occurrenceId: String,
@@ -25,6 +26,10 @@ internal data class ReminderRecord(
     val title: String,
     val allowedActions: List<String>,
     val gracePeriodSeconds: Long,
+    val reAlertIntervalSeconds: Long,
+    val maxReAlerts: Int,
+    val reAlertCount: Int,
+    val hasBeenShown: Boolean,
 ) {
     fun toJson(): String = JSONObject()
         .put("occurrenceId", occurrenceId)
@@ -32,6 +37,10 @@ internal data class ReminderRecord(
         .put("title", title)
         .put("allowedActions", JSONArray(allowedActions))
         .put("gracePeriodSeconds", gracePeriodSeconds)
+        .put("reAlertIntervalSeconds", reAlertIntervalSeconds)
+        .put("maxReAlerts", maxReAlerts)
+        .put("reAlertCount", reAlertCount)
+        .put("hasBeenShown", hasBeenShown)
         .toString()
 
     companion object {
@@ -50,6 +59,10 @@ internal data class ReminderRecord(
                 title = json.getString("title"),
                 allowedActions = actions,
                 gracePeriodSeconds = json.optLong("gracePeriodSeconds", 0L),
+                reAlertIntervalSeconds = json.optLong("reAlertIntervalSeconds", 900L),
+                maxReAlerts = json.optInt("maxReAlerts", 2),
+                reAlertCount = json.optInt("reAlertCount", 0),
+                hasBeenShown = json.optBoolean("hasBeenShown", false),
             )
         }
     }
@@ -81,6 +94,71 @@ internal class ReminderStore(context: Context) {
 
     companion object {
         private const val PREFIX = "reminder/"
+    }
+}
+
+internal data class ReminderActionRecord(
+    val actionId: String = UUID.randomUUID().toString(),
+    val occurrenceId: String,
+    val action: String,
+    val occurredAtMillis: Long = System.currentTimeMillis(),
+    val snoozeUntilMillis: Long? = null,
+) {
+    fun toJson(): String = JSONObject()
+        .put("actionId", actionId)
+        .put("occurrenceId", occurrenceId)
+        .put("action", action)
+        .put("occurredAtMillis", occurredAtMillis)
+        .put("snoozeUntilMillis", snoozeUntilMillis)
+        .toString()
+
+    fun toMap(): Map<String, Any> = buildMap {
+        put("actionId", actionId)
+        put("occurrenceId", occurrenceId)
+        put("action", action)
+        put("occurredAtMillis", occurredAtMillis)
+        snoozeUntilMillis?.let { put("snoozeUntilMillis", it) }
+    }
+
+    companion object {
+        fun fromJson(raw: String): ReminderActionRecord {
+            val json = JSONObject(raw)
+            return ReminderActionRecord(
+                actionId = json.getString("actionId"),
+                occurrenceId = json.getString("occurrenceId"),
+                action = json.getString("action"),
+                occurredAtMillis = json.getLong("occurredAtMillis"),
+                snoozeUntilMillis = if (json.isNull("snoozeUntilMillis")) {
+                    null
+                } else {
+                    json.getLong("snoozeUntilMillis")
+                },
+            )
+        }
+    }
+}
+
+internal class ReminderActionStore(context: Context) {
+    private val secureStore = SecureSqliteStore(context)
+
+    fun append(record: ReminderActionRecord) {
+        secureStore.put("$PREFIX${record.actionId}", record.toJson())
+    }
+
+    fun list(): List<ReminderActionRecord> = secureStore.keys(PREFIX).mapNotNull { key ->
+        secureStore.get(key)?.let(ReminderActionRecord::fromJson)
+    }.sortedBy { it.occurredAtMillis }
+
+    fun delete(actionId: String) {
+        secureStore.delete("$PREFIX$actionId")
+    }
+
+    fun deleteAll() {
+        secureStore.deletePrefix(PREFIX)
+    }
+
+    companion object {
+        private const val PREFIX = "native-reminder-action/"
     }
 }
 
@@ -150,6 +228,7 @@ internal object ReminderNotification {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(actionIntent(context, record, "open", fullScreen = false))
+            .setDeleteIntent(actionIntent(context, record, "dismissed", fullScreen = false))
             .setPublicVersion(publicNotification(context))
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -219,7 +298,12 @@ internal object ReminderNotification {
         resolution: String,
         fullScreen: Boolean,
     ): PendingIntent {
-        val intent = Intent(context, MainActivity::class.java).apply {
+        val target = if (resolution == "snoozed" || resolution == "dismissed") {
+            ReminderActionReceiver::class.java
+        } else {
+            MainActivity::class.java
+        }
+        val intent = Intent(context, target).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             data = Uri.Builder()
                 .scheme("dosehearth")
@@ -231,12 +315,21 @@ internal object ReminderNotification {
             putExtra(MainActivity.EXTRA_RESOLUTION, resolution)
             putExtra(MainActivity.EXTRA_FULL_SCREEN, fullScreen)
         }
-        return PendingIntent.getActivity(
-            context,
-            0,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        return if (resolution == "snoozed" || resolution == "dismissed") {
+            PendingIntent.getBroadcast(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        } else {
+            PendingIntent.getActivity(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
     }
 }
 
@@ -244,7 +337,71 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val occurrenceId = intent.getStringExtra(MainActivity.EXTRA_OCCURRENCE_ID) ?: return
         val record = ReminderStore(context).get(occurrenceId) ?: return
+        val isReAlert = record.hasBeenShown
+        ReminderActionStore(context).append(
+            ReminderActionRecord(
+                occurrenceId = occurrenceId,
+                action = if (isReAlert) "re_alerted" else "shown",
+            ),
+        )
         ReminderNotification.show(context, record)
+        val deliveredReAlerts = record.reAlertCount + if (isReAlert) 1 else 0
+        if (deliveredReAlerts < record.maxReAlerts) {
+            val next = record.copy(
+                scheduledAtMillis = System.currentTimeMillis() +
+                    record.reAlertIntervalSeconds * 1_000L,
+                reAlertCount = deliveredReAlerts,
+                hasBeenShown = true,
+            )
+            ReminderStore(context).put(next)
+            ReminderScheduler.schedule(context, next)
+        } else {
+            ReminderStore(context).put(
+                record.copy(
+                    reAlertCount = deliveredReAlerts,
+                    hasBeenShown = true,
+                ),
+            )
+        }
+    }
+}
+
+class ReminderActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val occurrenceId = intent.getStringExtra(MainActivity.EXTRA_OCCURRENCE_ID) ?: return
+        val recordStore = ReminderStore(context)
+        val record = recordStore.get(occurrenceId) ?: return
+        val action = intent.getStringExtra(MainActivity.EXTRA_RESOLUTION) ?: return
+        val occurredAt = System.currentTimeMillis()
+        if (action == "dismissed") {
+            ReminderActionStore(context).append(
+                ReminderActionRecord(
+                    occurrenceId = occurrenceId,
+                    action = "dismissed",
+                    occurredAtMillis = occurredAt,
+                ),
+            )
+            return
+        }
+        if (action != "snoozed") return
+        val snoozeUntil = occurredAt + DEFAULT_SNOOZE_MILLIS
+        ReminderActionStore(context).append(
+            ReminderActionRecord(
+                occurrenceId = occurrenceId,
+                action = "snoozed",
+                occurredAtMillis = occurredAt,
+                snoozeUntilMillis = snoozeUntil,
+            ),
+        )
+        val snoozed = record.copy(scheduledAtMillis = snoozeUntil)
+        recordStore.put(snoozed)
+        ReminderScheduler.schedule(context, snoozed)
+        context.getSystemService(NotificationManager::class.java)
+            .cancel(occurrenceId.hashCode())
+    }
+
+    companion object {
+        private const val DEFAULT_SNOOZE_MILLIS = 10L * 60L * 1_000L
     }
 }
 
@@ -259,8 +416,15 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         Thread {
             try {
+                val now = System.currentTimeMillis()
                 ReminderStore(context.applicationContext).list().forEach { record ->
-                    ReminderScheduler.schedule(context.applicationContext, record)
+                    if (
+                        !record.hasBeenShown ||
+                            record.scheduledAtMillis > now ||
+                            record.reAlertCount < record.maxReAlerts
+                    ) {
+                        ReminderScheduler.schedule(context.applicationContext, record)
+                    }
                 }
             } finally {
                 pendingResult.finish()
@@ -274,13 +438,19 @@ internal class ReminderBridge(
     private val requestNotificationPermission: (MethodChannel.Result) -> Unit,
 ) {
     private val store = ReminderStore(activity)
+    private val actionStore = ReminderActionStore(activity)
 
     fun register(messenger: BinaryMessenger) {
         MethodChannel(messenger, CHANNEL).setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
                     "replaceSchedule" -> {
-                        store.list().forEach { ReminderScheduler.cancel(activity, it.occurrenceId) }
+                        val notificationManager =
+                            activity.getSystemService(NotificationManager::class.java)
+                        store.list().forEach {
+                            ReminderScheduler.cancel(activity, it.occurrenceId)
+                            notificationManager.cancel(it.occurrenceId.hashCode())
+                        }
                         store.deleteAll()
                         parseOccurrences(call.arguments).forEach { record ->
                             store.put(record)
@@ -294,6 +464,38 @@ internal class ReminderBridge(
                         )
                         ReminderScheduler.cancel(activity, occurrenceId)
                         store.delete(occurrenceId)
+                        activity.getSystemService(NotificationManager::class.java)
+                            .cancel(occurrenceId.hashCode())
+                        result.success(null)
+                    }
+                    "snoozeOccurrence" -> {
+                        val values = call.arguments as? Map<*, *>
+                            ?: throw IllegalArgumentException("Missing arguments.")
+                        val occurrenceId = requiredString(values["occurrenceId"] as? String)
+                        val durationMillis = (values["durationMillis"] as? Number)?.toLong()
+                            ?: throw IllegalArgumentException("durationMillis is required.")
+                        require(durationMillis > 0) { "durationMillis must be positive." }
+                        val existing = store.get(occurrenceId)
+                            ?: throw IllegalArgumentException("Unknown occurrence.")
+                        val updated = existing.copy(
+                            scheduledAtMillis = System.currentTimeMillis() + durationMillis,
+                        )
+                        store.put(updated)
+                        ReminderScheduler.schedule(activity, updated)
+                        activity.getSystemService(NotificationManager::class.java)
+                            .cancel(occurrenceId.hashCode())
+                        result.success(null)
+                    }
+                    "clearAllReminderState" -> {
+                        val notificationManager =
+                            activity.getSystemService(NotificationManager::class.java)
+                        store.list().forEach {
+                            ReminderScheduler.cancel(activity, it.occurrenceId)
+                            notificationManager.cancel(it.occurrenceId.hashCode())
+                        }
+                        store.deleteAll()
+                        actionStore.deleteAll()
+                        notificationManager.cancelAll()
                         result.success(null)
                     }
                     "exactSchedulingAvailable" -> result.success(
@@ -337,6 +539,11 @@ internal class ReminderBridge(
                 title = requiredString(item["title"] as? String),
                 allowedActions = actions,
                 gracePeriodSeconds = (item["gracePeriodSeconds"] as? Number)?.toLong() ?: 0L,
+                reAlertIntervalSeconds =
+                    (item["reAlertIntervalSeconds"] as? Number)?.toLong() ?: 900L,
+                maxReAlerts = (item["maxReAlerts"] as? Number)?.toInt() ?: 2,
+                reAlertCount = (item["reAlertCount"] as? Number)?.toInt() ?: 0,
+                hasBeenShown = item["hasBeenShown"] as? Boolean ?: false,
             )
         }
     }

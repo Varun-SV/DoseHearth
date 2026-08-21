@@ -13,6 +13,7 @@ class AuthController extends ChangeNotifier {
     required AuthSessionPersistence persistence,
     required ProfileCachePruner cachePruner,
     required DoseHearthAuthApiFactory apiFactory,
+    this.beforeSessionCleared,
   })  : _persistence = persistence,
         _cachePruner = cachePruner,
         _apiFactory = apiFactory;
@@ -20,6 +21,7 @@ class AuthController extends ChangeNotifier {
   final AuthSessionPersistence _persistence;
   final ProfileCachePruner _cachePruner;
   final DoseHearthAuthApiFactory _apiFactory;
+  final Future<void> Function(AuthSession session)? beforeSessionCleared;
 
   AuthPhase _phase = AuthPhase.booting;
   AuthSession? _session;
@@ -86,6 +88,7 @@ class AuthController extends ChangeNotifier {
     required String serverUrl,
     required String loginName,
     required String password,
+    bool allowInsecureHttp = false,
   }) async {
     if (_busy || _refreshing || _localTransitionInProgress) return;
     _busy = true;
@@ -94,7 +97,10 @@ class AuthController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final String normalized = normalizeDoseHearthServerUrl(serverUrl);
+      final String normalized = normalizeDoseHearthServerUrl(
+        serverUrl,
+        allowInsecureHttp: allowInsecureHttp,
+      );
       final DoseHearthAuthApi api = _apiFactory(normalized);
       final AuthSession next = await api.login(
         loginName: loginName.trim(),
@@ -324,6 +330,15 @@ class AuthController extends ChangeNotifier {
     _localTransitionInProgress = true;
     notifyListeners();
     try {
+      if (beforeSessionCleared != null) {
+        try {
+          await beforeSessionCleared!(current);
+        } on Object {
+          // The new server-verified scope still takes effect. Its replacement
+          // schedule is authoritative and clears stale native reminders on
+          // the next successful mobile sync.
+        }
+      }
       await _persistence.clearSession();
       await _pruneForScope(next.profileScope);
     } on Object {
@@ -369,6 +384,7 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> _failClosedAfterStorageFailure({required String message}) async {
+    final AuthSession? previous = _session;
     _beginAuthorizationTransition();
     _localTransitionInProgress = true;
     _session = null;
@@ -377,6 +393,13 @@ class AuthController extends ChangeNotifier {
     _message = message;
     notifyListeners();
     try {
+      if (previous != null && beforeSessionCleared != null) {
+        try {
+          await beforeSessionCleared!(previous);
+        } on Object {
+          // Secure cache deletion below remains the fail-closed boundary.
+        }
+      }
       try {
         await _persistence.clearSession();
       } on Object {
@@ -394,6 +417,7 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> _clearLocalSession({String? message}) async {
+    final AuthSession? previous = _session;
     _beginAuthorizationTransition();
     _localTransitionInProgress = true;
     _session = null;
@@ -404,6 +428,13 @@ class AuthController extends ChangeNotifier {
 
     bool cleanupFailed = false;
     try {
+      if (previous != null && beforeSessionCleared != null) {
+        try {
+          await beforeSessionCleared!(previous);
+        } on Object {
+          cleanupFailed = true;
+        }
+      }
       try {
         await _persistence.clearSession();
       } on Object {

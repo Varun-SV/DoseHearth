@@ -45,6 +45,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         home_timezone=regimen.home_timezone,
         timezone_behavior=regimen.timezone_behavior,
         instructions_as_written=regimen.instructions_as_written,
+        reminder_policy=regimen.reminder_policy,
         start_at=regimen.start_at,
         end_at=regimen.end_at,
         stopped_at=regimen.stopped_at,
@@ -149,6 +150,7 @@ def create_regimen(
         home_timezone=payload.home_timezone,
         timezone_behavior=payload.timezone_behavior,
         instructions_as_written=payload.instructions_as_written,
+        reminder_policy=payload.reminder_policy.model_dump(mode="json"),
         start_at=payload.start_at,
         end_at=payload.end_at,
     )

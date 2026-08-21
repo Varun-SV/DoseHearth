@@ -21,10 +21,16 @@ class AndroidReminderGateway implements ReminderGateway {
               'occurrenceId': item.occurrenceId,
               'scheduledAtMillis': item.scheduledAt.millisecondsSinceEpoch,
               'title': item.title,
-              'allowedActions': item.allowedActions
-                  .map((DoseResolution action) => action.name)
-                  .toList(growable: false),
+              'allowedActions': <String>[
+                ...item.allowedDoseActions
+                    .map((DoseResolution action) => action.name),
+                if (item.snoozeAllowed) 'snoozed',
+              ],
               'gracePeriodSeconds': item.gracePeriod.inSeconds,
+              'reAlertIntervalSeconds': item.reAlertInterval.inSeconds,
+              'maxReAlerts': item.maxReAlerts,
+              'reAlertCount': item.reAlertCount,
+              'hasBeenShown': item.hasBeenShown,
             },
           )
           .toList(growable: false),
@@ -37,6 +43,19 @@ class AndroidReminderGateway implements ReminderGateway {
       'cancelOccurrence',
       <String, Object?>{'occurrenceId': occurrenceId},
     );
+  }
+
+  @override
+  Future<void> snoozeOccurrence(String occurrenceId, Duration duration) async {
+    await _channel.invokeMethod<void>('snoozeOccurrence', <String, Object?>{
+      'occurrenceId': occurrenceId,
+      'durationMillis': duration.inMilliseconds,
+    });
+  }
+
+  @override
+  Future<void> clearAllReminderState() async {
+    await _channel.invokeMethod<void>('clearAllReminderState');
   }
 
   @override
@@ -63,12 +82,18 @@ class AndroidReminderGateway implements ReminderGateway {
 
 class ReminderPlatformAction {
   const ReminderPlatformAction({
+    required this.actionId,
     required this.occurrenceId,
     required this.action,
+    required this.occurredAt,
+    this.snoozeUntil,
   });
 
+  final String actionId;
   final String occurrenceId;
   final String action;
+  final DateTime occurredAt;
+  final DateTime? snoozeUntil;
 
   DoseResolution? get resolution {
     for (final DoseResolution value in DoseResolution.values) {
@@ -76,6 +101,8 @@ class ReminderPlatformAction {
     }
     return null;
   }
+
+  bool get isSnooze => action == 'snoozed';
 }
 
 /// Carries notification/full-screen intent actions back into the Dart layer.
@@ -101,6 +128,22 @@ class AndroidReminderActionGateway {
     return _parse(raw);
   }
 
+  Future<List<ReminderPlatformAction>> takePendingActions() async {
+    final List<Object?>? raw = await _channel.invokeListMethod<Object?>(
+      'takePendingActions',
+    );
+    return (raw ?? const <Object?>[])
+        .whereType<Map<Object?, Object?>>()
+        .map(_parse)
+        .whereType<ReminderPlatformAction>()
+        .toList(growable: false);
+  }
+
+  Future<void> acknowledgeAction(String actionId) => _channel.invokeMethod<void>(
+        'acknowledgeAction',
+        <String, Object?>{'actionId': actionId},
+      );
+
   Future<void> dispose() async {
     _channel.setMethodCallHandler(null);
     await _actions.close();
@@ -118,9 +161,35 @@ class AndroidReminderActionGateway {
   ReminderPlatformAction? _parse(Map<Object?, Object?>? raw) {
     final Object? occurrenceId = raw?['occurrenceId'];
     final Object? action = raw?['action'];
-    if (occurrenceId is! String || occurrenceId.isEmpty || action is! String) {
+    final Object? actionId = raw?['actionId'];
+    final int? occurredAtMillis = int.tryParse(
+      raw?['occurredAtMillis']?.toString() ?? '',
+    );
+    if (actionId is! String ||
+        actionId.isEmpty ||
+        occurrenceId is! String ||
+        occurrenceId.isEmpty ||
+        action is! String ||
+        occurredAtMillis == null) {
       return null;
     }
-    return ReminderPlatformAction(occurrenceId: occurrenceId, action: action);
+    final int? snoozeUntilMillis = int.tryParse(
+      raw?['snoozeUntilMillis']?.toString() ?? '',
+    );
+    return ReminderPlatformAction(
+      actionId: actionId,
+      occurrenceId: occurrenceId,
+      action: action,
+      occurredAt: DateTime.fromMillisecondsSinceEpoch(
+        occurredAtMillis,
+        isUtc: true,
+      ),
+      snoozeUntil: snoozeUntilMillis == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(
+              snoozeUntilMillis,
+              isUtc: true,
+            ),
+    );
   }
 }

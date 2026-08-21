@@ -124,6 +124,27 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  mobile-ios:
+    name: iOS standard-notification build
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Build unsigned release-mode iOS application
+        run: flutter build ios --release --no-codesign
+      - name: Verify iOS application artifact
+        run: test -d build/ios/iphoneos/Runner.app
+
   containers:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -361,6 +382,7 @@ jobs:
       - web
       - mobile
       - mobile-android
+      - mobile-ios
       - containers
       - release-engineering
       - linux-installer-packaging
@@ -374,13 +396,14 @@ jobs:
           WEB_RESULT: ${{ needs.web.result }}
           MOBILE_RESULT: ${{ needs.mobile.result }}
           MOBILE_ANDROID_RESULT: ${{ needs.mobile-android.result }}
+          MOBILE_IOS_RESULT: ${{ needs.mobile-ios.result }}
           CONTAINERS_RESULT: ${{ needs.containers.result }}
           RELEASE_ENGINEERING_RESULT: ${{ needs.release-engineering.result }}
           LINUX_INSTALLER_RESULT: ${{ needs.linux-installer-packaging.result }}
           WINDOWS_INSTALLER_RESULT: ${{ needs.windows-installer-packaging.result }}
         run: |
-          printf 'server=%s\nweb=%s\nmobile=%s\nmobile-android=%s\ncontainers=%s\nrelease-engineering=%s\nlinux-installer=%s\nwindows-installer=%s\n' \
-            "$SERVER_RESULT" "$WEB_RESULT" "$MOBILE_RESULT" "$MOBILE_ANDROID_RESULT" \
+          printf 'server=%s\nweb=%s\nmobile=%s\nmobile-android=%s\nmobile-ios=%s\ncontainers=%s\nrelease-engineering=%s\nlinux-installer=%s\nwindows-installer=%s\n' \
+            "$SERVER_RESULT" "$WEB_RESULT" "$MOBILE_RESULT" "$MOBILE_ANDROID_RESULT" "$MOBILE_IOS_RESULT" \
             "$CONTAINERS_RESULT" "$RELEASE_ENGINEERING_RESULT" "$LINUX_INSTALLER_RESULT" \
             "$WINDOWS_INSTALLER_RESULT"
           for result in \
@@ -388,6 +411,7 @@ jobs:
             "$WEB_RESULT" \
             "$MOBILE_RESULT" \
             "$MOBILE_ANDROID_RESULT" \
+            "$MOBILE_IOS_RESULT" \
             "$CONTAINERS_RESULT" \
             "$RELEASE_ENGINEERING_RESULT" \
             "$LINUX_INSTALLER_RESULT" \

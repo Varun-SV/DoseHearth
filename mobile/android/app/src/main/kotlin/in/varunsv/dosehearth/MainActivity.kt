@@ -1,6 +1,7 @@
 package `in`.varunsv.dosehearth
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -20,12 +21,12 @@ class MainActivity : FlutterActivity() {
     }
 
     private var actionChannel: MethodChannel? = null
-    private var pendingAction: Map<String, String>? = null
+    private val actionStore by lazy { ReminderActionStore(applicationContext) }
     private var notificationPermissionResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        configureReminderWindow(intent)
         super.onCreate(savedInstanceState)
+        configureReminderWindow(intent)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -38,7 +39,21 @@ class MainActivity : FlutterActivity() {
         actionChannel = MethodChannel(messenger, ACTION_CHANNEL).also { channel ->
             channel.setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "takePendingAction" -> result.success(takePendingAction())
+                    "takePendingAction" -> result.success(
+                        actionStore.list().firstOrNull()?.toMap(),
+                    )
+                    "takePendingActions" -> result.success(
+                        actionStore.list().map(ReminderActionRecord::toMap),
+                    )
+                    "acknowledgeAction" -> {
+                        val actionId = call.argument<String>("actionId")
+                        if (actionId.isNullOrBlank()) {
+                            result.error("invalid_argument", "actionId is required.", null)
+                        } else {
+                            actionStore.delete(actionId)
+                            result.success(null)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -92,24 +107,26 @@ class MainActivity : FlutterActivity() {
     private fun captureReminderAction(intent: Intent?, notifyDart: Boolean) {
         val occurrenceId = intent?.getStringExtra(EXTRA_OCCURRENCE_ID)?.takeIf { it.isNotBlank() }
             ?: return
-        val payload = mapOf(
-            "occurrenceId" to occurrenceId,
-            "action" to (intent.getStringExtra(EXTRA_RESOLUTION) ?: "open"),
-        )
-        pendingAction = payload
+        val action = intent.getStringExtra(EXTRA_RESOLUTION) ?: "open"
+        val record = if (action == "open") {
+            null
+        } else {
+            ReminderActionRecord(occurrenceId = occurrenceId, action = action).also(
+                actionStore::append,
+            )
+        }
+        if (action == "taken") {
+            ReminderScheduler.cancel(this, occurrenceId)
+            ReminderStore(this).delete(occurrenceId)
+            getSystemService(NotificationManager::class.java).cancel(occurrenceId.hashCode())
+        }
         intent.removeExtra(EXTRA_OCCURRENCE_ID)
         intent.removeExtra(EXTRA_RESOLUTION)
         intent.removeExtra(EXTRA_FULL_SCREEN)
         intent.data = null
-        if (notifyDart) {
-            actionChannel?.invokeMethod("onReminderAction", payload)
+        if (notifyDart && record != null) {
+            actionChannel?.invokeMethod("onReminderAction", record.toMap())
         }
-    }
-
-    private fun takePendingAction(): Map<String, String>? {
-        val value = pendingAction
-        pendingAction = null
-        return value
     }
 
     private fun configureReminderWindow(intent: Intent?) {

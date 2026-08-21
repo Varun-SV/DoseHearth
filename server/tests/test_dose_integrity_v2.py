@@ -192,6 +192,65 @@ def test_device_sequence_retry_must_match_the_original_payload(
     assert "different dose-event payload" in collision.json()["detail"]
 
 
+def test_client_event_id_retry_survives_a_new_device_sequence_without_double_stock(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    target = _target(client, household, fixed_regimen["id"])
+    event_id = str(uuid4())
+    payload = {
+        "event_id": event_id,
+        "regimen_id": target["regimen_id"],
+        "occurrence_id": target["occurrence_id"],
+        "scheduled_at": target["scheduled_at"],
+        "expected_revision": 0,
+        "action": "taken",
+        "occurred_at": datetime.now(UTC).isoformat(),
+        "device_id": "71000000-0000-4000-8000-000000000007",
+        "device_sequence": 1,
+    }
+    first = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert first.status_code == 201, first.text
+    replay = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={**payload, "device_sequence": 2},
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["id"] == event_id
+    assert replay.json()["duplicate"] is True
+
+    reconstructed_native_retry = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            **payload,
+            "device_sequence": 3,
+            # A native action record can outlive its local outbox acknowledgement.
+            # Reconstructing it from the refreshed schedule sees the current
+            # revision, but the immutable event ID and semantic payload are the
+            # same accepted action rather than a new correction.
+            "expected_revision": 1,
+        },
+    )
+    assert reconstructed_native_retry.status_code == 201, reconstructed_native_retry.text
+    assert reconstructed_native_retry.json()["id"] == event_id
+    assert reconstructed_native_retry.json()["duplicate"] is True
+
+    with db.session_scope() as session:
+        lot = session.scalars(select(StockLot)).one()
+        consumes = list(
+            session.scalars(
+                select(InventoryTransaction).where(
+                    InventoryTransaction.transaction_type == "consume"
+                )
+            )
+        )
+    assert lot.quantity == Decimal("2.9")
+    assert len(consumes) == 1
+
+
 def test_client_scheduled_time_is_not_authoritative_metadata(
     client: TestClient,
     household: dict,

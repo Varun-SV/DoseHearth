@@ -19,9 +19,11 @@ from dosehearth.models import Regimen
 from dosehearth.services import (
     ScheduledDose,
     _events_by_occurrence,
+    _reminder_states_by_occurrence,
     _states_by_occurrence,
     _status_for,
     occurrences_for_regimen,
+    parse_reminder_policy,
     parse_schedule_plan,
 )
 
@@ -42,6 +44,9 @@ def _project_regimens(
     moment = now or datetime.now(UTC)
     events_by_occurrence = _events_by_occurrence(session, household_id, regimens)
     states_by_occurrence = _states_by_occurrence(session, household_id, regimens)
+    reminder_states_by_occurrence = _reminder_states_by_occurrence(
+        session, household_id, regimens
+    )
     scheduled: list[ScheduledDose] = []
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
@@ -54,6 +59,7 @@ def _project_regimens(
         ):
             event = events_by_occurrence.get(occurrence.occurrence_id)
             state = states_by_occurrence.get(occurrence.occurrence_id)
+            reminder_state = reminder_states_by_occurrence.get(occurrence.occurrence_id)
             scheduled.append(
                 ScheduledDose(
                     occurrence=occurrence,
@@ -61,11 +67,24 @@ def _project_regimens(
                     profile=regimen.profile,
                     medication=regimen.medication,
                     dose_variant=plan.variant(occurrence.dose_variant),
-                    status=_status_for(occurrence, event, moment),
+                    status=_status_for(
+                        occurrence,
+                        event,
+                        moment,
+                        parse_reminder_policy(regimen.reminder_policy),
+                    ),
                     recorded_action=event.action if event else None,
                     recorded_at=event.recorded_at if event else None,
                     resolution_revision=event.revision if event else 0,
                     inventory_status=(state.inventory_status if state else "not_required"),
+                    reminder_status=(reminder_state.status if reminder_state else "pending"),
+                    reminder_revision=(reminder_state.revision if reminder_state else 0),
+                    reminder_re_alert_count=(
+                        reminder_state.re_alert_count if reminder_state else 0
+                    ),
+                    reminder_next_alert_at=(
+                        reminder_state.next_alert_at if reminder_state else None
+                    ),
                 )
             )
 

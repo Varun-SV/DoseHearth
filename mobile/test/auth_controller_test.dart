@@ -126,6 +126,11 @@ void main() {
     await persistence.saveSession(stored);
     store.values['cache.profile:profile-1:today'] = 'keep';
     store.values['cache.profile:profile-2:today'] = 'delete';
+    store.values['outbox/device-1:1'] = 'pending-dose';
+    store.values['reminder-outbox/device-1:2'] = 'pending-reminder';
+    store.values['reminder/occurrence-2'] = 'native-schedule';
+    store.values['native-reminder-action/action-2'] = 'native-action';
+    store.values['delivered-reminder/request-2'] = 'delivery-marker';
 
     final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
       ..principal = const PrincipalSnapshot(
@@ -150,6 +155,11 @@ void main() {
 
     expect(store.values['cache.profile:profile-1:today'], 'keep');
     expect(store.values.containsKey('cache.profile:profile-2:today'), isFalse);
+    expect(store.values.containsKey('outbox/device-1:1'), isFalse);
+    expect(store.values.containsKey('reminder-outbox/device-1:2'), isFalse);
+    expect(store.values.containsKey('reminder/occurrence-2'), isFalse);
+    expect(store.values.containsKey('native-reminder-action/action-2'), isFalse);
+    expect(store.values.containsKey('delivered-reminder/request-2'), isFalse);
     expect(controller.session?.profileScope.profileIds, <String>['profile-1']);
   });
 

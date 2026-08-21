@@ -9,6 +9,7 @@
  */
 
 import type { ServerStatus } from "./api";
+import { NotificationSettingsPanel } from "./SettingsNotifications";
 import {
   Fact,
   FactGrid,
@@ -531,7 +532,6 @@ export function IntegrationsSection({
   status: ServerStatus;
   onOpenAi: () => void;
 }) {
-  const { household } = status;
   return (
     <div className="set-section">
       <SectionHeader
@@ -543,11 +543,12 @@ export function IntegrationsSection({
       <SettingsCard
         title="AI provider"
         capability="configurable"
-        description="The one integration that is implemented and configurable today."
+        description="Reserved for the reviewed document workflow in the next cumulative PR."
       >
         <p className="set-prose">
-          An OpenAI-compatible endpoint can be configured for future document intelligence. It
-          is the only outbound integration DoseHearth currently supports.
+          An OpenAI-compatible endpoint can be configured, but the document/OCR approval workflow
+          is not implemented yet. Push relay, SMTP, and signed webhook delivery are configured
+          independently below.
         </p>
         <div className="set-actions">
           <button className="set-button primary" type="button" onClick={onOpenAi}>
@@ -556,49 +557,7 @@ export function IntegrationsSection({
         </div>
       </SettingsCard>
 
-      <SettingsCard
-        title="Push notification relay"
-        capability="planned"
-        description="Not implemented — reminders are not delivered off-device by this server."
-      >
-        <FactGrid>
-          <Fact
-            label="Relay state"
-            value={
-              household.push_relay_enabled
-                ? "Preference recorded: enabled"
-                : "Preference recorded: disabled"
-            }
-            hint="This stored preference has no delivery effect yet because the push relay itself is not implemented."
-          />
-        </FactGrid>
-        <NotImplementedNote>
-          There is no relay to configure yet, so no toggle is offered. The mobile app handles its
-          own local reminders on the device.
-        </NotImplementedNote>
-      </SettingsCard>
-
-      <SettingsCard
-        title="Caregiver escalation"
-        capability="planned"
-        description="Not implemented — a missed dose does not notify anyone else."
-      >
-        <p className="set-prose">
-          Escalating an overdue or missed dose to another household member is planned work.
-          Nothing on this server currently watches for it or sends an alert.
-        </p>
-      </SettingsCard>
-
-      <SettingsCard
-        title="Email and webhooks"
-        capability="planned"
-        description="Not implemented."
-      >
-        <p className="set-prose">
-          DoseHearth has no outbound email, SMTP configuration, or webhook delivery. No
-          credentials for such services are stored.
-        </p>
-      </SettingsCard>
+      <NotificationSettingsPanel />
     </div>
   );
 }

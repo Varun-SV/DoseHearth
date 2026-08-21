@@ -1,0 +1,649 @@
+import CryptoKit
+import Flutter
+import Security
+import UIKit
+import UserNotifications
+
+private final class SecureFileStore {
+  private let service = "in.varunsv.dosehearth.secure"
+  private let account = "local-aes-v1"
+  private let directory: URL
+  private let lock = NSLock()
+
+  init() {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    directory = base.appendingPathComponent("DoseHearthSecure", isDirectory: true)
+    try? FileManager.default.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true,
+      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+    )
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    var protectedDirectory = directory
+    try? protectedDirectory.setResourceValues(values)
+  }
+
+  func put(_ key: String, _ value: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    try writeUnlocked(key, value)
+  }
+
+  func putIfAbsent(_ key: String, _ value: String) throws -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    let target = file(key)
+    if FileManager.default.fileExists(atPath: target.path) { return false }
+    try writeUnlocked(key, value)
+    return true
+  }
+
+  func get(_ key: String) throws -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    let target = file(key)
+    guard FileManager.default.fileExists(atPath: target.path) else { return nil }
+    let combined = try Data(contentsOf: target)
+    let box = try AES.GCM.SealedBox(combined: combined)
+    let clear = try AES.GCM.open(box, using: try encryptionKey())
+    let object = try JSONSerialization.jsonObject(with: clear) as? [String: String]
+    guard object?["key"] == key else { throw StoreError.invalidRecord }
+    return object?["value"]
+  }
+
+  func delete(_ key: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    let target = file(key)
+    if FileManager.default.fileExists(atPath: target.path) {
+      try FileManager.default.removeItem(at: target)
+    }
+  }
+
+  func keys(prefix: String) throws -> [String] {
+    lock.lock()
+    defer { lock.unlock() }
+    let urls = try FileManager.default.contentsOfDirectory(
+      at: directory,
+      includingPropertiesForKeys: nil
+    )
+    var found: [String] = []
+    for url in urls where url.pathExtension == "sealed" {
+      do {
+        let combined = try Data(contentsOf: url)
+        let box = try AES.GCM.SealedBox(combined: combined)
+        let clear = try AES.GCM.open(box, using: try encryptionKey())
+        if let object = try JSONSerialization.jsonObject(with: clear) as? [String: String],
+           let key = object["key"], key.hasPrefix(prefix) {
+          found.append(key)
+        }
+      } catch {
+        throw StoreError.invalidRecord
+      }
+    }
+    return found.sorted()
+  }
+
+  private func writeUnlocked(_ key: String, _ value: String) throws {
+    let clear = try JSONSerialization.data(withJSONObject: ["key": key, "value": value])
+    guard let combined = try AES.GCM.seal(clear, using: try encryptionKey()).combined else {
+      throw StoreError.invalidRecord
+    }
+    try combined.write(to: file(key), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  }
+
+  private func file(_ key: String) -> URL {
+    let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    return directory.appendingPathComponent(digest).appendingPathExtension("sealed")
+  }
+
+  private func encryptionKey() throws -> SymmetricKey {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecSuccess, let data = result as? Data {
+      return SymmetricKey(data: data)
+    }
+    guard status == errSecItemNotFound else { throw StoreError.keychain(status) }
+    var bytes = Data(count: 32)
+    let randomStatus = bytes.withUnsafeMutableBytes {
+      SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!)
+    }
+    guard randomStatus == errSecSuccess else { throw StoreError.keychain(randomStatus) }
+    let add: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      kSecValueData as String: bytes,
+    ]
+    let addStatus = SecItemAdd(add as CFDictionary, nil)
+    guard addStatus == errSecSuccess else { throw StoreError.keychain(addStatus) }
+    return SymmetricKey(data: bytes)
+  }
+
+  private enum StoreError: Error {
+    case invalidRecord
+    case keychain(OSStatus)
+  }
+}
+
+private struct NativeReminderAction {
+  let actionId: String
+  let occurrenceId: String
+  let action: String
+  let occurredAtMillis: Int64
+  let snoozeUntilMillis: Int64?
+
+  init(
+    actionId: String = UUID().uuidString.lowercased(),
+    occurrenceId: String,
+    action: String,
+    occurredAtMillis: Int64? = nil,
+    snoozeUntilMillis: Int64? = nil
+  ) {
+    self.actionId = actionId
+    self.occurrenceId = occurrenceId
+    self.action = action
+    self.occurredAtMillis = occurredAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)
+    self.snoozeUntilMillis = snoozeUntilMillis
+  }
+
+  init(json: [String: Any]) throws {
+    guard let actionId = json["actionId"] as? String,
+          let occurrenceId = json["occurrenceId"] as? String,
+          let action = json["action"] as? String,
+          let occurredAtMillis = (json["occurredAtMillis"] as? NSNumber)?.int64Value else {
+      throw CocoaError(.coderInvalidValue)
+    }
+    self.actionId = actionId
+    self.occurrenceId = occurrenceId
+    self.action = action
+    self.occurredAtMillis = occurredAtMillis
+    snoozeUntilMillis = (json["snoozeUntilMillis"] as? NSNumber)?.int64Value
+  }
+
+  var dictionary: [String: Any] {
+    var value: [String: Any] = [
+      "actionId": actionId,
+      "occurrenceId": occurrenceId,
+      "action": action,
+      "occurredAtMillis": occurredAtMillis,
+    ]
+    if let snoozeUntilMillis { value["snoozeUntilMillis"] = snoozeUntilMillis }
+    return value
+  }
+}
+
+@main
+@objc class AppDelegate: FlutterAppDelegate {
+  private let secureStore = SecureFileStore()
+  private var actionChannel: FlutterMethodChannel?
+  private let reminderPrefix = "reminder/"
+  private let actionPrefix = "native-reminder-action/"
+  private let deliveredMarkerPrefix = "delivered-reminder/"
+  private let deliveredLock = NSLock()
+
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    GeneratedPluginRegistrant.register(with: self)
+    let result = super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    guard let controller = window?.rootViewController as? FlutterViewController else {
+      return result
+    }
+    UNUserNotificationCenter.current().delegate = self
+    configureCategories()
+    configureSecureStore(controller.binaryMessenger)
+    configureReminders(controller.binaryMessenger)
+    configureActions(controller.binaryMessenger)
+    application.registerForRemoteNotifications()
+    return result
+  }
+
+  private func configureSecureStore(_ messenger: FlutterBinaryMessenger) {
+    FlutterMethodChannel(
+      name: "in.varunsv.dosehearth/secure_store",
+      binaryMessenger: messenger
+    ).setMethodCallHandler { [weak self] call, result in
+      guard let self else { return result(FlutterError(code: "unavailable", message: nil, details: nil)) }
+      do {
+        let args = call.arguments as? [String: Any]
+        let key = args?["key"] as? String
+        switch call.method {
+        case "put":
+          guard let key, let value = args?["value"] as? String, !key.isEmpty, !value.isEmpty else {
+            throw CocoaError(.validationMissingMandatoryProperty)
+          }
+          try secureStore.put(key, value); result(nil)
+        case "putIfAbsent":
+          guard let key, let value = args?["value"] as? String, !key.isEmpty, !value.isEmpty else {
+            throw CocoaError(.validationMissingMandatoryProperty)
+          }
+          result(try secureStore.putIfAbsent(key, value))
+        case "get":
+          guard let key, !key.isEmpty else { throw CocoaError(.validationMissingMandatoryProperty) }
+          result(try secureStore.get(key))
+        case "delete":
+          guard let key, !key.isEmpty else { throw CocoaError(.validationMissingMandatoryProperty) }
+          try secureStore.delete(key); result(nil)
+        case "keys":
+          result(try secureStore.keys(prefix: args?["prefix"] as? String ?? ""))
+        default: result(FlutterMethodNotImplemented)
+        }
+      } catch {
+        result(FlutterError(code: "secure_store_error", message: "Secure local storage operation failed.", details: nil))
+      }
+    }
+  }
+
+  private func configureReminders(_ messenger: FlutterBinaryMessenger) {
+    FlutterMethodChannel(
+      name: "in.varunsv.dosehearth/reminders",
+      binaryMessenger: messenger
+    ).setMethodCallHandler { [weak self] call, result in
+      guard let self else { return result(FlutterError(code: "unavailable", message: nil, details: nil)) }
+      switch call.method {
+      case "replaceSchedule": replaceSchedule(call.arguments, result: result)
+      case "cancelOccurrence":
+        guard let id = (call.arguments as? [String: Any])?["occurrenceId"] as? String else {
+          return result(FlutterError(code: "invalid_argument", message: "occurrenceId is required.", details: nil))
+        }
+        cancelOccurrence(id) { result(nil) }
+      case "snoozeOccurrence":
+        guard let args = call.arguments as? [String: Any],
+              let id = args["occurrenceId"] as? String,
+              let millis = (args["durationMillis"] as? NSNumber)?.doubleValue else {
+          return result(FlutterError(code: "invalid_argument", message: "Snooze arguments are required.", details: nil))
+        }
+        snoozeOccurrence(id, duration: millis / 1000); result(nil)
+      case "clearAllReminderState": clearAllReminderState(result)
+      case "exactSchedulingAvailable": result(true)
+      case "notificationsAuthorized":
+        UNUserNotificationCenter.current().getNotificationSettings {
+          let authorized = $0.authorizationStatus == .authorized ||
+            $0.authorizationStatus == .provisional
+          DispatchQueue.main.async { result(authorized) }
+        }
+      case "requestNotificationAuthorization":
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) {
+          granted, _ in DispatchQueue.main.async { result(granted) }
+        }
+      case "fullScreenReminderAvailable": result(false)
+      case "openPlatformPermissionSettings":
+        DispatchQueue.main.async {
+          UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
+          result(nil)
+        }
+      default: result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func configureActions(_ messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "in.varunsv.dosehearth/reminder_actions",
+      binaryMessenger: messenger
+    )
+    actionChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self else { return result(FlutterError(code: "unavailable", message: nil, details: nil)) }
+      do {
+        switch call.method {
+        case "takePendingAction":
+          reconcileDeliveredNotifications {
+            do {
+              result(try self.pendingActions().first?.dictionary)
+            } catch {
+              result(FlutterError(code: "reminder_action_error", message: "Reminder action storage failed.", details: nil))
+            }
+          }
+        case "takePendingActions":
+          reconcileDeliveredNotifications {
+            do {
+              result(try self.pendingActions().map(\.dictionary))
+            } catch {
+              result(FlutterError(code: "reminder_action_error", message: "Reminder action storage failed.", details: nil))
+            }
+          }
+        case "acknowledgeAction":
+          guard let id = (call.arguments as? [String: Any])?["actionId"] as? String else {
+            throw CocoaError(.validationMissingMandatoryProperty)
+          }
+          try secureStore.delete("\(actionPrefix)\(id)"); result(nil)
+        default: result(FlutterMethodNotImplemented)
+        }
+      } catch {
+        result(FlutterError(code: "reminder_action_error", message: "Reminder action storage failed.", details: nil))
+      }
+    }
+  }
+
+  private func replaceSchedule(_ arguments: Any?, result: @escaping FlutterResult) {
+    // Capture notifications iOS delivered while the process was suspended
+    // before removing/replacing the pending native horizon.
+    reconcileDeliveredNotifications { [weak self] in
+      guard let self else {
+        return result(FlutterError(code: "unavailable", message: nil, details: nil))
+      }
+      performReplaceSchedule(arguments, result: result)
+    }
+  }
+
+  private func performReplaceSchedule(_ arguments: Any?, result: @escaping FlutterResult) {
+    guard let values = (arguments as? [String: Any])?["occurrences"] as? [[String: Any]] else {
+      return result(FlutterError(code: "invalid_argument", message: "occurrences is required.", details: nil))
+    }
+    UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+    removeDeliveredDoseNotifications()
+    do {
+      for key in try secureStore.keys(prefix: reminderPrefix) { try secureStore.delete(key) }
+      for key in try secureStore.keys(prefix: deliveredMarkerPrefix) { try secureStore.delete(key) }
+      var requests: [(Date, UNNotificationRequest)] = []
+      for item in values {
+        guard let id = item["occurrenceId"] as? String,
+              let millis = (item["scheduledAtMillis"] as? NSNumber)?.doubleValue else { continue }
+        try secureStore.put("\(reminderPrefix)\(id)", String(data: try JSONSerialization.data(withJSONObject: item), encoding: .utf8)!)
+        let interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? 900
+        let maxReAlerts = (item["maxReAlerts"] as? NSNumber)?.intValue ?? 2
+        let currentCount = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
+        let hasBeenShown = (item["hasBeenShown"] as? Bool) ?? false
+        let remainingReAlerts = max(0, maxReAlerts - currentCount)
+        let requestCount = hasBeenShown ? remainingReAlerts : remainingReAlerts + 1
+        let scheduledDate = Date(timeIntervalSince1970: millis / 1000)
+        let firstFire = max(Date().addingTimeInterval(1), scheduledDate)
+        for offset in 0..<requestCount {
+          let fire = firstFire.addingTimeInterval(Double(offset) * interval)
+          let content = UNMutableNotificationContent()
+          content.title = "DoseHearth reminder"
+          content.body = "Open DoseHearth to resolve this dose."
+          content.sound = .default
+          content.categoryIdentifier = reminderCategory(for: item)
+          content.userInfo = [
+            "occurrenceId": id,
+            "deliveryAction": offset == 0 && !hasBeenShown ? "shown" : "re_alerted",
+          ]
+          let trigger = UNTimeIntervalNotificationTrigger(
+            timeInterval: max(1, fire.timeIntervalSinceNow),
+            repeats: false
+          )
+          requests.append((fire, UNNotificationRequest(identifier: "dosehearth.\(id).\(offset)", content: content, trigger: trigger)))
+        }
+      }
+      let selected = requests.sorted { $0.0 < $1.0 }.prefix(64)
+      let group = DispatchGroup()
+      let errorLock = NSLock()
+      var firstError: Error?
+      for (_, request) in selected {
+        group.enter()
+        UNUserNotificationCenter.current().add(request) { error in
+          if let error {
+            errorLock.lock()
+            if firstError == nil { firstError = error }
+            errorLock.unlock()
+          }
+          group.leave()
+        }
+      }
+      group.notify(queue: .main) {
+        firstError == nil ? result(nil) : result(FlutterError(code: "reminder_schedule_error", message: "Could not schedule iOS notifications.", details: nil))
+      }
+    } catch {
+      result(FlutterError(code: "reminder_schedule_error", message: "Could not persist iOS reminders.", details: nil))
+    }
+  }
+
+  private func cancelOccurrence(_ id: String, completion: @escaping () -> Void) {
+    cancelPendingRequests(id) {
+      try? self.secureStore.delete("\(self.reminderPrefix)\(id)")
+      completion()
+    }
+  }
+
+  private func cancelPendingRequests(_ id: String, completion: @escaping () -> Void) {
+    let center = UNUserNotificationCenter.current()
+    center.getPendingNotificationRequests { requests in
+      let ids = requests.map(\.identifier).filter { $0.hasPrefix("dosehearth.\(id).") }
+      center.removePendingNotificationRequests(withIdentifiers: ids)
+      center.getDeliveredNotifications { notifications in
+        let deliveredIds = notifications.map { $0.request.identifier }
+          .filter { $0.hasPrefix("dosehearth.\(id).") }
+        center.removeDeliveredNotifications(withIdentifiers: deliveredIds)
+        DispatchQueue.main.async { completion() }
+      }
+    }
+  }
+
+  private func removeDeliveredDoseNotifications() {
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { notifications in
+      let ids = notifications.map { $0.request.identifier }
+        .filter { $0.hasPrefix("dosehearth.") }
+      center.removeDeliveredNotifications(withIdentifiers: ids)
+    }
+  }
+
+  private func clearAllReminderState(_ result: @escaping FlutterResult) {
+    let center = UNUserNotificationCenter.current()
+    center.removeAllPendingNotificationRequests()
+    center.removeAllDeliveredNotifications()
+    do {
+      for prefix in [reminderPrefix, actionPrefix, deliveredMarkerPrefix] {
+        for key in try secureStore.keys(prefix: prefix) {
+          try secureStore.delete(key)
+        }
+      }
+      result(nil)
+    } catch {
+      result(FlutterError(
+        code: "reminder_clear_error",
+        message: "Could not clear native reminder state.",
+        details: nil
+      ))
+    }
+  }
+
+  private func snoozeOccurrence(_ id: String, duration: TimeInterval) {
+    var interval: TimeInterval = 900
+    var remainingReAlerts = 2
+    var categoryIdentifier = "DOSEHEARTH_DOSE"
+    do {
+      if let raw = try secureStore.get("\(reminderPrefix)\(id)"),
+         let data = raw.data(using: .utf8),
+         let item = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? interval
+        let maximum = (item["maxReAlerts"] as? NSNumber)?.intValue ?? remainingReAlerts
+        let completed = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
+        remainingReAlerts = max(0, maximum - completed)
+        categoryIdentifier = reminderCategory(for: item)
+      }
+    } catch {
+      // A generic snooze remains available if the persisted policy is unreadable.
+    }
+    let snoozeInterval = interval
+    // An explicit snooze always earns one follow-up alert. Beyond that, keep
+    // the total automatic re-alert count within the regimen policy.
+    let snoozeRequestCount = max(1, remainingReAlerts)
+    cancelPendingRequests(id) {
+      for offset in 0..<snoozeRequestCount {
+        let content = UNMutableNotificationContent()
+        content.title = "DoseHearth reminder"
+        content.body = "Open DoseHearth to view the reminder."
+        content.sound = .default
+        content.categoryIdentifier = categoryIdentifier
+        content.userInfo = [
+          "occurrenceId": id,
+          "deliveryAction": "re_alerted",
+        ]
+        UNUserNotificationCenter.current().add(
+          UNNotificationRequest(
+            identifier: "dosehearth.\(id).snooze.\(offset)",
+            content: content,
+            trigger: UNTimeIntervalNotificationTrigger(
+              timeInterval: max(1, duration + Double(offset) * snoozeInterval),
+              repeats: false
+            )
+          )
+        )
+      }
+    }
+  }
+
+  private func configureCategories() {
+    let taken = UNNotificationAction(identifier: "taken", title: "Taken")
+    let snooze = UNNotificationAction(identifier: "snoozed", title: "Snooze")
+    UNUserNotificationCenter.current().setNotificationCategories([
+      UNNotificationCategory(
+        identifier: "DOSEHEARTH_DOSE",
+        actions: [taken, snooze],
+        intentIdentifiers: [],
+        options: [.customDismissAction]
+      ),
+      UNNotificationCategory(
+        identifier: "DOSEHEARTH_TAKEN_ONLY",
+        actions: [taken],
+        intentIdentifiers: [],
+        options: [.customDismissAction]
+      ),
+      UNNotificationCategory(
+        identifier: "DOSEHEARTH_SNOOZE_ONLY",
+        actions: [snooze],
+        intentIdentifiers: [],
+        options: [.customDismissAction]
+      ),
+      UNNotificationCategory(
+        identifier: "DOSEHEARTH_READ_ONLY",
+        actions: [],
+        intentIdentifiers: [],
+        options: [.customDismissAction]
+      )
+    ])
+  }
+
+  private func reminderCategory(for item: [String: Any]) -> String {
+    let actions = item["allowedActions"] as? [String] ?? []
+    let canTake = actions.contains("taken")
+    let canSnooze = actions.contains("snoozed")
+    if canTake && canSnooze { return "DOSEHEARTH_DOSE" }
+    if canTake { return "DOSEHEARTH_TAKEN_ONLY" }
+    if canSnooze { return "DOSEHEARTH_SNOOZE_ONLY" }
+    return "DOSEHEARTH_READ_ONLY"
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    persistDeliveredNotification(notification, emit: true)
+    completionHandler([.banner, .list, .sound])
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    defer { completionHandler() }
+    guard let id = response.notification.request.content.userInfo["occurrenceId"] as? String else { return }
+    if response.actionIdentifier == "snoozed" {
+      let until = Int64(Date().addingTimeInterval(600).timeIntervalSince1970 * 1000)
+      snoozeOccurrence(id, duration: 600)
+      persistAndEmit(NativeReminderAction(occurrenceId: id, action: "snoozed", snoozeUntilMillis: until))
+    } else if response.actionIdentifier == "taken" {
+      persistAndEmit(NativeReminderAction(occurrenceId: id, action: "taken"))
+      cancelOccurrence(id) {}
+    } else if response.actionIdentifier == UNNotificationDismissActionIdentifier {
+      persistAndEmit(NativeReminderAction(occurrenceId: id, action: "dismissed"))
+    } else if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+      persistDeliveredNotification(response.notification, emit: true)
+    }
+  }
+
+  private func reconcileDeliveredNotifications(_ completion: @escaping () -> Void) {
+    UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] notifications in
+      guard let self else {
+        DispatchQueue.main.async { completion() }
+        return
+      }
+      for notification in notifications {
+        persistDeliveredNotification(notification, emit: false)
+      }
+      DispatchQueue.main.async { completion() }
+    }
+  }
+
+  private func persistDeliveredNotification(_ notification: UNNotification, emit: Bool) {
+    let request = notification.request
+    guard request.identifier.hasPrefix("dosehearth."),
+          let occurrenceId = request.content.userInfo["occurrenceId"] as? String else { return }
+    let markerKey = "\(deliveredMarkerPrefix)\(request.identifier)"
+    let actionId = deterministicNotificationActionId(request.identifier)
+    let deliveryAction = (request.content.userInfo["deliveryAction"] as? String) ?? "shown"
+    let record = NativeReminderAction(
+      actionId: actionId,
+      occurrenceId: occurrenceId,
+      action: deliveryAction,
+      occurredAtMillis: Int64(notification.date.timeIntervalSince1970 * 1000)
+    )
+
+    deliveredLock.lock()
+    defer { deliveredLock.unlock() }
+    do {
+      if try secureStore.get(markerKey) != nil { return }
+      let data = try JSONSerialization.data(withJSONObject: record.dictionary)
+      try secureStore.put("\(actionPrefix)\(record.actionId)", String(data: data, encoding: .utf8)!)
+      try secureStore.put(markerKey, record.actionId)
+      if emit {
+        DispatchQueue.main.async { [weak self] in
+          self?.actionChannel?.invokeMethod("onReminderAction", arguments: record.dictionary)
+        }
+      }
+    } catch {
+      // If persistence is interrupted before the marker is written, the same
+      // deterministic event is reconstructed on the next reconciliation.
+    }
+  }
+
+  private func deterministicNotificationActionId(_ identifier: String) -> String {
+    var bytes = Array(SHA256.hash(data: Data(identifier.utf8)).prefix(16))
+    bytes[6] = (bytes[6] & 0x0f) | 0x50
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let compact = bytes.map { String(format: "%02x", $0) }.joined()
+    return [
+      String(compact.prefix(8)),
+      String(compact.dropFirst(8).prefix(4)),
+      String(compact.dropFirst(12).prefix(4)),
+      String(compact.dropFirst(16).prefix(4)),
+      String(compact.dropFirst(20).prefix(12)),
+    ].joined(separator: "-")
+  }
+
+  private func persistAndEmit(_ action: NativeReminderAction) {
+    do {
+      let data = try JSONSerialization.data(withJSONObject: action.dictionary)
+      try secureStore.put("\(actionPrefix)\(action.actionId)", String(data: data, encoding: .utf8)!)
+      DispatchQueue.main.async { [weak self] in
+        self?.actionChannel?.invokeMethod("onReminderAction", arguments: action.dictionary)
+      }
+    } catch {
+      // The encrypted action remains absent; Dart will not acknowledge it.
+    }
+  }
+
+  private func pendingActions() throws -> [NativeReminderAction] {
+    try secureStore.keys(prefix: actionPrefix).compactMap { key in
+      guard let raw = try secureStore.get(key), let data = raw.data(using: .utf8),
+            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      return try NativeReminderAction(json: json)
+    }.sorted { $0.occurredAtMillis < $1.occurredAtMillis }
+  }
+}

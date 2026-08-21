@@ -6,6 +6,9 @@ does not give medical advice, check interactions, or change a dosage.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import os
 import sys
 from collections.abc import AsyncIterator
@@ -14,9 +17,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select
 
 from dosehearth import __version__
+from dosehearth.db import session_scope
 from dosehearth.migrate import ensure_current, verify_current
+from dosehearth.models import Household
+from dosehearth.notification_delivery import process_notification_deliveries
 from dosehearth.routers import (
     ai_settings,
     auth,
@@ -26,12 +33,16 @@ from dosehearth.routers import (
     members,
     profile_access,
     regimens,
+    reminders,
     routines,
     schedule,
     sessions,
     system,
     travel,
 )
+from dosehearth.services import advance_reminders
+
+logger = logging.getLogger(__name__)
 
 
 def _allowed_origins() -> list[str]:
@@ -58,6 +69,25 @@ def _web_root() -> str | None:
     return None
 
 
+def _notification_tick() -> None:
+    with session_scope() as session:
+        for household_id in session.scalars(select(Household.id)):
+            advance_reminders(session, household_id)
+        process_notification_deliveries(session)
+
+
+async def _notification_worker() -> None:
+    interval = max(10, int(os.getenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "30")))
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(_notification_tick)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("reminder delivery worker tick failed")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A household server has no database administrator, so it migrates itself
@@ -69,7 +99,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         ensure_current()
     else:
         verify_current()
-    yield
+    worker: asyncio.Task[None] | None = None
+    if os.getenv("DOSEHEARTH_REMINDER_WORKER", "true").lower() != "false":
+        worker = asyncio.create_task(_notification_worker())
+    try:
+        yield
+    finally:
+        if worker is not None:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
 
 
 app = FastAPI(
@@ -100,6 +139,7 @@ app.include_router(routines.router)
 app.include_router(travel.router)
 app.include_router(schedule.router)
 app.include_router(doses.router)
+app.include_router(reminders.router)
 app.include_router(inventory.router)
 app.include_router(system.router)
 
@@ -128,14 +168,17 @@ def capabilities() -> dict[str, object]:
             "compensating_inventory_corrections_and_attention_state",
             "unit_and_expiry_aware_inventory_forecast",
             "planned_and_observed_routine_anchors",
+            "mobile_encrypted_dose_and_reminder_outboxes",
+            "android_and_ios_local_reminder_orchestration",
+            "caregiver_attention_and_escalation_state_machine",
+            "opaque_push_relay_registration_and_wake_adapter",
+            "smtp_and_signed_webhook_escalation",
+            "operator_approved_mobile_http_transport",
             "manager_ai_provider_configuration",
         ],
         "not_implemented": [
-            "mobile_dose_outbox_and_native_reminder_orchestration",
             "verified_backup_restore_and_upgrade_rollback",
             "document_capture_and_ocr_extraction",
-            "push_notification_relay",
-            "caregiver_escalation_workflow",
             "multi_household_postgresql_rls",
             "fhir_integrations_and_emergency_sharing",
         ],

@@ -8,7 +8,15 @@ import '../data/mobile_cache.dart';
 import '../data/mobile_data_controller.dart';
 import '../data/mobile_models.dart';
 import '../data/models/model_parsing.dart';
+import '../domain/dose_event.dart';
+import '../domain/reminder_interaction.dart';
 import '../platform/secure_local_store.dart';
+import '../reminders/android_reminder_gateway.dart';
+import '../reminders/push_token_gateway.dart';
+import '../reminders/reminder_gateway.dart';
+import '../sync/device_identity.dart';
+import '../sync/encrypted_offline_outbox.dart';
+import '../sync/encrypted_reminder_outbox.dart';
 import 'ui.dart';
 
 class ServerDrivenHome extends StatefulWidget {
@@ -41,11 +49,18 @@ class ServerDrivenHome extends StatefulWidget {
 
 class _ServerDrivenHomeState extends State<ServerDrivenHome> {
   late final MobileDataController _controller;
+  late final ReminderGateway _reminderGateway;
+  late final AndroidReminderActionGateway _actionGateway;
+  StreamSubscription<ReminderPlatformAction>? _actionSubscription;
   Timer? _refreshTimer;
+  final Set<String> _processingNativeActionIds = <String>{};
+  bool _nativeDrainInProgress = false;
 
   @override
   void initState() {
     super.initState();
+    _reminderGateway = AndroidReminderGateway();
+    _actionGateway = AndroidReminderActionGateway();
     _controller = MobileDataController(
       session: widget.session,
       authorizationGeneration: widget.authorizationGeneration,
@@ -53,18 +68,124 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
       cache: MobileSnapshotCache(widget.secureStore),
       apiFactory: widget.dataApiFactory,
       authorizationOffline: widget.authorizationOffline,
+      doseOutbox: EncryptedOfflineOutbox(widget.secureStore),
+      reminderOutbox: EncryptedReminderOutbox(widget.secureStore),
+      deviceIdentity: DeviceIdentityStore(widget.secureStore),
+      reminderGateway: _reminderGateway,
+      pushTokenGateway: FirebasePushTokenGateway(),
       onAuthorizationRejected: widget.onAuthorizationRejected,
     );
-    unawaited(_controller.initialize());
+    _actionSubscription = _actionGateway.actions.listen(
+      (ReminderPlatformAction action) => unawaited(
+        _handleNativeAction(action).then<void>((bool _) {}),
+      ),
+    );
+    unawaited(_initialize());
     _scheduleAutomaticRefresh();
+  }
+
+  Future<void> _initialize() async {
+    await _controller.initialize(onCacheReady: _drainNativeActions);
+    await _drainNativeActions(refreshAfter: true);
+  }
+
+  Future<void> _drainNativeActions({bool refreshAfter = false}) async {
+    if (_nativeDrainInProgress) return;
+    _nativeDrainInProgress = true;
+    bool queuedAny = false;
+    try {
+      for (final ReminderPlatformAction pending
+          in await _actionGateway.takePendingActions()) {
+        queuedAny =
+            await _handleNativeAction(pending, synchronize: false) || queuedAny;
+      }
+    } on Object {
+      // Native actions remain encrypted and durable. Retry on the next sync.
+      return;
+    } finally {
+      _nativeDrainInProgress = false;
+    }
+    if (queuedAny && refreshAfter && !widget.authorizationOffline) {
+      await _controller.refresh();
+    }
+  }
+
+  Future<void> _synchronizeDeviceAndServer() async {
+    await _drainNativeActions();
+    if (!widget.authorizationOffline) await _controller.refresh();
+  }
+
+  Future<bool> _handleNativeAction(
+    ReminderPlatformAction action, {
+    bool synchronize = true,
+  }) async {
+    if (!_processingNativeActionIds.add(action.actionId)) return false;
+    try {
+      // The native record is acknowledged only after its equivalent command is
+      // durable in the encrypted Dart outbox. Network replay happens after
+      // that acknowledgement, closing the crash window that could otherwise
+      // submit one notification action twice.
+      final bool handled = await _controller.handlePlatformAction(
+        action.occurrenceId,
+        action.action,
+        occurredAt: action.occurredAt,
+        snoozeUntil: action.snoozeUntil,
+        sourceActionId: action.actionId,
+        synchronize: false,
+      );
+      if (!handled) return false;
+      try {
+        await _actionGateway.acknowledgeAction(action.actionId);
+      } on Object {
+        // The outbox event uses the native action UUID as its server event ID.
+        // A later native retry is therefore idempotent even if deletion fails.
+      }
+      if (synchronize && !widget.authorizationOffline) {
+        await _controller.refresh();
+      }
+      return true;
+    } finally {
+      _processingNativeActionIds.remove(action.actionId);
+    }
+  }
+
+  Future<void> _confirmDoseCorrection(
+    MobileDoseSyncConflict conflict,
+    MobileScheduledDose? dose,
+  ) async {
+    if (dose == null || !mounted) return;
+    final bool accepted = await showDialog<bool>(
+          context: context,
+          builder: (BuildContext context) => AlertDialog(
+            title: const Text('Apply local action as a correction?'),
+            content: Text(
+              'The server already has a newer result for '
+              '${dose.profileName} · ${dose.medicationWording}. '
+              'DoseHearth will preserve that history and append '
+              '“${conflict.event.resolution.name}” as a new correction.',
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('Apply correction'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (accepted) {
+      await _controller.applyDoseConflictAsCorrection(conflict.event.eventId);
+    }
   }
 
   void _scheduleAutomaticRefresh() {
     _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(widget.autoRefreshInterval, (Timer timer) {
-      if (!widget.authorizationOffline) {
-        unawaited(_controller.refresh());
-      }
+      unawaited(_synchronizeDeviceAndServer());
     });
   }
 
@@ -78,7 +199,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
     if (!widget.authorizationOffline &&
         !offlineChanged &&
         oldWidget.refreshRequest != widget.refreshRequest) {
-      unawaited(_controller.refresh());
+      unawaited(_synchronizeDeviceAndServer());
     }
     if (oldWidget.autoRefreshInterval != widget.autoRefreshInterval) {
       _scheduleAutomaticRefresh();
@@ -88,6 +209,8 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    unawaited(_actionSubscription?.cancel());
+    unawaited(_actionGateway.dispose());
     _controller.dispose();
     super.dispose();
   }
@@ -105,13 +228,24 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                   data.regimens.length +
                   data.today.length +
                   data.doseHistory.length +
-                  data.stockLots.length;
+                  data.stockLots.length +
+                  data.caregiverInbox.length;
           final bool showingCached = _controller.usingCachedData;
           final bool offline = widget.authorizationOffline;
           final bool persisted = _controller.snapshotPersisted;
           final bool encryptedOffline =
               data != null && (showingCached || (offline && persisted));
           final bool inMemoryOnlyOffline = data != null && offline && !persisted;
+          final DateTime todayLimit = DateTime.now().toUtc().add(
+                const Duration(hours: 24),
+              );
+          final List<MobileScheduledDose> visibleToday = (data?.today ??
+                  const <MobileScheduledDose>[])
+              .where(
+                (MobileScheduledDose item) =>
+                    !item.scheduledAt.isAfter(todayLimit) || item.needsAttention,
+              )
+              .toList(growable: false);
           final Map<String, MobileProfile> profilesById = <String, MobileProfile>{
             for (final MobileProfile profile in data?.profiles ?? const <MobileProfile>[])
               profile.id: profile,
@@ -124,6 +258,12 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
             for (final MobileRegimen regimen in data?.regimens ?? const <MobileRegimen>[])
               regimen.id: regimen,
           };
+          final Map<String, MobileScheduledDose> dosesByOccurrence =
+              <String, MobileScheduledDose>{
+            for (final MobileScheduledDose dose
+                in data?.today ?? const <MobileScheduledDose>[])
+              dose.occurrenceId: dose,
+          };
 
           return Scaffold(
             appBar: AppBar(
@@ -134,7 +274,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                   tooltip: 'Refresh server data',
                   onPressed: widget.authorizationOffline || _controller.syncing
                       ? null
-                      : _controller.refresh,
+                      : _synchronizeDeviceAndServer,
                   icon: const Icon(Icons.sync_rounded),
                 ),
               ],
@@ -193,6 +333,81 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                         ),
                       ),
                       const SizedBox(height: 20),
+                      if (_controller.notificationsAuthorized == false) ...<Widget>[
+                        SoftCard(
+                          child: Row(
+                            children: <Widget>[
+                              const Expanded(
+                                child: Text(
+                                  'Notifications are off. Offline reminder times are synced, but this device cannot show them yet.',
+                                ),
+                              ),
+                              TextButton(
+                                key: const Key('enable-notifications'),
+                                onPressed: _controller.requestNotificationAuthorization,
+                                child: const Text('Enable'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                      ],
+                      if (_controller.exactSchedulingAvailable == false) ...<Widget>[
+                        SoftCard(
+                          child: Row(
+                            children: <Widget>[
+                              const Expanded(
+                                child: Text(
+                                  'Exact alarm access is off. Android will keep the reminder, but battery controls may delay it.',
+                                ),
+                              ),
+                              TextButton(
+                                key: const Key('open-reminder-settings'),
+                                onPressed: _controller.openReminderPermissionSettings,
+                                child: const Text('Settings'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                      ],
+                      if (_controller.doseConflicts.isNotEmpty ||
+                          _controller.reminderConflicts.isNotEmpty) ...<Widget>[
+                        _RecordSection(
+                          title: 'Sync conflicts',
+                          emptyMessage: 'No offline actions need review.',
+                          children: <Widget>[
+                            for (final MobileDoseSyncConflict conflict
+                                in _controller.doseConflicts)
+                              _DoseSyncConflictTile(
+                                conflict: conflict,
+                                dose: dosesByOccurrence[
+                                    conflict.event.occurrenceId],
+                                correctionAvailable: !offline,
+                                onKeepServer: () =>
+                                    _controller.keepServerDoseResult(
+                                  conflict.event.eventId,
+                                ),
+                                onApplyCorrection: () =>
+                                    _confirmDoseCorrection(
+                                  conflict,
+                                  dosesByOccurrence[
+                                      conflict.event.occurrenceId],
+                                ),
+                              ),
+                            for (final MobileReminderSyncConflict conflict
+                                in _controller.reminderConflicts)
+                              _ReminderSyncConflictTile(
+                                conflict: conflict,
+                                onKeepServer: () =>
+                                    _controller.discardReminderConflict(
+                                  conflict.event.eventId,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 20),
+                      ],
                       _RecordSection(
                         title: 'Authorized profiles',
                         emptyMessage:
@@ -209,11 +424,38 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                         emptyMessage: data?.todayUnavailableReason ??
                             'No scheduled doses were returned for today.',
                         children: <Widget>[
-                          for (final MobileScheduledDose dose
-                              in data?.today ?? const <MobileScheduledDose>[])
-                            _ScheduledDoseTile(dose: dose),
+                          for (final MobileScheduledDose dose in visibleToday)
+                            _ScheduledDoseTile(
+                              dose: dose,
+                              canWrite: _controller.canResolveDoses,
+                              queued: _controller.queuedOccurrenceIds
+                                  .contains(dose.occurrenceId),
+                              onResolve: (DoseResolution resolution) async {
+                                await _controller.resolveDose(dose, resolution);
+                              },
+                              onSnooze: () async {
+                                await _controller.snoozeDose(dose);
+                              },
+                            ),
                         ],
                       ),
+                      if ((data?.caregiverInbox.isNotEmpty ?? false)) ...<Widget>[
+                        const SizedBox(height: 20),
+                        _RecordSection(
+                          title: 'Caregiver Attention',
+                          emptyMessage: 'No caregiver alerts need attention.',
+                          children: <Widget>[
+                            for (final MobileCaregiverAlert alert
+                                in data!.caregiverInbox)
+                              _CaregiverAlertTile(
+                                alert: alert,
+                                onAcknowledge: offline || alert.status != 'open'
+                                    ? null
+                                    : () => _controller.acknowledgeAlert(alert.id),
+                              ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 20),
                       _RecordSection(
                         title: 'Medications',
@@ -235,6 +477,12 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                             _RegimenTile(
                               regimen: regimen,
                               profile: profilesById[regimen.profileId],
+                              onRecordPrn: _controller.canResolveDoses &&
+                                      regimen.firstPrnRule != null
+                                  ? () async {
+                                      await _controller.recordPrnDose(regimen);
+                                    }
+                                  : null,
                             ),
                         ],
                       ),
@@ -338,6 +586,105 @@ class _RecordSection extends StatelessWidget {
       );
 }
 
+class _DoseSyncConflictTile extends StatelessWidget {
+  const _DoseSyncConflictTile({
+    required this.conflict,
+    required this.dose,
+    required this.correctionAvailable,
+    required this.onKeepServer,
+    required this.onApplyCorrection,
+  });
+
+  final MobileDoseSyncConflict conflict;
+  final MobileScheduledDose? dose;
+  final bool correctionAvailable;
+  final Future<void> Function() onKeepServer;
+  final Future<void> Function() onApplyCorrection;
+
+  @override
+  Widget build(BuildContext context) {
+    final DoseEvent event = conflict.event;
+    final String subject = dose == null
+        ? 'Dose ${event.occurrenceId}'
+        : '${dose!.profileName} · ${dose!.medicationWording}';
+    return ListTile(
+      key: Key('dose-sync-conflict-${event.eventId}'),
+      leading: const Icon(Icons.sync_problem_rounded, color: AppPalette.orange),
+      title: Text(subject),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            'Local action: ${event.resolution.name.replaceAll('_', ' ')}. '
+            '${conflict.message}',
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: <Widget>[
+              TextButton(
+                key: Key('keep-server-dose-${event.eventId}'),
+                onPressed: onKeepServer,
+                child: const Text('Keep server result'),
+              ),
+              FilledButton.tonal(
+                key: Key('apply-dose-correction-${event.eventId}'),
+                onPressed: correctionAvailable && dose != null
+                    ? onApplyCorrection
+                    : null,
+                child: const Text('Apply as correction'),
+              ),
+            ],
+          ),
+          if (!correctionAvailable)
+            const Text(
+              'Reconnect before applying a correction so the latest revision can be verified.',
+              style: TextStyle(color: AppPalette.muted),
+            ),
+        ],
+      ),
+      isThreeLine: true,
+    );
+  }
+}
+
+class _ReminderSyncConflictTile extends StatelessWidget {
+  const _ReminderSyncConflictTile({
+    required this.conflict,
+    required this.onKeepServer,
+  });
+
+  final MobileReminderSyncConflict conflict;
+  final Future<void> Function() onKeepServer;
+
+  @override
+  Widget build(BuildContext context) {
+    final ReminderInteractionEvent event = conflict.event;
+    return ListTile(
+      key: Key('reminder-sync-conflict-${event.eventId}'),
+      leading: const Icon(Icons.notifications_paused_outlined,
+          color: AppPalette.orange),
+      title: Text(
+        'Reminder action: ${event.interaction.wireName.replaceAll('_', ' ')}',
+      ),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(conflict.message),
+          const SizedBox(height: 6),
+          TextButton(
+            key: Key('keep-server-reminder-${event.eventId}'),
+            onPressed: onKeepServer,
+            child: const Text('Keep current server state'),
+          ),
+        ],
+      ),
+      isThreeLine: true,
+    );
+  }
+}
+
 class _AuthorizedProfileTile extends StatelessWidget {
   const _AuthorizedProfileTile({required this.profile});
 
@@ -396,10 +743,15 @@ class _MedicationTile extends StatelessWidget {
 }
 
 class _RegimenTile extends StatelessWidget {
-  const _RegimenTile({required this.regimen, required this.profile});
+  const _RegimenTile({
+    required this.regimen,
+    required this.profile,
+    required this.onRecordPrn,
+  });
 
   final MobileRegimen regimen;
   final MobileProfile? profile;
+  final Future<void> Function()? onRecordPrn;
 
   @override
   Widget build(BuildContext context) {
@@ -417,14 +769,31 @@ class _RegimenTile extends StatelessWidget {
       leading: const Icon(Icons.event_repeat_outlined, color: AppPalette.violet),
       title: Text(regimen.medicationWording),
       subtitle: Text(details.join(' · ')),
+      trailing: onRecordPrn == null
+          ? null
+          : TextButton(
+              key: Key('record-prn-${regimen.id}'),
+              onPressed: onRecordPrn,
+              child: const Text('Record dose'),
+            ),
     );
   }
 }
 
 class _ScheduledDoseTile extends StatelessWidget {
-  const _ScheduledDoseTile({required this.dose});
+  const _ScheduledDoseTile({
+    required this.dose,
+    required this.canWrite,
+    required this.queued,
+    required this.onResolve,
+    required this.onSnooze,
+  });
 
   final MobileScheduledDose dose;
+  final bool canWrite;
+  final bool queued;
+  final Future<void> Function(DoseResolution resolution) onResolve;
+  final Future<void> Function() onSnooze;
 
   @override
   Widget build(BuildContext context) {
@@ -437,9 +806,93 @@ class _ScheduledDoseTile extends StatelessWidget {
       key: Key('today-dose-${dose.occurrenceId}'),
       leading: const Icon(Icons.schedule_outlined, color: AppPalette.violet),
       title: Text('${dose.profileName} · ${dose.medicationWording}'),
-      subtitle: Text(details.join(' · ')),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(details.join(' · ')),
+          if (queued)
+            const Text(
+              'Saved encrypted · waiting to sync',
+              style: TextStyle(color: AppPalette.orange),
+            )
+          else if (canWrite && dose.pending)
+            Wrap(
+              spacing: 4,
+              children: <Widget>[
+                TextButton(
+                  key: Key('take-${dose.occurrenceId}'),
+                  onPressed: () => onResolve(DoseResolution.taken),
+                  child: const Text('Taken'),
+                ),
+                TextButton(
+                  key: Key('snooze-${dose.occurrenceId}'),
+                  onPressed: onSnooze,
+                  child: const Text('Snooze'),
+                ),
+                PopupMenuButton<DoseResolution>(
+                  tooltip: 'Other dose outcome',
+                  onSelected: onResolve,
+                  itemBuilder: (BuildContext context) => const <
+                      PopupMenuEntry<DoseResolution>>[
+                    PopupMenuItem(
+                      value: DoseResolution.skipped,
+                      child: Text('Skipped'),
+                    ),
+                    PopupMenuItem(
+                      value: DoseResolution.refused,
+                      child: Text('Refused'),
+                    ),
+                    PopupMenuItem(
+                      value: DoseResolution.held,
+                      child: Text('Held'),
+                    ),
+                    PopupMenuItem(
+                      value: DoseResolution.vomited,
+                      child: Text('Vomited'),
+                    ),
+                    PopupMenuItem(
+                      value: DoseResolution.other,
+                      child: Text('Other recorded outcome'),
+                    ),
+                  ],
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Text('More'),
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
+      isThreeLine: canWrite && dose.pending,
     );
   }
+}
+
+class _CaregiverAlertTile extends StatelessWidget {
+  const _CaregiverAlertTile({
+    required this.alert,
+    required this.onAcknowledge,
+  });
+
+  final MobileCaregiverAlert alert;
+  final Future<void> Function()? onAcknowledge;
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+        key: Key('caregiver-alert-${alert.id}'),
+        leading: const Icon(Icons.notification_important_outlined, color: AppPalette.orange),
+        title: Text('${alert.profileName} · ${alert.medicationWording}'),
+        subtitle: Text(
+          '${_formatDeviceDateTime(alert.scheduledAt)} · ${alert.status.replaceAll('_', ' ')}',
+        ),
+        trailing: onAcknowledge == null
+            ? null
+            : TextButton(
+                onPressed: onAcknowledge,
+                child: const Text('Acknowledge'),
+              ),
+      );
 }
 
 class _DoseHistoryTile extends StatelessWidget {

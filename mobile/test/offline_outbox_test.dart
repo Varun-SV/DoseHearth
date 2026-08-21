@@ -32,7 +32,7 @@ void main() {
 
   test('only taken consumes inventory by default', () {
     expect(DoseResolution.taken.consumesInventory, isTrue);
-    expect(DoseResolution.snoozed.consumesInventory, isFalse);
+    expect(DoseResolution.held.consumesInventory, isFalse);
     expect(DoseResolution.skipped.consumesInventory, isFalse);
   });
 }

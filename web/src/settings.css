@@ -170,6 +170,60 @@
 .set-prose:last-child { margin-bottom: 0; }
 .set-subhead { font-size: 10px; font-weight: 700; color: var(--ink); margin: 14px 0 7px; }
 
+.set-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px;
+}
+
+.set-form-grid label {
+  display: grid;
+  gap: 5px;
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.set-form-grid input,
+.set-form-grid select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 10px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.set-form-grid input:disabled,
+.set-form-grid select:disabled { background: #f4f4f7; color: var(--muted); }
+.set-form-wide { grid-column: 1 / -1; }
+
+.set-delivery-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.set-delivery-list li {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr);
+  gap: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 10px;
+  font-size: 10px;
+}
+
+.set-delivery-list small {
+  grid-column: 2;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 /* Read-only facts ------------------------------------------------------- */
 
 .set-fact-grid {
@@ -373,6 +427,7 @@
 
 .set-alert { border-radius: 10px; padding: 10px 12px; font-size: 10px; margin: 0 0 13px; }
 .set-alert.notice { color: #23745d; background: var(--mint-soft); border: 1px solid #ccebdd; }
+.set-alert.warning { color: #795916; background: #fff8e7; border: 1px solid #ead8a8; }
 .set-alert.error { color: #a33e3a; background: #fff0ef; border: 1px solid #f0cecc; }
 
 /* Model profiles -------------------------------------------------------- */
@@ -427,5 +482,7 @@
   .set-card-head { flex-direction: column; gap: 9px; }
   .set-card-aside { justify-content: flex-start; }
   .set-fact-grid { grid-template-columns: 1fr; }
+  .set-form-grid { grid-template-columns: 1fr; }
+  .set-form-wide { grid-column: auto; }
   .set-actions .set-button { flex: 1 1 auto; }
 }
