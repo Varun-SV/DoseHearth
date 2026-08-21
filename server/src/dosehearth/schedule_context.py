@@ -12,15 +12,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from dosehearth.models import Regimen
 from dosehearth.services import (
     ScheduledDose,
     _events_by_occurrence,
+    _states_by_occurrence,
     _status_for,
     occurrences_for_regimen,
+    parse_schedule_plan,
 )
 
 
@@ -39,24 +41,31 @@ def _project_regimens(
 
     moment = now or datetime.now(UTC)
     events_by_occurrence = _events_by_occurrence(session, household_id, regimens)
+    states_by_occurrence = _states_by_occurrence(session, household_id, regimens)
     scheduled: list[ScheduledDose] = []
     for regimen in regimens:
+        plan = parse_schedule_plan(regimen.schedule_rule)
         for occurrence in occurrences_for_regimen(
+            session,
             regimen,
             window_start,
             window_end,
             travel_timezone=travel_timezone,
         ):
             event = events_by_occurrence.get(occurrence.occurrence_id)
+            state = states_by_occurrence.get(occurrence.occurrence_id)
             scheduled.append(
                 ScheduledDose(
                     occurrence=occurrence,
                     regimen=regimen,
                     profile=regimen.profile,
                     medication=regimen.medication,
+                    dose_variant=plan.variant(occurrence.dose_variant),
                     status=_status_for(occurrence, event, moment),
                     recorded_action=event.action if event else None,
                     recorded_at=event.recorded_at if event else None,
+                    resolution_revision=event.revision if event else 0,
+                    inventory_status=(state.inventory_status if state else "not_required"),
                 )
             )
 
@@ -80,8 +89,10 @@ def build_schedule_with_travel_timezone(
         session.scalars(
             select(Regimen).where(
                 Regimen.household_id == household_id,
-                Regimen.status == "active",
                 Regimen.profile_id == profile_id,
+                Regimen.start_at < window_end,
+                or_(Regimen.end_at.is_(None), Regimen.end_at > window_start),
+                or_(Regimen.stopped_at.is_(None), Regimen.stopped_at > window_start),
             )
         )
     )
@@ -116,7 +127,9 @@ def build_schedule_omitting_unresolved_travel_local(
 
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
-        Regimen.status == "active",
+        Regimen.start_at < window_end,
+        or_(Regimen.end_at.is_(None), Regimen.end_at > window_start),
+        or_(Regimen.stopped_at.is_(None), Regimen.stopped_at > window_start),
     )
     if profile_id is not None:
         statement = statement.where(Regimen.profile_id == profile_id)
@@ -128,10 +141,7 @@ def build_schedule_omitting_unresolved_travel_local(
     regimens = [
         regimen
         for regimen in session.scalars(statement)
-        if not (
-            regimen.timezone_behavior == "travel_local"
-            and regimen.schedule_rule.get("kind") == "fixed"
-        )
+        if regimen.timezone_behavior != "travel_local"
     ]
     return _project_regimens(
         session,

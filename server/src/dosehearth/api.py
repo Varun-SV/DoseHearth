@@ -26,9 +26,11 @@ from dosehearth.routers import (
     members,
     profile_access,
     regimens,
+    routines,
     schedule,
     sessions,
     system,
+    travel,
 )
 
 
@@ -94,6 +96,8 @@ app.include_router(profile_access.router)
 app.include_router(sessions.router)
 app.include_router(household.router)
 app.include_router(regimens.router)
+app.include_router(routines.router)
+app.include_router(travel.router)
 app.include_router(schedule.router)
 app.include_router(doses.router)
 app.include_router(inventory.router)
@@ -117,16 +121,23 @@ def capabilities() -> dict[str, object]:
             "household_setup_and_authentication",
             "profiles_and_medication_catalogue",
             "regimens_with_explicit_supersession",
-            "fixed_interval_and_prn_schedules",
+            "schedule_model_v2_calendar_elapsed_prn_phase_cycle_relative",
             "timezone_and_dst_resolution",
-            "dose_logging_with_offline_idempotency",
-            "inventory_lots_transactions_and_runout_forecast",
+            "persisted_profile_travel_contexts",
+            "dose_resolution_revisions_and_offline_idempotency",
+            "compensating_inventory_corrections_and_attention_state",
+            "unit_and_expiry_aware_inventory_forecast",
+            "planned_and_observed_routine_anchors",
             "manager_ai_provider_configuration",
         ],
         "not_implemented": [
+            "mobile_dose_outbox_and_native_reminder_orchestration",
+            "verified_backup_restore_and_upgrade_rollback",
             "document_capture_and_ocr_extraction",
             "push_notification_relay",
             "caregiver_escalation_workflow",
+            "multi_household_postgresql_rls",
+            "fhir_integrations_and_emergency_sharing",
         ],
     }
 

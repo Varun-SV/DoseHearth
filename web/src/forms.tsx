@@ -235,9 +235,6 @@ export function AddStockDialog({
   const [note, setNote] = useState("");
   const { error, busy, run } = useSubmit(onDone);
 
-  const asUtcDate = (value: string): string | null =>
-    value ? `${value}T00:00:00.000Z` : null;
-
   function submit(event: FormEvent) {
     event.preventDefault();
     void run(() =>
@@ -246,8 +243,8 @@ export function AddStockDialog({
         quantity: quantity.trim(),
         canonical_unit: unit.trim(),
         batch_number: batchNumber.trim() || null,
-        expires_on: asUtcDate(expiresOn),
-        acquired_on: asUtcDate(acquiredOn),
+        expires_on: expiresOn || null,
+        acquired_on: acquiredOn || null,
         location: location.trim() || null,
         note: note.trim() || null,
       }),

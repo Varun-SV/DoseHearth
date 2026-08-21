@@ -203,7 +203,31 @@ def forecast_runout(
         days_remaining = None
         runout_at = None
     else:
-        days_remaining = usable_quantity / projected_daily_use
+        # Consume continuously in FEFO order. A lot remains usable through its
+        # expiry date, then any unconsumed remainder disappears from the
+        # projection. This avoids treating stock that expires tomorrow as if
+        # it could support months of future doses.
+        elapsed = Decimal(0)
+        for lot in sorted(
+            (item for item in lots if item.is_usable_on(current_date)),
+            key=_fefo_key,
+        ):
+            quantity = conversions.convert(lot.quantity, lot.unit, unit)
+            if quantity <= 0:
+                continue
+            if lot.expires_on is None:
+                elapsed += quantity / projected_daily_use
+                continue
+            usable_days = Decimal((lot.expires_on - current_date).days + 1)
+            if elapsed >= usable_days:
+                continue
+            consumable_before_expiry = (usable_days - elapsed) * projected_daily_use
+            if quantity <= consumable_before_expiry:
+                elapsed += quantity / projected_daily_use
+            else:
+                elapsed = usable_days
+
+        days_remaining = elapsed
         runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
 
     return RunoutForecast(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -149,16 +150,46 @@ def create_profile(
 def archive_profile(
     profile_id: UUID,
     principal: RequireManager,
+    stop_active_regimens: bool = False,
     session: Session = Depends(get_db),
 ) -> None:
     """Archive rather than delete: a profile's dose history is a record the
     household may need to keep."""
 
     profile = _get_profile(session, principal.household_id, profile_id)
-    if profile.archived_at is None:
-        from datetime import UTC, datetime
+    active_regimens = list(
+        session.scalars(
+            select(Regimen).where(
+                Regimen.household_id == principal.household_id,
+                Regimen.profile_id == profile.id,
+                Regimen.status == "active",
+            )
+        )
+    )
+    if active_regimens and not stop_active_regimens:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "profile has active regimens; explicitly stop them to archive",
+                "regimen_ids": [str(item.id) for item in active_regimens],
+            },
+        )
 
-        profile.archived_at = datetime.now(UTC)
+    if profile.archived_at is None:
+        archived_at = datetime.now(UTC)
+        for regimen in active_regimens:
+            regimen.status = "stopped"
+            regimen.stopped_at = archived_at
+            regimen.stopped_by = principal.account_id
+            record_audit(
+                session,
+                principal.household_id,
+                principal.account_id,
+                "regimen.stopped_for_profile_archive",
+                "regimen",
+                regimen.id,
+            )
+        profile.archived_at = archived_at
         record_audit(
             session,
             principal.household_id,
@@ -166,6 +197,7 @@ def archive_profile(
             "profile.archived",
             "profile",
             profile.id,
+            {"stopped_regimen_ids": [str(item.id) for item in active_regimens]},
         )
 
 

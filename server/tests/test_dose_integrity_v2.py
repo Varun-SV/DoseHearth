@@ -1,0 +1,351 @@
+"""Cross-device dose resolution and inventory compensation invariants."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import UUID, uuid4, uuid5
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from dosehearth import db
+from dosehearth.models import InventoryTransaction, StockLot
+
+
+def _target(client: TestClient, household: dict, regimen_id: str) -> dict:
+    schedule = client.get("/api/v1/schedule/today", headers=household["headers"]).json()
+    return next(item for item in schedule if item["regimen_id"] == regimen_id)
+
+
+def _resolve(
+    client: TestClient,
+    household: dict,
+    target: dict,
+    *,
+    action: str,
+    device_id: str,
+    sequence: int,
+    expected_revision: int = 0,
+):
+    return client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "expected_revision": expected_revision,
+            "action": action,
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": device_id,
+            "device_sequence": sequence,
+        },
+    )
+
+
+def test_two_devices_cannot_consume_the_same_occurrence_twice(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    target = _target(client, household, fixed_regimen["id"])
+    first = _resolve(
+        client,
+        household,
+        target,
+        action="taken",
+        device_id="10000000-0000-0000-0000-000000000001",
+        sequence=1,
+    )
+    assert first.status_code == 201, first.text
+
+    stale = _resolve(
+        client,
+        household,
+        target,
+        action="taken",
+        device_id="20000000-0000-0000-0000-000000000002",
+        sequence=1,
+    )
+    assert stale.status_code == 409
+    assert "revision conflict" in stale.json()["detail"]
+
+    with db.session_scope() as session:
+        lot = session.scalars(select(StockLot)).one()
+        consumes = list(
+            session.scalars(
+                select(InventoryTransaction).where(
+                    InventoryTransaction.transaction_type == "consume"
+                )
+            )
+        )
+    assert lot.quantity == Decimal("2.9")
+    assert len(consumes) == 1
+
+
+def test_taken_to_skipped_is_append_only_and_compensates_stock(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    target = _target(client, household, fixed_regimen["id"])
+    taken = _resolve(
+        client,
+        household,
+        target,
+        action="taken",
+        device_id="30000000-0000-0000-0000-000000000003",
+        sequence=1,
+    )
+    skipped = _resolve(
+        client,
+        household,
+        target,
+        action="skipped",
+        device_id="40000000-0000-0000-0000-000000000004",
+        sequence=1,
+        expected_revision=1,
+    )
+
+    assert taken.json()["revision"] == 1
+    assert skipped.status_code == 201, skipped.text
+    assert skipped.json()["revision"] == 2
+    assert skipped.json()["supersedes_event_id"] == taken.json()["id"]
+    assert skipped.json()["inventory_status"] == "compensated"
+
+    with db.session_scope() as session:
+        lot = session.scalars(select(StockLot)).one()
+        transactions = list(
+            session.scalars(select(InventoryTransaction).order_by(InventoryTransaction.created_at))
+        )
+    assert lot.quantity == Decimal("3")
+    consume = next(item for item in transactions if item.transaction_type == "consume")
+    correction = next(
+        item
+        for item in transactions
+        if item.transaction_type == "correction" and item.dose_event_id is not None
+    )
+    assert correction.reverses_transaction_id == consume.id
+
+    schedule = client.get("/api/v1/schedule/today", headers=household["headers"]).json()
+    current = next(item for item in schedule if item["occurrence_id"] == target["occurrence_id"])
+    assert current["status"] == "skipped"
+
+
+def test_arbitrary_scheduled_occurrence_id_is_rejected_without_stock_change(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": fixed_regimen["id"],
+            "occurrence_id": str(uuid4()),
+            "occurrence_kind": "scheduled",
+            "action": "taken",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "scheduled_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 422
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("3")
+
+
+def test_device_sequence_retry_must_match_the_original_payload(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    target = _target(client, household, fixed_regimen["id"])
+    device_id = "70000000-0000-4000-8000-000000000007"
+    occurred_at = datetime.now(UTC).isoformat()
+    payload = {
+        "regimen_id": target["regimen_id"],
+        "occurrence_id": target["occurrence_id"],
+        "scheduled_at": target["scheduled_at"],
+        "action": "skipped",
+        "occurred_at": occurred_at,
+        "device_id": device_id,
+        "device_sequence": 1,
+    }
+    first = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert first.status_code == 201, first.text
+    replay = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert replay.status_code == 201
+    assert replay.json()["duplicate"] is True
+
+    collision = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={**payload, "action": "refused"},
+    )
+    assert collision.status_code == 409
+    assert "different dose-event payload" in collision.json()["detail"]
+
+
+def test_client_scheduled_time_is_not_authoritative_metadata(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    target = _target(client, household, fixed_regimen["id"])
+    forged = datetime.fromisoformat(target["scheduled_at"]) + timedelta(hours=1)
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "scheduled_at": forged.isoformat(),
+            "action": "skipped",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert datetime.fromisoformat(response.json()["scheduled_at"]) == datetime.fromisoformat(
+        target["scheduled_at"]
+    )
+
+
+def test_prn_occurrences_must_use_the_client_generated_uuid4_space(
+    client: TestClient,
+    household: dict,
+) -> None:
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {
+                "kind": "prn",
+                "max_doses": 4,
+                "rolling_window_hours": "24",
+            },
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "UTC",
+            "start_at": datetime.now(UTC).isoformat(),
+        },
+    ).json()
+    occurrence_id = uuid5(UUID("956d9a52-f891-5f89-9cb8-e4fbb3a35f3d"), "scheduled")
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": regimen["id"],
+            "occurrence_id": str(occurrence_id),
+            "occurrence_kind": "prn",
+            "action": "skipped",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 422
+    assert "UUIDv4" in response.json()["detail"]
+
+
+def test_inventory_failure_persists_until_a_manager_reconciles_it(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    with db.session_scope() as session:
+        session.scalars(select(StockLot)).one().quantity = Decimal(0)
+
+    target = _target(client, household, fixed_regimen["id"])
+    response = _resolve(
+        client,
+        household,
+        target,
+        action="taken",
+        device_id="50000000-0000-0000-0000-000000000005",
+        sequence=1,
+    )
+    assert response.json()["inventory_status"] == "needs_stock_reconciliation"
+
+    attention = client.get("/api/v1/doses/attention", headers=household["headers"]).json()
+    assert [item["occurrence_id"] for item in attention] == [target["occurrence_id"]]
+
+    marked = client.post(
+        f"/api/v1/doses/attention/{target['occurrence_id']}/mark-reconciled",
+        headers=household["headers"],
+        json={"note": "Count corrected through the stock ledger"},
+    )
+    assert marked.status_code == 200
+    assert marked.json()["inventory_status"] == "manually_reconciled"
+    assert client.get("/api/v1/doses/attention", headers=household["headers"]).json() == []
+
+
+def test_prescribed_strength_and_inventory_consumption_are_independent(
+    client: TestClient,
+    household: dict,
+) -> None:
+    variant_id = str(uuid4())
+    rule_id = str(uuid4())
+    now = datetime.now(UTC)
+    response = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "10 mg (two tablets)",
+                        "prescribed_quantity": "10",
+                        "prescribed_unit": "mg",
+                        "inventory_quantity": "2",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "rule_id": rule_id,
+                        "dose_variant_id": variant_id,
+                        "local_times": ["12:00"],
+                        "recurrence": {
+                            "kind": "daily",
+                            "anchor_date": now.date().isoformat(),
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "UTC",
+            "start_at": now.isoformat(),
+        },
+    )
+    assert response.status_code == 201, response.text
+    target = _target(client, household, response.json()["id"])
+    assert target["prescribed_quantity"] == "10"
+    assert target["prescribed_unit"] == "mg"
+    assert target["inventory_quantity"] == "2"
+    assert target["inventory_unit"] == "tablet"
+
+    resolved = _resolve(
+        client,
+        household,
+        target,
+        action="taken",
+        device_id="60000000-0000-0000-0000-000000000006",
+        sequence=1,
+    )
+    assert resolved.status_code == 201, resolved.text
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("2.8")

@@ -11,10 +11,14 @@ import {
   pluralize,
   toneFor,
 } from "./domain";
+import { zonedDateTimeToIso } from "./RegimenForm";
 
 function dose(overrides: Partial<ScheduledDose>): ScheduledDose {
   return {
     occurrence_id: "occurrence",
+    rule_id: "rule",
+    dose_variant_id: "variant",
+    dose_variant_label: "Standard dose",
     regimen_id: "regimen",
     profile_id: "profile",
     profile_name: "Amma",
@@ -22,12 +26,19 @@ function dose(overrides: Partial<ScheduledDose>): ScheduledDose {
     medication_wording: "Metformin 500mg tablet",
     scheduled_at: new Date().toISOString(),
     nominal_local: null,
+    nominal_slot: null,
     timezone: null,
+    prescribed_quantity: "1",
+    prescribed_unit: "tablet",
+    inventory_quantity: "1",
+    inventory_unit: "tablet",
     dose_quantity: "1",
     dose_unit: "tablet",
     status: "upcoming",
     recorded_action: null,
     recorded_at: null,
+    resolution_revision: 0,
+    inventory_status: "not_required",
     ...overrides,
   };
 }
@@ -124,5 +135,17 @@ describe("formatDaysRemaining", () => {
     expect(formatDaysRemaining(1)).toBe("1 day");
     expect(formatDaysRemaining(14.5)).toBe("14 days");
     expect(formatDaysRemaining(null)).toBe("No active dosing");
+  });
+});
+
+describe("zonedDateTimeToIso", () => {
+  it("interprets regimen boundaries in the selected home timezone", () => {
+    expect(zonedDateTimeToIso("2026-08-21T08:00", "Asia/Kolkata"))
+      .toBe("2026-08-21T02:30:00.000Z");
+  });
+
+  it("rejects a nonexistent local time at a DST jump", () => {
+    expect(() => zonedDateTimeToIso("2026-03-08T02:30", "America/New_York"))
+      .toThrow(/does not exist/);
   });
 });

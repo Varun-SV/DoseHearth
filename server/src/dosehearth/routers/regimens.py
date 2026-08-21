@@ -17,22 +17,29 @@ from sqlalchemy.orm import Session
 from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Regimen
+from dosehearth.models import Regimen, RoutineAnchor
 from dosehearth.routers.household import _get_profile, get_medication
-from dosehearth.schemas import RegimenCreate, RegimenResponse, RegimenStop
-from dosehearth.services import ServiceError, record_audit
+from dosehearth.schemas import RegimenCreate, RegimenResponse, RegimenStop, RelativeScheduleRuleV2
+from dosehearth.services import (
+    ServiceError,
+    conversion_graph,
+    parse_schedule_plan,
+    record_audit,
+)
 
 router = APIRouter(prefix="/api/v1/regimens", tags=["regimens"])
 
 
 def _to_response(regimen: Regimen) -> RegimenResponse:
+    schedule = parse_schedule_plan(regimen.schedule_rule)
     return RegimenResponse(
         id=regimen.id,
         profile_id=regimen.profile_id,
         medication_id=regimen.medication_id,
         medication_wording=regimen.medication.exact_wording,
         status=regimen.status,
-        schedule_rule=regimen.schedule_rule,
+        schedule=schedule,
+        schedule_rule=schedule.rules[0].model_dump(mode="json"),
         dose_quantity=regimen.dose_quantity,
         dose_unit=regimen.dose_unit,
         home_timezone=regimen.home_timezone,
@@ -74,9 +81,51 @@ def create_regimen(
 ) -> RegimenResponse:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
     medication = get_medication(session, principal.household_id, payload.medication_id)
+    if profile.archived_at is not None:
+        raise HTTPException(status_code=409, detail="cannot add a regimen to an archived profile")
 
     if payload.end_at is not None and payload.end_at <= payload.start_at:
         raise HTTPException(status_code=422, detail="end_at must be after start_at")
+
+    assert payload.schedule is not None
+    assert payload.dose_quantity is not None
+    assert payload.dose_unit is not None
+    graph = conversion_graph(medication)
+    for variant in payload.schedule.dose_variants:
+        try:
+            graph.factor(variant.inventory_unit, medication.canonical_unit)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"dose variant {variant.label!r} consumes {variant.inventory_unit!r}, "
+                    f"which cannot be converted to the medication's canonical unit "
+                    f"{medication.canonical_unit!r}"
+                ),
+            ) from error
+
+    anchor_ids = {
+        rule.routine_anchor_id
+        for rule in payload.schedule.rules
+        if isinstance(rule, RelativeScheduleRuleV2)
+    }
+    if anchor_ids:
+        valid_anchor_ids = set(
+            session.scalars(
+                select(RoutineAnchor.id).where(
+                    RoutineAnchor.household_id == principal.household_id,
+                    RoutineAnchor.profile_id == profile.id,
+                    RoutineAnchor.id.in_(anchor_ids),
+                    RoutineAnchor.archived_at.is_(None),
+                )
+            )
+        )
+        missing = anchor_ids - valid_anchor_ids
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail="relative rules must reference active routine anchors for this profile",
+            )
 
     conflicting = list(
         session.scalars(
@@ -94,7 +143,7 @@ def create_regimen(
         household_id=principal.household_id,
         profile_id=profile.id,
         medication_id=medication.id,
-        schedule_rule=payload.schedule_rule.model_dump(mode="json"),
+        schedule_rule=payload.schedule.model_dump(mode="json"),
         dose_quantity=payload.dose_quantity,
         dose_unit=payload.dose_unit,
         home_timezone=payload.home_timezone,

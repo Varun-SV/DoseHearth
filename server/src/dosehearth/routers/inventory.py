@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from dosehearth.access import accessible_medication_ids, require_medication_access
 from dosehearth.auth import CurrentPrincipal, RequireMember
@@ -20,7 +21,12 @@ from dosehearth.schemas import (
     StockLotCreate,
     StockLotResponse,
 )
-from dosehearth.services import ServiceError, forecast_medication, record_audit
+from dosehearth.services import (
+    ServiceError,
+    conversion_graph,
+    forecast_medication,
+    record_audit,
+)
 
 router = APIRouter(prefix="/api/v1/inventory", tags=["inventory"])
 
@@ -32,16 +38,8 @@ def _to_response(lot: StockLot) -> StockLotResponse:
         quantity=lot.quantity,
         canonical_unit=lot.canonical_unit,
         batch_number=lot.batch_number,
-        expires_on=(
-            datetime.combine(lot.expires_on, datetime.min.time(), tzinfo=UTC)
-            if lot.expires_on
-            else None
-        ),
-        acquired_on=(
-            datetime.combine(lot.acquired_on, datetime.min.time(), tzinfo=UTC)
-            if lot.acquired_on
-            else None
-        ),
+        expires_on=lot.expires_on,
+        acquired_on=lot.acquired_on,
         location=lot.location,
     )
 
@@ -59,6 +57,7 @@ def _transaction_response(
         stock_lot_id=transaction.stock_lot_id,
         medication_id=lot.medication_id,
         dose_event_id=transaction.dose_event_id,
+        reverses_transaction_id=transaction.reverses_transaction_id,
         actor_account_id=transaction.actor_account_id,
         actor_display_name=actor.display_name if actor else None,
         transaction_type=transaction.transaction_type,
@@ -96,15 +95,28 @@ def create_lot(
     principal: RequireMember,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
-    require_medication_access(session, principal, payload.medication_id)
+    medication = require_medication_access(session, principal, payload.medication_id)
+    try:
+        conversion_graph(medication).factor(
+            payload.canonical_unit,
+            medication.canonical_unit,
+        )
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"stock unit {payload.canonical_unit!r} cannot be converted to "
+                f"the medication's canonical unit {medication.canonical_unit!r}"
+            ),
+        ) from error
     lot = StockLot(
         household_id=principal.household_id,
         medication_id=payload.medication_id,
         canonical_unit=payload.canonical_unit,
         quantity=payload.quantity,
         batch_number=payload.batch_number,
-        expires_on=payload.expires_on.date() if payload.expires_on else None,
-        acquired_on=payload.acquired_on.date() if payload.acquired_on else None,
+        expires_on=payload.expires_on,
+        acquired_on=payload.acquired_on,
         location=payload.location,
     )
     session.add(lot)
@@ -146,9 +158,9 @@ def adjust_lot(
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
     lot = session.scalar(
-        select(StockLot).where(
-            StockLot.id == lot_id, StockLot.household_id == principal.household_id
-        )
+        select(StockLot)
+        .where(StockLot.id == lot_id, StockLot.household_id == principal.household_id)
+        .with_for_update()
     )
     if lot is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stock lot not found")
@@ -191,6 +203,13 @@ def adjust_lot(
             "type": payload.transaction_type,
         },
     )
+    try:
+        session.flush()
+    except StaleDataError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="stock changed on another device; refresh and retry the adjustment",
+        ) from error
     return _to_response(lot)
 
 

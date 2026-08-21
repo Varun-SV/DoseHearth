@@ -13,11 +13,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from dosehearth.domain.inventory import (
+    ConversionError,
     ConversionGraph,
     InsufficientStockError,
     UnitConversion,
@@ -29,22 +33,33 @@ from dosehearth.domain.scheduling import (
     Occurrence,
     PrnDecision,
     evaluate_prn_policy,
-    generate_fixed_occurrences,
+    generate_calendar_occurrences,
     generate_interval_occurrences,
+    generate_relative_occurrences,
 )
+from dosehearth.domain.scheduling import RoutineAnchor as DomainRoutineAnchor
 from dosehearth.models import (
     AuditEvent,
     DoseEvent,
+    Household,
     InventoryTransaction,
     Medication,
+    OccurrenceState,
     Profile,
     Regimen,
+    RoutineAnchor,
+    RoutineAnchorOverride,
+    RoutineEvent,
     StockLot,
+    TravelContext,
 )
 from dosehearth.schemas import (
-    FixedScheduleRule,
-    IntervalScheduleRule,
-    PrnScheduleRule,
+    CalendarScheduleRuleV2,
+    DoseVariantInput,
+    ElapsedScheduleRuleV2,
+    PrnScheduleRuleV2,
+    RelativeScheduleRuleV2,
+    SchedulePlanV2,
 )
 
 # How long after its scheduled instant a dose is still presented as "due"
@@ -68,9 +83,12 @@ class ScheduledDose:
     regimen: Regimen
     profile: Profile
     medication: Medication
+    dose_variant: DoseVariantInput
     status: str
     recorded_action: str | None
     recorded_at: datetime | None
+    resolution_revision: int
+    inventory_status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,15 +98,22 @@ class RecordedDose:
     duplicate: bool
 
 
-def parse_schedule_rule(raw: dict[str, Any]):
-    kind = raw.get("kind")
-    if kind == "fixed":
-        return FixedScheduleRule.model_validate(raw)
-    if kind == "interval":
-        return IntervalScheduleRule.model_validate(raw)
-    if kind == "prn":
-        return PrnScheduleRule.model_validate(raw)
-    raise ServiceError(f"unsupported schedule rule kind: {kind!r}")
+@dataclass(frozen=True, slots=True)
+class ResolvedDoseOccurrence:
+    kind: str
+    rule_id: UUID
+    variant: DoseVariantInput
+    scheduled_at: datetime | None
+    nominal_slot: str | None
+
+
+def parse_schedule_plan(raw: dict[str, Any]) -> SchedulePlanV2:
+    """Parse the persisted, versioned schedule document."""
+
+    try:
+        return SchedulePlanV2.model_validate(raw)
+    except ValueError as error:
+        raise ServiceError("stored regimen has an invalid Schedule Model V2 document") from error
 
 
 def conversion_graph(medication: Medication) -> ConversionGraph:
@@ -105,6 +130,7 @@ def conversion_graph(medication: Medication) -> ConversionGraph:
 
 
 def occurrences_for_regimen(
+    session: Session,
     regimen: Regimen,
     window_start: datetime,
     window_end: datetime,
@@ -117,9 +143,7 @@ def occurrences_for_regimen(
     scheduled instant, and inventing one would create false "missed" doses.
     """
 
-    rule = parse_schedule_rule(regimen.schedule_rule)
-    if isinstance(rule, PrnScheduleRule):
-        return []
+    plan = parse_schedule_plan(regimen.schedule_rule)
 
     effective_start = max(window_start, regimen.start_at)
     effective_end = window_end
@@ -130,19 +154,168 @@ def occurrences_for_regimen(
         return []
 
     try:
-        if isinstance(rule, FixedScheduleRule):
-            return generate_fixed_occurrences(
-                regimen.id,
-                rule.to_domain(regimen.id, regimen.home_timezone, regimen.timezone_behavior),
+        if regimen.timezone_behavior == "travel_local" and travel_timezone is None:
+            by_id: dict[UUID, Occurrence] = {}
+            for segment_start, segment_end, timezone in _travel_segments(
+                session,
+                regimen,
                 effective_start,
                 effective_end,
-                travel_timezone=travel_timezone,
+            ):
+                for occurrence in _generate_plan_occurrences(
+                    session,
+                    regimen,
+                    plan,
+                    segment_start,
+                    segment_end,
+                    travel_timezone=timezone,
+                ):
+                    by_id.setdefault(occurrence.occurrence_id, occurrence)
+            return sorted(
+                by_id.values(), key=lambda item: (item.scheduled_at, str(item.rule_id))
             )
-        return generate_interval_occurrences(
-            regimen.id, rule.to_domain(regimen.id), effective_start, effective_end
+        return _generate_plan_occurrences(
+            session,
+            regimen,
+            plan,
+            effective_start,
+            effective_end,
+            travel_timezone=travel_timezone,
         )
     except ValueError as error:
         raise ServiceError(str(error)) from error
+
+
+def _generate_plan_occurrences(
+    session: Session,
+    regimen: Regimen,
+    plan: SchedulePlanV2,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    travel_timezone: str | None,
+) -> list[Occurrence]:
+    occurrences: list[Occurrence] = []
+    for rule in plan.rules:
+        if isinstance(rule, PrnScheduleRuleV2):
+            continue
+        if isinstance(rule, CalendarScheduleRuleV2):
+            occurrences.extend(
+                generate_calendar_occurrences(
+                    regimen.id,
+                    rule.to_domain(regimen.home_timezone, regimen.timezone_behavior),
+                    window_start,
+                    window_end,
+                    travel_timezone=travel_timezone,
+                )
+            )
+            continue
+        if isinstance(rule, RelativeScheduleRuleV2):
+            occurrences.extend(
+                generate_relative_occurrences(
+                    regimen.id,
+                    rule.to_domain(regimen.home_timezone, regimen.timezone_behavior),
+                    load_routine_anchor(
+                        session,
+                        regimen.household_id,
+                        regimen.profile_id,
+                        rule,
+                    ),
+                    window_start,
+                    window_end,
+                    travel_timezone=travel_timezone,
+                )
+            )
+            continue
+        assert isinstance(rule, ElapsedScheduleRuleV2)
+        occurrences.extend(
+            generate_interval_occurrences(
+                regimen.id,
+                rule.to_domain(),
+                window_start,
+                window_end,
+            )
+        )
+    return sorted(occurrences, key=lambda item: (item.scheduled_at, str(item.rule_id)))
+
+
+def _travel_segments(
+    session: Session,
+    regimen: Regimen,
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, datetime, str]]:
+    contexts = list(
+        session.scalars(
+            select(TravelContext)
+            .where(
+                TravelContext.household_id == regimen.household_id,
+                TravelContext.profile_id == regimen.profile_id,
+                TravelContext.effective_from < window_end,
+                or_(
+                    TravelContext.effective_until.is_(None),
+                    TravelContext.effective_until > window_start,
+                ),
+            )
+            .order_by(TravelContext.effective_from)
+        )
+    )
+    segments: list[tuple[datetime, datetime, str]] = []
+    cursor = window_start
+    for context in contexts:
+        context_start = max(cursor, context.effective_from)
+        if cursor < context_start:
+            segments.append((cursor, context_start, regimen.home_timezone))
+        context_end = min(window_end, context.effective_until or window_end)
+        if context_start < context_end:
+            segments.append((context_start, context_end, context.timezone))
+            cursor = context_end
+        if cursor >= window_end:
+            break
+    if cursor < window_end:
+        segments.append((cursor, window_end, regimen.home_timezone))
+    return segments
+
+
+def load_routine_anchor(
+    session: Session,
+    household_id: UUID,
+    profile_id: UUID,
+    rule: RelativeScheduleRuleV2,
+) -> DomainRoutineAnchor:
+    anchor = session.scalar(
+        select(RoutineAnchor).where(
+            RoutineAnchor.id == rule.routine_anchor_id,
+            RoutineAnchor.household_id == household_id,
+            RoutineAnchor.profile_id == profile_id,
+        )
+    )
+    if anchor is None:
+        raise ServiceError(
+            f"relative schedule references missing routine anchor {rule.routine_anchor_id}"
+        )
+    overrides = session.scalars(
+        select(RoutineAnchorOverride)
+        .where(
+            RoutineAnchorOverride.household_id == household_id,
+            RoutineAnchorOverride.routine_anchor_id == anchor.id,
+        )
+        .order_by(RoutineAnchorOverride.local_date)
+    )
+    actual_events = session.scalars(
+        select(RoutineEvent.occurred_at).where(
+            RoutineEvent.household_id == household_id,
+            RoutineEvent.profile_id == profile_id,
+            RoutineEvent.routine_anchor_id == anchor.id,
+        )
+    )
+    return DomainRoutineAnchor(
+        anchor_id=anchor.id,
+        label=anchor.label,
+        default_local_time=anchor.default_local_time,
+        overrides=tuple((item.local_date, item.local_time) for item in overrides),
+        actual_events=tuple(actual_events),
+    )
 
 
 def build_schedule(
@@ -160,7 +333,9 @@ def build_schedule(
     moment = now or datetime.now(UTC)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
-        Regimen.status == "active",
+        Regimen.start_at < window_end,
+        or_(Regimen.end_at.is_(None), Regimen.end_at > window_start),
+        or_(Regimen.stopped_at.is_(None), Regimen.stopped_at > window_start),
     )
     if profile_id is not None:
         statement = statement.where(Regimen.profile_id == profile_id)
@@ -173,20 +348,28 @@ def build_schedule(
         return []
 
     events_by_occurrence = _events_by_occurrence(session, household_id, regimens)
+    states_by_occurrence = _states_by_occurrence(session, household_id, regimens)
 
     scheduled: list[ScheduledDose] = []
     for regimen in regimens:
-        for occurrence in occurrences_for_regimen(regimen, window_start, window_end):
+        plan = parse_schedule_plan(regimen.schedule_rule)
+        for occurrence in occurrences_for_regimen(
+            session, regimen, window_start, window_end
+        ):
             event = events_by_occurrence.get(occurrence.occurrence_id)
+            state = states_by_occurrence.get(occurrence.occurrence_id)
             scheduled.append(
                 ScheduledDose(
                     occurrence=occurrence,
                     regimen=regimen,
                     profile=regimen.profile,
                     medication=regimen.medication,
+                    dose_variant=plan.variant(occurrence.dose_variant),
                     status=_status_for(occurrence, event, moment),
                     recorded_action=event.action if event else None,
                     recorded_at=event.recorded_at if event else None,
+                    resolution_revision=event.revision if event else 0,
+                    inventory_status=(state.inventory_status if state else "not_required"),
                 )
             )
 
@@ -198,18 +381,26 @@ def _events_by_occurrence(
     session: Session, household_id: UUID, regimens: list[Regimen]
 ) -> dict[UUID, DoseEvent]:
     events = session.scalars(
-        select(DoseEvent).where(
+        select(DoseEvent)
+        .join(OccurrenceState, OccurrenceState.current_event_id == DoseEvent.id)
+        .where(
             DoseEvent.household_id == household_id,
             DoseEvent.regimen_id.in_([regimen.id for regimen in regimens]),
         )
     )
-    # A later correction for the same occurrence wins.
-    latest: dict[UUID, DoseEvent] = {}
-    for event in events:
-        existing = latest.get(event.occurrence_id)
-        if existing is None or event.recorded_at > existing.recorded_at:
-            latest[event.occurrence_id] = event
-    return latest
+    return {event.occurrence_id: event for event in events}
+
+
+def _states_by_occurrence(
+    session: Session, household_id: UUID, regimens: list[Regimen]
+) -> dict[UUID, OccurrenceState]:
+    states = session.scalars(
+        select(OccurrenceState).where(
+            OccurrenceState.household_id == household_id,
+            OccurrenceState.regimen_id.in_([regimen.id for regimen in regimens]),
+        )
+    )
+    return {state.occurrence_id: state for state in states}
 
 
 def _status_for(occurrence: Occurrence, event: DoseEvent | None, moment: datetime) -> str:
@@ -226,21 +417,132 @@ def check_prn(
     session: Session,
     regimen: Regimen,
     requested_at: datetime,
+    *,
+    rule_id: UUID | None = None,
 ) -> PrnDecision:
     """Evaluate a PRN regimen's prescriber-entered limits."""
 
-    rule = parse_schedule_rule(regimen.schedule_rule)
-    if not isinstance(rule, PrnScheduleRule):
-        raise ServiceError("regimen is not an as-needed (PRN) schedule")
+    rule = _select_prn_rule(parse_schedule_plan(regimen.schedule_rule), rule_id)
+    return evaluate_prn_policy(
+        rule.to_domain(),
+        _effective_taken_times(session, regimen),
+        requested_at,
+    )
 
-    prior = session.scalars(
-        select(DoseEvent.occurred_at).where(
-            DoseEvent.household_id == regimen.household_id,
-            DoseEvent.regimen_id == regimen.id,
-            DoseEvent.action == "taken",
+
+def _select_prn_rule(
+    plan: SchedulePlanV2,
+    rule_id: UUID | None,
+) -> PrnScheduleRuleV2:
+    candidates = [item for item in plan.rules if isinstance(item, PrnScheduleRuleV2)]
+    if rule_id is not None:
+        candidates = [item for item in candidates if item.rule_id == rule_id]
+    if not candidates:
+        raise ServiceError("regimen does not contain the requested as-needed (PRN) rule")
+    if len(candidates) > 1:
+        raise ServiceError("rule_id is required when a regimen contains multiple PRN rules")
+    return candidates[0]
+
+
+def _effective_taken_times(
+    session: Session,
+    regimen: Regimen,
+    *,
+    excluding_occurrence_id: UUID | None = None,
+) -> list[datetime]:
+    statement = (
+        select(DoseEvent.occurred_at)
+        .join(OccurrenceState, OccurrenceState.current_event_id == DoseEvent.id)
+        .where(
+            OccurrenceState.household_id == regimen.household_id,
+            OccurrenceState.regimen_id == regimen.id,
+            OccurrenceState.action == "taken",
         )
     )
-    return evaluate_prn_policy(rule.to_domain(), list(prior), requested_at)
+    if excluding_occurrence_id is not None:
+        statement = statement.where(
+            OccurrenceState.occurrence_id != excluding_occurrence_id
+        )
+    return list(session.scalars(statement))
+
+
+def _resolve_dose_occurrence(
+    session: Session,
+    regimen: Regimen,
+    *,
+    occurrence_id: UUID,
+    occurrence_kind: str | None,
+    rule_id: UUID | None,
+    dose_variant_id: UUID | None,
+    scheduled_at: datetime | None,
+    occurred_at: datetime,
+    current_event: DoseEvent | None,
+) -> ResolvedDoseOccurrence:
+    plan = parse_schedule_plan(regimen.schedule_rule)
+
+    if current_event is not None:
+        if current_event.regimen_id != regimen.id:
+            raise ServiceError("occurrence belongs to a different regimen", status_code=409)
+        return ResolvedDoseOccurrence(
+            kind=current_event.occurrence_kind,
+            rule_id=current_event.rule_id,
+            variant=plan.variant(current_event.dose_variant_id),
+            scheduled_at=current_event.scheduled_at,
+            nominal_slot=current_event.nominal_slot,
+        )
+
+    scheduled_rules = [
+        item for item in plan.rules if not isinstance(item, PrnScheduleRuleV2)
+    ]
+    if occurrence_kind == "prn" or (occurrence_kind is None and not scheduled_rules):
+        # Scheduled identities are UUIDv5 values derived from a logical slot.
+        # A PRN administration has no predetermined slot, so an offline client
+        # deliberately creates a fresh UUIDv4. Requiring the UUID version keeps
+        # the two identity spaces disjoint.
+        if occurrence_id.version != 4:
+            raise ServiceError("PRN occurrence_id must be a freshly generated UUIDv4")
+        prn_rule = _select_prn_rule(plan, rule_id)
+        if dose_variant_id is not None and dose_variant_id != prn_rule.dose_variant_id:
+            raise ServiceError("dose_variant_id does not match the selected PRN rule")
+        return ResolvedDoseOccurrence(
+            kind="prn",
+            rule_id=prn_rule.rule_id,
+            variant=plan.variant(prn_rule.dose_variant_id),
+            scheduled_at=None,
+            nominal_slot=f"prn:{occurrence_id}",
+        )
+
+    center = scheduled_at or occurred_at
+    candidates = occurrences_for_regimen(
+        session,
+        regimen,
+        center - timedelta(days=4),
+        center + timedelta(days=4),
+    )
+    occurrence = next(
+        (item for item in candidates if item.occurrence_id == occurrence_id),
+        None,
+    )
+    if occurrence is None:
+        raise ServiceError(
+            "occurrence_id is not a generated occurrence for this regimen; "
+            "scheduled clients should also supply scheduled_at",
+            status_code=422,
+        )
+    if rule_id is not None and rule_id != occurrence.rule_id:
+        raise ServiceError("rule_id does not match the generated occurrence")
+    if dose_variant_id is not None and str(dose_variant_id) != occurrence.dose_variant:
+        raise ServiceError("dose_variant_id does not match the generated occurrence")
+    return ResolvedDoseOccurrence(
+        kind="scheduled",
+        rule_id=occurrence.rule_id,
+        variant=plan.variant(occurrence.dose_variant),
+        # Client metadata is only a search hint. Persist the server-regenerated
+        # instant so a forged value, stale travel context, or tzdb change never
+        # becomes authoritative occurrence metadata.
+        scheduled_at=occurrence.scheduled_at,
+        nominal_slot=occurrence.nominal_slot,
+    )
 
 
 def record_dose(
@@ -250,6 +552,11 @@ def record_dose(
     actor_account_id: UUID | None,
     regimen: Regimen,
     occurrence_id: UUID,
+    occurrence_kind: str | None,
+    rule_id: UUID | None,
+    dose_variant_id: UUID | None,
+    scheduled_at: datetime | None,
+    expected_revision: int,
     action: str,
     occurred_at: datetime,
     device_id: UUID,
@@ -270,42 +577,96 @@ def record_dose(
         )
     )
     if existing is not None:
-        return RecordedDose(event=existing, inventory_applied=False, duplicate=True)
-
-    if action == "taken":
-        rule = parse_schedule_rule(regimen.schedule_rule)
-        if isinstance(rule, PrnScheduleRule):
-            decision = evaluate_prn_policy(
-                rule.to_domain(),
-                list(
-                    session.scalars(
-                        select(DoseEvent.occurred_at).where(
-                            DoseEvent.household_id == household_id,
-                            DoseEvent.regimen_id == regimen.id,
-                            DoseEvent.action == "taken",
-                        )
-                    )
-                ),
-                occurred_at,
+        same_request = (
+            existing.regimen_id == regimen.id
+            and existing.occurrence_id == occurrence_id
+            and (occurrence_kind is None or existing.occurrence_kind == occurrence_kind)
+            and (rule_id is None or existing.rule_id == rule_id)
+            and (dose_variant_id is None or existing.dose_variant_id == dose_variant_id)
+            and existing.action == action
+            and existing.occurred_at.astimezone(UTC) == occurred_at.astimezone(UTC)
+            and existing.note == note
+            and existing.revision == expected_revision + 1
+        )
+        if not same_request:
+            raise ServiceError(
+                "device sequence was already used with a different dose-event payload",
+                status_code=409,
             )
-            if not decision.permitted:
-                next_at = (
-                    decision.next_permitted_at.isoformat()
-                    if decision.next_permitted_at
-                    else "unknown"
-                )
-                raise ServiceError(
-                    "this dose exceeds the recorded as-needed limit "
-                    f"({decision.reason}); next permitted at {next_at}",
-                    status_code=409,
-                )
+        return RecordedDose(
+            event=existing,
+            inventory_applied=existing.inventory_status in {"applied", "compensated"},
+            duplicate=True,
+        )
+
+    state = session.scalar(
+        select(OccurrenceState)
+        .where(
+            OccurrenceState.household_id == household_id,
+            OccurrenceState.occurrence_id == occurrence_id,
+        )
+        .with_for_update()
+    )
+    current_event = session.get(DoseEvent, state.current_event_id) if state is not None else None
+    current_revision = state.revision if state is not None else 0
+    if expected_revision != current_revision:
+        raise ServiceError(
+            f"occurrence revision conflict: expected {expected_revision}, "
+            f"current revision is {current_revision}",
+            status_code=409,
+        )
+
+    resolved = _resolve_dose_occurrence(
+        session,
+        regimen,
+        occurrence_id=occurrence_id,
+        occurrence_kind=occurrence_kind,
+        rule_id=rule_id,
+        dose_variant_id=dose_variant_id,
+        scheduled_at=scheduled_at,
+        occurred_at=occurred_at,
+        current_event=current_event,
+    )
+
+    if action == "taken" and resolved.kind == "prn":
+        prn_rule = _select_prn_rule(
+            parse_schedule_plan(regimen.schedule_rule), resolved.rule_id
+        )
+        decision = evaluate_prn_policy(
+            prn_rule.to_domain(),
+            _effective_taken_times(
+                session,
+                regimen,
+                excluding_occurrence_id=occurrence_id,
+            ),
+            occurred_at,
+        )
+        if not decision.permitted:
+            next_at = (
+                decision.next_permitted_at.isoformat()
+                if decision.next_permitted_at
+                else "unknown"
+            )
+            raise ServiceError(
+                "this dose exceeds the recorded as-needed limit "
+                f"({decision.reason}); next permitted at {next_at}",
+                status_code=409,
+            )
 
     event = DoseEvent(
         household_id=household_id,
         profile_id=regimen.profile_id,
         regimen_id=regimen.id,
         occurrence_id=occurrence_id,
+        occurrence_kind=resolved.kind,
+        rule_id=resolved.rule_id,
+        dose_variant_id=resolved.variant.variant_id,
+        scheduled_at=resolved.scheduled_at,
+        nominal_slot=resolved.nominal_slot,
         action=action,
+        revision=current_revision + 1,
+        supersedes_event_id=current_event.id if current_event is not None else None,
+        inventory_status="not_required",
         occurred_at=occurred_at,
         recorded_at=datetime.now(UTC),
         recorded_by=actor_account_id,
@@ -314,11 +675,47 @@ def record_dose(
         note=note,
     )
     session.add(event)
-    session.flush()
+    _flush_dose_transition(session)
 
-    inventory_applied = False
-    if action == "taken":
-        inventory_applied = _consume_for_dose(session, household_id, regimen, event)
+    previous_action = current_event.action if current_event is not None else None
+    if action == "taken" and previous_action != "taken":
+        event.inventory_status = _consume_for_dose(
+            session,
+            household_id,
+            regimen,
+            resolved.variant,
+            event,
+        )
+    elif action != "taken" and previous_action == "taken":
+        event.inventory_status = _compensate_for_dose(
+            session,
+            household_id,
+            occurrence_id,
+            event,
+            previous_inventory_status=(
+                state.inventory_status if state is not None else "not_required"
+            ),
+        )
+    elif action == "taken" and state is not None:
+        event.inventory_status = state.inventory_status
+
+    if state is None:
+        state = OccurrenceState(
+            household_id=household_id,
+            profile_id=regimen.profile_id,
+            regimen_id=regimen.id,
+            occurrence_id=occurrence_id,
+            current_event_id=event.id,
+            revision=event.revision,
+            action=event.action,
+            inventory_status=event.inventory_status,
+        )
+        session.add(state)
+    else:
+        state.current_event_id = event.id
+        state.revision = event.revision
+        state.action = event.action
+        state.inventory_status = event.inventory_status
 
     session.add(
         AuditEvent(
@@ -330,19 +727,40 @@ def record_dose(
             details={
                 "action": action,
                 "regimen_id": str(regimen.id),
-                "inventory_applied": inventory_applied,
+                "revision": event.revision,
+                "supersedes_event_id": (
+                    str(event.supersedes_event_id) if event.supersedes_event_id else None
+                ),
+                "inventory_status": event.inventory_status,
             },
         )
     )
-    return RecordedDose(event=event, inventory_applied=inventory_applied, duplicate=False)
+    _flush_dose_transition(session)
+    return RecordedDose(
+        event=event,
+        inventory_applied=event.inventory_status in {"applied", "compensated"},
+        duplicate=False,
+    )
+
+
+def _flush_dose_transition(session: Session) -> None:
+    try:
+        session.flush()
+    except (IntegrityError, StaleDataError) as error:
+        session.rollback()
+        raise ServiceError(
+            "another device changed this occurrence or its inventory; refresh and retry",
+            status_code=409,
+        ) from error
 
 
 def _consume_for_dose(
     session: Session,
     household_id: UUID,
     regimen: Regimen,
+    variant: DoseVariantInput,
     event: DoseEvent,
-) -> bool:
+) -> str:
     """Decrement stock FEFO for a confirmed dose.
 
     A stock shortfall does not fail the request. The person took the medicine;
@@ -353,15 +771,24 @@ def _consume_for_dose(
 
     lots = list(
         session.scalars(
-            select(StockLot).where(
+            select(StockLot)
+            .where(
                 StockLot.household_id == household_id,
                 StockLot.medication_id == regimen.medication_id,
                 StockLot.quantity > 0,
             )
+            .order_by(
+                StockLot.expires_on.is_(None),
+                StockLot.expires_on,
+                StockLot.acquired_on.is_(None),
+                StockLot.acquired_on,
+                StockLot.id,
+            )
+            .with_for_update()
         )
     )
     if not lots:
-        return False
+        return "needs_stock_reconciliation"
 
     graph = conversion_graph(regimen.medication)
     domain_lots = [
@@ -378,13 +805,17 @@ def _consume_for_dose(
     try:
         result = consume_confirmed_dose(
             domain_lots,
-            regimen.dose_quantity,
-            regimen.dose_unit,
+            variant.inventory_quantity,
+            variant.inventory_unit,
             graph,
-            as_of=event.occurred_at.date(),
+            as_of=event.occurred_at.astimezone(
+                ZoneInfo(regimen.profile.timezone or regimen.home_timezone)
+            ).date(),
         )
-    except (InsufficientStockError, ValueError):
-        return False
+    except InsufficientStockError:
+        return "needs_stock_reconciliation"
+    except (ConversionError, ValueError):
+        return "conversion_error"
 
     by_id = {lot.id: lot for lot in lots}
     quantity_before = {lot.id: lot.quantity for lot in lots}
@@ -406,7 +837,86 @@ def _consume_for_dose(
                 occurred_at=event.occurred_at,
             )
         )
-    return True
+    return "applied"
+
+
+def _compensate_for_dose(
+    session: Session,
+    household_id: UUID,
+    occurrence_id: UUID,
+    event: DoseEvent,
+    *,
+    previous_inventory_status: str,
+) -> str:
+    """Reverse every still-effective stock consumption for an occurrence."""
+
+    reversed_ids = set(
+        session.scalars(
+            select(InventoryTransaction.reverses_transaction_id).where(
+                InventoryTransaction.household_id == household_id,
+                InventoryTransaction.reverses_transaction_id.is_not(None),
+            )
+        )
+    )
+    consumptions = list(
+        session.scalars(
+            select(InventoryTransaction)
+            .join(DoseEvent, DoseEvent.id == InventoryTransaction.dose_event_id)
+            .where(
+                InventoryTransaction.household_id == household_id,
+                InventoryTransaction.transaction_type == "consume",
+                DoseEvent.occurrence_id == occurrence_id,
+            )
+            .order_by(InventoryTransaction.id)
+        )
+    )
+    consumptions = [item for item in consumptions if item.id not in reversed_ids]
+    if not consumptions:
+        return (
+            "not_required"
+            if previous_inventory_status
+            in {"not_required", "needs_stock_reconciliation", "conversion_error"}
+            else "compensation_error"
+        )
+
+    lot_ids = [item.stock_lot_id for item in consumptions]
+    lots = {
+        lot.id: lot
+        for lot in session.scalars(
+            select(StockLot)
+            .where(
+                StockLot.household_id == household_id,
+                StockLot.id.in_(lot_ids),
+            )
+            .order_by(StockLot.id)
+            .with_for_update()
+        )
+    }
+    if set(lot_ids) != set(lots):
+        return "compensation_error"
+
+    for consumption in consumptions:
+        lot = lots[consumption.stock_lot_id]
+        quantity_before = lot.quantity
+        quantity_delta = -consumption.quantity_delta
+        lot.quantity += quantity_delta
+        session.add(
+            InventoryTransaction(
+                household_id=household_id,
+                stock_lot_id=lot.id,
+                actor_account_id=event.recorded_by,
+                dose_event_id=event.id,
+                reverses_transaction_id=consumption.id,
+                transaction_type="correction",
+                quantity_delta=quantity_delta,
+                canonical_unit=consumption.canonical_unit,
+                quantity_before=quantity_before,
+                quantity_after=lot.quantity,
+                note=event.note or "Compensating correction for dose resolution",
+                occurred_at=event.occurred_at,
+            )
+        )
+    return "compensated"
 
 
 def projected_daily_use(
@@ -416,14 +926,15 @@ def projected_daily_use(
     *,
     profile_ids: set[UUID] | None = None,
 ) -> Decimal:
-    """Daily consumption implied by active regimens over a representative week.
+    """Canonical-unit daily consumption over a 90-day schedule horizon.
 
     Derived from the schedule, never from a guess, so a forecast always traces
     back to something the household entered.
     """
 
     now = datetime.now(UTC)
-    window_end = now + timedelta(days=7)
+    horizon_days = 90
+    window_end = now + timedelta(days=horizon_days)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
         Regimen.medication_id == medication_id,
@@ -434,12 +945,75 @@ def projected_daily_use(
             return Decimal(0)
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
     regimens = list(session.scalars(statement))
+    medication = session.scalar(
+        select(Medication).where(
+            Medication.id == medication_id,
+            Medication.household_id == household_id,
+        )
+    )
+    if medication is None:
+        raise ServiceError("medication not found", status_code=404)
+    graph = conversion_graph(medication)
 
     total = Decimal(0)
     for regimen in regimens:
-        occurrences = occurrences_for_regimen(regimen, now, window_end)
-        total += regimen.dose_quantity * Decimal(len(occurrences))
-    return total / Decimal(7)
+        plan = parse_schedule_plan(regimen.schedule_rule)
+        occurrences = occurrences_for_regimen(
+            session,
+            regimen,
+            now,
+            window_end,
+            travel_timezone=(
+                regimen.home_timezone
+                if regimen.timezone_behavior == "travel_local"
+                else None
+            ),
+        )
+        for occurrence in occurrences:
+            variant = plan.variant(occurrence.dose_variant)
+            try:
+                total += graph.convert(
+                    variant.inventory_quantity,
+                    variant.inventory_unit,
+                    medication.canonical_unit,
+                )
+            except ConversionError as error:
+                raise ServiceError(str(error)) from error
+    return total / Decimal(horizon_days)
+
+
+def _forecastability(
+    session: Session,
+    household_id: UUID,
+    medication_id: UUID,
+    daily: Decimal,
+    profile_ids: set[UUID] | None,
+) -> str:
+    statement = select(Regimen).where(
+        Regimen.household_id == household_id,
+        Regimen.medication_id == medication_id,
+        Regimen.status == "active",
+    )
+    if profile_ids is not None:
+        statement = statement.where(Regimen.profile_id.in_(profile_ids))
+    plans = [parse_schedule_plan(item.schedule_rule) for item in session.scalars(statement)]
+    has_prn = any(
+        isinstance(rule, PrnScheduleRuleV2)
+        for plan in plans
+        for rule in plan.rules
+    )
+    has_scheduled = any(
+        not isinstance(rule, PrnScheduleRuleV2)
+        for plan in plans
+        for rule in plan.rules
+    )
+    if has_prn and has_scheduled:
+        return "scheduled_only_prn_excluded"
+    if has_prn:
+        return "prn_not_deterministically_forecastable"
+    if daily == 0:
+        return "no_scheduled_consumption"
+    return "deterministic_schedule"
 
 
 def forecast_medication(
@@ -451,7 +1025,10 @@ def forecast_medication(
     as_of: datetime | None = None,
     profile_ids: set[UUID] | None = None,
 ) -> dict[str, Any]:
-    moment = as_of or datetime.now(UTC)
+    household = session.get(Household, household_id)
+    if household is None:
+        raise ServiceError("household not found", status_code=404)
+    moment = (as_of or datetime.now(UTC)).astimezone(ZoneInfo(household.default_timezone))
     lots = list(
         session.scalars(
             select(StockLot).where(
@@ -471,6 +1048,13 @@ def forecast_medication(
         for lot in lots
     ]
     daily = projected_daily_use(session, household_id, medication.id, profile_ids=profile_ids)
+    forecastability = _forecastability(
+        session,
+        household_id,
+        medication.id,
+        daily,
+        profile_ids,
+    )
 
     try:
         result = forecast_runout(
@@ -493,6 +1077,8 @@ def forecast_medication(
         "projected_runout_at": result.projected_runout_at,
         "expired_lot_ids": list(result.expired_lot_ids),
         "expiring_lot_ids": list(result.expiring_lot_ids),
+        "forecastability": forecastability,
+        "schedule_horizon_days": 90,
         "disclaimer": NOT_MEDICAL_ADVICE,
     }
 

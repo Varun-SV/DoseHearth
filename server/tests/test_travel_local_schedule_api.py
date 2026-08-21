@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -57,7 +58,7 @@ def _create_home_regimen(
     return response.json()
 
 
-def test_today_requires_explicit_travel_context(
+def test_today_uses_home_timezone_until_travel_is_explicitly_recorded(
     client: TestClient,
     household: dict[str, Any],
 ) -> None:
@@ -65,8 +66,9 @@ def test_today_requires_explicit_travel_context(
 
     response = client.get("/api/v1/schedule/today", headers=household["headers"])
 
-    assert response.status_code == 422
-    assert "travel_timezone is required" in response.json()["detail"]
+    assert response.status_code == 200, response.text
+    assert response.json()
+    assert {item["timezone"] for item in response.json()} == {"Asia/Kolkata"}
 
 
 def test_today_can_omit_only_unresolved_travel_local_occurrences(
@@ -125,3 +127,95 @@ def test_today_accepts_profile_scoped_verified_travel_timezone(
     scheduled = response.json()
     assert scheduled
     assert all(item["timezone"] == "Europe/London" for item in scheduled)
+
+
+def test_persisted_travel_context_drives_schedule_without_request_timezone(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    _create_travel_local_regimen(client, household)
+    now = datetime.now(UTC)
+    payload = {
+        "profile_id": household["profile"]["id"],
+        "timezone": "Europe/London",
+        "effective_from": (now - timedelta(days=1)).isoformat(),
+        "effective_until": (now + timedelta(days=2)).isoformat(),
+        "note": "Verified before travel",
+    }
+    preview = client.post(
+        "/api/v1/travel-contexts/preview",
+        headers=household["headers"],
+        json=payload,
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()
+    assert {item["after_timezone"] for item in preview.json()} == {"Europe/London"}
+    context = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json=payload,
+    )
+    assert context.status_code == 201, context.text
+
+    response = client.get(
+        "/api/v1/schedule/today",
+        headers=household["headers"],
+        params={"profile_id": household["profile"]["id"]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()
+    assert {item["timezone"] for item in response.json()} == {"Europe/London"}
+
+    # Dose validation regenerates the occurrence from the persisted travel
+    # context. Client-supplied UTC metadata is not trusted or required.
+    target = min(
+        response.json(),
+        key=lambda item: abs(
+            datetime.fromisoformat(item["scheduled_at"]).timestamp() - now.timestamp()
+        ),
+    )
+    logged = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "action": "skipped",
+            "occurred_at": now.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert logged.status_code == 201, logged.text
+    assert datetime.fromisoformat(logged.json()["scheduled_at"]) == datetime.fromisoformat(
+        target["scheduled_at"]
+    )
+
+
+def test_travel_contexts_for_one_profile_cannot_overlap(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    now = datetime.now(UTC)
+    first = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Europe/London",
+            "effective_from": now.isoformat(),
+            "effective_until": (now + timedelta(days=4)).isoformat(),
+        },
+    )
+    assert first.status_code == 201, first.text
+    overlap = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Europe/Paris",
+            "effective_from": (now + timedelta(days=2)).isoformat(),
+            "effective_until": (now + timedelta(days=5)).isoformat(),
+        },
+    )
+    assert overlap.status_code == 409

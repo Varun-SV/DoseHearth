@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,10 @@ def database_url() -> str:
 
 
 def create_db_engine(url: str | None = None) -> Engine:
+    # Keep ``Base.metadata`` complete even in one-shot tools and isolated
+    # migration tests that do not import the FastAPI router graph first.
+    import_module("dosehearth.models")
+    import_module("dosehearth.access_models")
     resolved = url or database_url()
     connect_args: dict[str, Any] = {}
     if resolved.startswith("sqlite"):

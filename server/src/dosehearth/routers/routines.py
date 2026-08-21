@@ -1,0 +1,317 @@
+"""Planned profile routines and observed meal/bedtime/custom events."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from dosehearth.access import accessible_profile_ids, require_profile_access
+from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
+from dosehearth.db import get_db
+from dosehearth.models import (
+    Regimen,
+    RoutineAnchor,
+    RoutineAnchorOverride,
+    RoutineEvent,
+)
+from dosehearth.routers.household import _get_profile
+from dosehearth.schemas import (
+    RelativeScheduleRuleV2,
+    RoutineAnchorCreate,
+    RoutineAnchorOverrideResponse,
+    RoutineAnchorOverrideUpsert,
+    RoutineAnchorResponse,
+    RoutineEventCreate,
+    RoutineEventResponse,
+)
+from dosehearth.services import parse_schedule_plan, record_audit
+
+router = APIRouter(prefix="/api/v1/routines", tags=["routines"])
+
+
+def _get_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> RoutineAnchor:
+    anchor = session.scalar(
+        select(RoutineAnchor).where(
+            RoutineAnchor.id == anchor_id,
+            RoutineAnchor.household_id == household_id,
+        )
+    )
+    if anchor is None:
+        raise HTTPException(status_code=404, detail="routine anchor not found")
+    return anchor
+
+
+@router.get("/anchors", response_model=list[RoutineAnchorResponse])
+def list_anchors(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    include_archived: bool = False,
+    session: Session = Depends(get_db),
+) -> list[RoutineAnchor]:
+    statement = select(RoutineAnchor).where(
+        RoutineAnchor.household_id == principal.household_id
+    )
+    if profile_id is not None:
+        require_profile_access(session, principal, profile_id)
+        statement = statement.where(RoutineAnchor.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(RoutineAnchor.profile_id.in_(scope))
+    if not include_archived:
+        statement = statement.where(RoutineAnchor.archived_at.is_(None))
+    return list(
+        session.scalars(
+            statement.order_by(RoutineAnchor.profile_id, RoutineAnchor.default_local_time)
+        )
+    )
+
+
+@router.post(
+    "/anchors",
+    response_model=RoutineAnchorResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_anchor(
+    payload: RoutineAnchorCreate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> RoutineAnchor:
+    profile = _get_profile(session, principal.household_id, payload.profile_id)
+    if profile.archived_at is not None:
+        raise HTTPException(status_code=409, detail="cannot add a routine to an archived profile")
+    anchor = RoutineAnchor(
+        household_id=principal.household_id,
+        profile_id=payload.profile_id,
+        label=payload.label,
+        default_local_time=payload.default_local_time,
+        created_by=principal.account_id,
+    )
+    session.add(anchor)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "routine.anchor_created",
+        "routine_anchor",
+        anchor.id,
+        {"profile_id": str(anchor.profile_id), "label": anchor.label},
+    )
+    return anchor
+
+
+@router.get(
+    "/anchors/{anchor_id}/overrides",
+    response_model=list[RoutineAnchorOverrideResponse],
+)
+def list_overrides(
+    anchor_id: UUID,
+    principal: CurrentPrincipal,
+    session: Session = Depends(get_db),
+) -> list[RoutineAnchorOverride]:
+    anchor = _get_anchor(session, principal.household_id, anchor_id)
+    require_profile_access(session, principal, anchor.profile_id)
+    return list(
+        session.scalars(
+            select(RoutineAnchorOverride)
+            .where(
+                RoutineAnchorOverride.household_id == principal.household_id,
+                RoutineAnchorOverride.routine_anchor_id == anchor.id,
+            )
+            .order_by(RoutineAnchorOverride.local_date)
+        )
+    )
+
+
+@router.post(
+    "/anchors/{anchor_id}/overrides",
+    response_model=RoutineAnchorOverrideResponse,
+)
+def upsert_override(
+    anchor_id: UUID,
+    payload: RoutineAnchorOverrideUpsert,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> RoutineAnchorOverride:
+    anchor = _get_anchor(session, principal.household_id, anchor_id)
+    override = session.scalar(
+        select(RoutineAnchorOverride).where(
+            RoutineAnchorOverride.household_id == principal.household_id,
+            RoutineAnchorOverride.routine_anchor_id == anchor.id,
+            RoutineAnchorOverride.local_date == payload.local_date,
+        )
+    )
+    if override is None:
+        override = RoutineAnchorOverride(
+            household_id=principal.household_id,
+            routine_anchor_id=anchor.id,
+            local_date=payload.local_date,
+            local_time=payload.local_time,
+            note=payload.note,
+            created_by=principal.account_id,
+        )
+        session.add(override)
+    else:
+        override.local_time = payload.local_time
+        override.note = payload.note
+        override.created_by = principal.account_id
+        override.created_at = datetime.now(UTC)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "routine.anchor_override_set",
+        "routine_anchor",
+        anchor.id,
+        {
+            "local_date": payload.local_date.isoformat(),
+            "local_time": payload.local_time.isoformat() if payload.local_time else None,
+        },
+    )
+    return override
+
+
+@router.delete("/anchors/{anchor_id}", status_code=status.HTTP_204_NO_CONTENT)
+def archive_anchor(
+    anchor_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> None:
+    anchor = _get_anchor(session, principal.household_id, anchor_id)
+    active_regimens = session.scalars(
+        select(Regimen).where(
+            Regimen.household_id == principal.household_id,
+            Regimen.profile_id == anchor.profile_id,
+            Regimen.status == "active",
+        )
+    )
+    referenced = [
+        regimen.id
+        for regimen in active_regimens
+        if any(
+            isinstance(rule, RelativeScheduleRuleV2)
+            and rule.routine_anchor_id == anchor.id
+            for rule in parse_schedule_plan(regimen.schedule_rule).rules
+        )
+    ]
+    if referenced:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "routine anchor is used by active regimens",
+                "regimen_ids": [str(item) for item in referenced],
+            },
+        )
+    if anchor.archived_at is None:
+        anchor.archived_at = datetime.now(UTC)
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "routine.anchor_archived",
+            "routine_anchor",
+            anchor.id,
+        )
+
+
+@router.post(
+    "/events",
+    response_model=RoutineEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def record_routine_event(
+    payload: RoutineEventCreate,
+    principal: RequireCaregiver,
+    session: Session = Depends(get_db),
+) -> RoutineEventResponse:
+    require_profile_access(session, principal, payload.profile_id)
+    anchor = _get_anchor(session, principal.household_id, payload.routine_anchor_id)
+    if anchor.profile_id != payload.profile_id:
+        raise HTTPException(status_code=422, detail="routine anchor belongs to another profile")
+
+    existing = session.scalar(
+        select(RoutineEvent).where(
+            RoutineEvent.household_id == principal.household_id,
+            RoutineEvent.device_id == payload.device_id,
+            RoutineEvent.device_sequence == payload.device_sequence,
+        )
+    )
+    if existing is not None:
+        same_request = (
+            existing.profile_id == payload.profile_id
+            and existing.routine_anchor_id == payload.routine_anchor_id
+            and existing.occurred_at.astimezone(UTC)
+            == payload.occurred_at.astimezone(UTC)
+            and existing.note == payload.note
+        )
+        if not same_request:
+            raise HTTPException(
+                status_code=409,
+                detail="device sequence was already used with a different routine-event payload",
+            )
+        return RoutineEventResponse.model_validate(existing).model_copy(
+            update={"duplicate": True}
+        )
+
+    event = RoutineEvent(
+        household_id=principal.household_id,
+        profile_id=payload.profile_id,
+        routine_anchor_id=payload.routine_anchor_id,
+        occurred_at=payload.occurred_at,
+        recorded_by=principal.account_id,
+        device_id=payload.device_id,
+        device_sequence=payload.device_sequence,
+        note=payload.note,
+    )
+    session.add(event)
+    try:
+        session.flush()
+    except IntegrityError as error:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="another request already used this routine-event device sequence",
+        ) from error
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "routine.event_recorded",
+        "routine_event",
+        event.id,
+        {"profile_id": str(event.profile_id), "anchor_id": str(anchor.id)},
+    )
+    return RoutineEventResponse.model_validate(event)
+
+
+@router.get("/events", response_model=list[RoutineEventResponse])
+def list_routine_events(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_db),
+) -> list[RoutineEvent]:
+    statement = select(RoutineEvent).where(
+        RoutineEvent.household_id == principal.household_id
+    )
+    if profile_id is not None:
+        require_profile_access(session, principal, profile_id)
+        statement = statement.where(RoutineEvent.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(RoutineEvent.profile_id.in_(scope))
+    return list(
+        session.scalars(statement.order_by(RoutineEvent.occurred_at.desc()).limit(limit))
+    )

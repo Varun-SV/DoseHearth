@@ -5,8 +5,10 @@ import {
   clearToken,
   storedToken,
   type Forecast,
+  type DoseInventoryAttention,
   type Medication,
   type Profile,
+  type RoutineAnchor,
   type ScheduledDose,
   type Session,
   type StockLot,
@@ -24,11 +26,8 @@ import {
   pluralize,
   toneFor,
 } from "./domain";
-import {
-  AddMedicationDialog,
-  AddProfileDialog,
-  AddRegimenDialog,
-} from "./forms";
+import { AddMedicationDialog, AddProfileDialog } from "./forms";
+import { AddRegimenDialog } from "./RegimenForm";
 import { ChangePasswordForm, Household } from "./Household";
 import { Inventory } from "./Inventory";
 import { Settings } from "./Settings";
@@ -50,6 +49,8 @@ type HouseholdData = {
   schedule: ScheduledDose[];
   lots: StockLot[];
   forecasts: Record<string, Forecast>;
+  anchors: RoutineAnchor[];
+  inventoryAttention: DoseInventoryAttention[];
 };
 
 const EMPTY: HouseholdData = {
@@ -58,6 +59,8 @@ const EMPTY: HouseholdData = {
   schedule: [],
   lots: [],
   forecasts: {},
+  anchors: [],
+  inventoryAttention: [],
 };
 
 function Icon({ children }: { children: ReactNode }) {
@@ -116,11 +119,13 @@ export function App() {
 
   const load = useCallback(async () => {
     try {
-      const [profiles, medications, schedule, lots] = await Promise.all([
+      const [profiles, medications, schedule, lots, anchors, inventoryAttention] = await Promise.all([
         api.profiles(),
         api.medications(),
         api.today(),
         api.lots(),
+        api.routineAnchors(),
+        api.doseInventoryAttention().catch(() => []),
       ]);
       // Forecasts are per medication; a failure on one must not blank the page.
       const entries = await Promise.all(
@@ -135,7 +140,7 @@ export function App() {
       const forecasts: Record<string, Forecast> = {};
       for (const entry of entries) if (entry) forecasts[entry[0]] = entry[1];
 
-      setData({ profiles, medications, schedule, lots, forecasts });
+      setData({ profiles, medications, schedule, lots, forecasts, anchors, inventoryAttention });
       setLoadError(null);
     } catch (caught) {
       // 401: the token itself is invalid. 403 here specifically means the
@@ -235,12 +240,15 @@ export function App() {
     setBoot("signed-out");
   }
 
-  async function logDose(dose: ScheduledDose, action: "taken" | "skipped") {
+  async function logDose(
+    dose: ScheduledDose,
+    action: "taken" | "skipped" | "refused" | "held" | "vomited" | "other",
+  ) {
     try {
       const result = await api.logDose(dose, action);
       setNotice(
         action === "taken" && !result.inventory_applied
-          ? "Dose recorded. Stock was not decremented because there is not enough recorded stock — check your inventory."
+          ? `Dose recorded. Inventory needs attention (${result.inventory_status.replaceAll("_", " ")}).`
           : null,
       );
       await load();
@@ -259,17 +267,6 @@ export function App() {
 
   const attention = useMemo(() => needsAttention(visibleSchedule), [visibleSchedule]);
   const progress = useMemo(() => countResolvedToday(visibleSchedule), [visibleSchedule]);
-
-  const stockByMedication = useMemo(() => {
-    const totals = new Map<string, { quantity: number; unit: string }>();
-    for (const lot of data.lots) {
-      const current = totals.get(lot.medication_id);
-      const quantity = Number.parseFloat(lot.quantity);
-      if (current) current.quantity += quantity;
-      else totals.set(lot.medication_id, { quantity, unit: lot.canonical_unit });
-    }
-    return totals;
-  }, [data.lots]);
 
   const lowCount = useMemo(
     () =>
@@ -524,8 +521,13 @@ export function App() {
               <div className="metric-icon orange">!</div>
               <div>
                 <span>Needs attention</span>
-                <strong>{attention.length}</strong>
-                <small>{pluralize(attention.length, "unresolved dose")}</small>
+                <strong>{attention.length + data.inventoryAttention.length}</strong>
+                <small>
+                  {pluralize(
+                    attention.length + data.inventoryAttention.length,
+                    "item requiring review",
+                  )}
+                </small>
               </div>
             </article>
             <article className="metric-card">
@@ -598,7 +600,17 @@ export function App() {
                         </small>
                       </div>
                       {isResolved(dose.status) ? (
-                        <span className="row-state">{doseStatusLabel(dose.status)}</span>
+                        <span className="row-actions">
+                          <span className="row-state">{doseStatusLabel(dose.status)}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void logDose(dose, dose.status === "taken" ? "skipped" : "taken")
+                            }
+                          >
+                            Correct to {dose.status === "taken" ? "skipped" : "taken"}
+                          </button>
+                        </span>
                       ) : (
                         <span className="row-actions">
                           <button
@@ -611,6 +623,25 @@ export function App() {
                           <button type="button" onClick={() => void logDose(dose, "skipped")}>
                             Skip
                           </button>
+                          <select
+                            aria-label={`Other outcome for ${dose.medication_wording}`}
+                            defaultValue=""
+                            onChange={(event) => {
+                              const action = event.target.value as
+                                | "refused"
+                                | "held"
+                                | "vomited"
+                                | "other";
+                              if (action) void logDose(dose, action);
+                              event.target.value = "";
+                            }}
+                          >
+                            <option value="">Other…</option>
+                            <option value="refused">Refused</option>
+                            <option value="held">Held</option>
+                            <option value="vomited">Vomited</option>
+                            <option value="other">Other recorded outcome</option>
+                          </select>
                         </span>
                       )}
                     </div>
@@ -625,15 +656,18 @@ export function App() {
                   <p className="eyebrow">Action required</p>
                   <h2>Attention</h2>
                 </div>
-                {attention.length > 0 && (
-                  <span className="attention-count">{attention.length}</span>
+                {attention.length + data.inventoryAttention.length > 0 && (
+                  <span className="attention-count">
+                    {attention.length + data.inventoryAttention.length}
+                  </span>
                 )}
               </div>
 
-              {attention.length === 0 ? (
+              {attention.length === 0 && data.inventoryAttention.length === 0 ? (
                 <p className="empty-state">Nothing is waiting on a decision.</p>
               ) : (
-                attention.map((dose) => (
+                <>
+                {attention.map((dose) => (
                   <article
                     key={dose.occurrence_id}
                     className={`attention-card ${dose.status === "overdue" ? "urgent" : ""}`}
@@ -650,7 +684,19 @@ export function App() {
                       Taken
                     </button>
                   </article>
-                ))
+                ))}
+                {data.inventoryAttention.map((item) => (
+                  <article key={item.occurrence_id} className="attention-card urgent">
+                    <div className="attention-symbol">▣</div>
+                    <div>
+                      <strong>Inventory reconciliation needed</strong>
+                      <p>{item.inventory_status.replaceAll("_", " ")}</p>
+                      <small>Dose resolution revision {item.revision} remains recorded.</small>
+                    </div>
+                    <button type="button" onClick={() => setView("inventory")}>Review stock</button>
+                  </article>
+                ))}
+                </>
               )}
             </section>
           </div>
@@ -699,7 +745,6 @@ export function App() {
                   <tbody>
                     {data.medications.map((medication) => {
                       const forecast = data.forecasts[medication.id];
-                      const stock = stockByMedication.get(medication.id);
                       const days = forecast?.days_remaining
                         ? Number.parseFloat(forecast.days_remaining)
                         : null;
@@ -709,9 +754,17 @@ export function App() {
                             <strong>{medication.exact_wording}</strong>
                             {medication.dose_form && <small>{medication.dose_form}</small>}
                           </td>
-                          <td>{stock ? `${stock.quantity} ${stock.unit}` : "None recorded"}</td>
                           <td>
-                            {forecast ? `${forecast.projected_daily_use} ${forecast.unit}` : "—"}
+                            {forecast
+                              ? `${forecast.usable_quantity} ${forecast.unit}`
+                              : "None recorded"}
+                          </td>
+                          <td>
+                            {forecast?.forecastability === "prn_not_deterministically_forecastable"
+                              ? "PRN · not deterministic"
+                              : forecast
+                                ? `${forecast.projected_daily_use} ${forecast.unit}`
+                                : "—"}
                           </td>
                           <td>
                             <StatusPill days={days} />
@@ -759,6 +812,7 @@ export function App() {
         <AddRegimenDialog
           profiles={data.profiles}
           medications={data.medications}
+          anchors={data.anchors}
           onClose={() => setDialog(null)}
           onDone={() => {
             setDialog(null);

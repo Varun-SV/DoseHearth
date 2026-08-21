@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
-import { ApiError, api, type Profile, type ProfileAccess } from "./api";
-import { AddProfileDialog } from "./forms";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  ApiError,
+  api,
+  type Profile,
+  type ProfileAccess,
+  type RoutineAnchor,
+  type TravelContext,
+  type TravelImpact,
+} from "./api";
+import { AddProfileDialog, Dialog } from "./forms";
 
 function profileTypeLabel(profile: Profile): string {
   return profile.profile_type.replace("_", " ");
@@ -23,6 +31,27 @@ export function ProfilesPanel({
       setError(null);
       onChanged();
     } catch (caught) {
+      if (
+        caught instanceof ApiError &&
+        caught.status === 409 &&
+        window.confirm(
+          `${profile.display_name} has active regimens. Stop every active regimen and archive the profile?`,
+        )
+      ) {
+        try {
+          await api.archiveProfile(profile.id, true);
+          setError(null);
+          onChanged();
+          return;
+        } catch (retryError) {
+          setError(
+            retryError instanceof ApiError
+              ? retryError.message
+              : "Could not archive that profile.",
+          );
+          return;
+        }
+      }
       setError(caught instanceof ApiError ? caught.message : "Could not archive that profile.");
     }
   }
@@ -73,6 +102,197 @@ export function ProfilesPanel({
       )}
     </section>
   );
+}
+
+export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
+  const [anchors, setAnchors] = useState<RoutineAnchor[]>([]);
+  const [contexts, setContexts] = useState<TravelContext[]>([]);
+  const [addingAnchor, setAddingAnchor] = useState(false);
+  const [overriding, setOverriding] = useState<RoutineAnchor | null>(null);
+  const [addingTravel, setAddingTravel] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [nextAnchors, nextContexts] = await Promise.all([
+        api.routineAnchors(),
+        api.travelContexts(),
+      ]);
+      setAnchors(nextAnchors);
+      setContexts(nextContexts);
+      setError(null);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not load schedule context.");
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+  const profileName = (id: string) =>
+    profiles.find((profile) => profile.id === id)?.display_name ?? "Unknown profile";
+
+  return (
+    <section className="panel padded admin-subsection">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Schedule context</p>
+          <h2>Routines and travel</h2>
+          <p className="section-copy">
+            Meal-relative schedules use planned routine times and dated overrides. Travel
+            timezones are explicit, profile-scoped, and effective only for the recorded interval.
+          </p>
+        </div>
+        <span className="panel-actions">
+          <button type="button" onClick={() => setAddingAnchor(true)}>＋ Routine</button>
+          <button type="button" onClick={() => setAddingTravel(true)}>＋ Travel context</button>
+        </span>
+      </div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="context-grid">
+        <div>
+          <h3>Routine anchors</h3>
+          {anchors.length === 0 ? <p className="empty-state">No planned routines yet.</p> : anchors.map((anchor) => (
+            <article className="context-card" key={anchor.id}>
+              <div><strong>{anchor.label}</strong><small>{profileName(anchor.profile_id)} · {anchor.default_local_time.slice(0, 5)}</small></div>
+              <button type="button" onClick={() => setOverriding(anchor)}>Date override</button>
+            </article>
+          ))}
+        </div>
+        <div>
+          <h3>Travel history</h3>
+          {contexts.length === 0 ? <p className="empty-state">No travel contexts recorded.</p> : contexts.map((context) => (
+            <article className="context-card" key={context.id}>
+              <div><strong>{context.timezone}</strong><small>{profileName(context.profile_id)} · {new Date(context.effective_from).toLocaleString()} → {context.effective_until ? new Date(context.effective_until).toLocaleString() : "until ended"}</small></div>
+            </article>
+          ))}
+        </div>
+      </div>
+      {addingAnchor && <RoutineAnchorDialog profiles={profiles} onClose={() => setAddingAnchor(false)} onDone={() => { setAddingAnchor(false); void load(); }} />}
+      {overriding && <RoutineOverrideDialog anchor={overriding} onClose={() => setOverriding(null)} onDone={() => { setOverriding(null); void load(); }} />}
+      {addingTravel && <TravelContextDialog profiles={profiles} onClose={() => setAddingTravel(false)} onDone={() => { setAddingTravel(false); void load(); }} />}
+    </section>
+  );
+}
+
+function RoutineAnchorDialog({
+  profiles,
+  onClose,
+  onDone,
+}: {
+  profiles: Profile[];
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [profileId, setProfileId] = useState(profiles[0]?.id ?? "");
+  const [label, setLabel] = useState("Breakfast");
+  const [localTime, setLocalTime] = useState("08:00");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await api.createRoutineAnchor({
+        profile_id: profileId,
+        label: label.trim(),
+        default_local_time: localTime,
+      });
+      onDone();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not save routine.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Dialog title="Add a routine anchor" onClose={onClose}><form className="dialog-form" onSubmit={(event) => void submit(event)}><label>Profile<select value={profileId} onChange={(event) => setProfileId(event.target.value)}>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label><label>Label<input value={label} onChange={(event) => setLabel(event.target.value)} required /></label><label>Usual local time<input type="time" value={localTime} onChange={(event) => setLocalTime(event.target.value)} required /></label>{error && <p className="form-error">{error}</p>}<div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy}>{busy ? "Saving…" : "Add routine"}</button></div></form></Dialog>;
+}
+
+function RoutineOverrideDialog({
+  anchor,
+  onClose,
+  onDone,
+}: {
+  anchor: RoutineAnchor;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [localDate, setLocalDate] = useState("");
+  const [localTime, setLocalTime] = useState(anchor.default_local_time.slice(0, 5));
+  const [skip, setSkip] = useState(false);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await api.setRoutineAnchorOverride(anchor.id, {
+        local_date: localDate,
+        local_time: skip ? null : localTime,
+        note: note.trim() || null,
+      });
+      onDone();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not save override.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Dialog title={`Date override · ${anchor.label}`} onClose={onClose}><form className="dialog-form" onSubmit={(event) => void submit(event)}><label>Date<input type="date" value={localDate} onChange={(event) => setLocalDate(event.target.value)} required /></label><label className="checkbox-row"><input type="checkbox" checked={skip} onChange={(event) => setSkip(event.target.checked)} /><span>Skip this routine anchor on that date</span></label>{!skip && <label>Planned local time<input type="time" value={localTime} onChange={(event) => setLocalTime(event.target.value)} required /></label>}<label>Note<textarea value={note} onChange={(event) => setNote(event.target.value)} /></label>{error && <p className="form-error">{error}</p>}<div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy}>{busy ? "Saving…" : "Save override"}</button></div></form></Dialog>;
+}
+
+function TravelContextDialog({
+  profiles,
+  onClose,
+  onDone,
+}: {
+  profiles: Profile[];
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [profileId, setProfileId] = useState(profiles[0]?.id ?? "");
+  const [timezone, setTimezone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [effectiveFrom, setEffectiveFrom] = useState("");
+  const [effectiveUntil, setEffectiveUntil] = useState("");
+  const [note, setNote] = useState("");
+  const [impacts, setImpacts] = useState<TravelImpact[]>([]);
+  const [reviewed, setReviewed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  function payload() {
+    return {
+      profile_id: profileId,
+      timezone: timezone.trim(),
+      effective_from: new Date(effectiveFrom).toISOString(),
+      effective_until: effectiveUntil ? new Date(effectiveUntil).toISOString() : null,
+      note: note.trim() || null,
+    };
+  }
+  async function preview() {
+    setBusy(true);
+    setError(null);
+    try {
+      setImpacts(await api.previewTravelContext(payload()));
+      setReviewed(true);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not preview travel impact.");
+      setReviewed(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await api.createTravelContext(payload());
+      onDone();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not save travel context.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Dialog title="Record travel context" onClose={onClose}><form className="dialog-form" onSubmit={(event) => void submit(event)}><label>Profile<select value={profileId} onChange={(event) => { setProfileId(event.target.value); setReviewed(false); }}>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label><label>IANA timezone<input value={timezone} onChange={(event) => { setTimezone(event.target.value); setReviewed(false); }} placeholder="Europe/London" required /></label><div className="field-row two-column"><label>Effective from<input type="datetime-local" value={effectiveFrom} onChange={(event) => { setEffectiveFrom(event.target.value); setReviewed(false); }} required /></label><label>Effective until<input type="datetime-local" value={effectiveUntil} onChange={(event) => { setEffectiveUntil(event.target.value); setReviewed(false); }} /></label></div><label>Note<textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Trip or location confirmation" /></label><small className="field-hint">DoseHearth never infers travel from a device clock. Review the affected reminder instants before saving.</small><div className="schedule-preview"><button type="button" onClick={() => void preview()} disabled={busy || !effectiveFrom}>{busy ? "Building preview…" : "Review affected reminders"}</button>{reviewed && impacts.length === 0 && <p>No active travel-local reminders change in the next 30 days.</p>}{impacts.length > 0 && <ol>{impacts.slice(0, 12).map((impact) => <li key={impact.occurrence_id}><span>{impact.medication_wording}</span><small>{impact.before_scheduled_at ? new Date(impact.before_scheduled_at).toLocaleString() : "not scheduled"} → {impact.after_scheduled_at ? new Date(impact.after_scheduled_at).toLocaleString() : "not scheduled"}</small></li>)}</ol>}</div>{error && <p className="form-error">{error}</p>}<div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy || !reviewed}>{busy ? "Saving…" : "Record context"}</button></div></form></Dialog>;
 }
 
 export function AccessAssignments({

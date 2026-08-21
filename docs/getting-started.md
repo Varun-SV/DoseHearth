@@ -2,9 +2,9 @@
 
 ## Current status
 
-DoseHearth is pre-alpha. The core medication loop works end to end: set up a household, sign in, add profiles and medicines, create a regimen on a fixed, interval, or as-needed schedule, see the day's doses, record what was taken, and watch stock and run-out forecasts follow from those confirmed doses.
+DoseHearth is pre-alpha. The server and web admin can set up a household, manage profiles and medicines, build versioned calendar/elapsed/PRN/phased schedules, preview occurrences, record corrected dose outcomes with revision conflicts, and reconcile exact inventory effects.
 
-It does **not** yet provide encrypted document storage, OCR or extraction, native alarm bridges, caregiver escalation, push notifications, reliable backup restoration, or a release-grade installer. It has had no security assessment. Use synthetic data only.
+It does **not** yet provide complete mobile dose synchronization, qualified native alarm behavior, caregiver escalation, encrypted document/OCR review, multi-household RLS, verified backup restoration, or release-qualified packages on every target platform. It has had no independent security assessment. Use synthetic data only.
 
 !!! info "No end-user installer has been released"
     Official DoseHearth releases will include Docker-free native installers. The Docker commands below are only the current developer and evaluation route.

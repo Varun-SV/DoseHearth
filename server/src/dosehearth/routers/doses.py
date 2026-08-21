@@ -10,17 +10,55 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import AwareDatetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
-from dosehearth.auth import CurrentPrincipal, RequireCaregiver
+from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import DoseEvent
-from dosehearth.schemas import DoseEventCreate, DoseEventResponse, PrnCheckResponse
-from dosehearth.services import ServiceError, check_prn, record_dose
+from dosehearth.models import DoseEvent, OccurrenceState
+from dosehearth.schemas import (
+    DoseEventCreate,
+    DoseEventResponse,
+    DoseInventoryAttentionResponse,
+    InventoryReconciliationMark,
+    PrnCheckResponse,
+)
+from dosehearth.services import ServiceError, check_prn, record_audit, record_dose
 
 router = APIRouter(prefix="/api/v1/doses", tags=["doses"])
+
+
+def _to_response(
+    event: DoseEvent,
+    *,
+    duplicate: bool = False,
+    current: bool = True,
+    inventory_status: str | None = None,
+) -> DoseEventResponse:
+    effective_inventory_status = inventory_status or event.inventory_status
+    return DoseEventResponse(
+        id=event.id,
+        regimen_id=event.regimen_id,
+        profile_id=event.profile_id,
+        occurrence_id=event.occurrence_id,
+        occurrence_kind=event.occurrence_kind,
+        rule_id=event.rule_id,
+        dose_variant_id=event.dose_variant_id,
+        scheduled_at=event.scheduled_at,
+        nominal_slot=event.nominal_slot,
+        action=event.action,
+        revision=event.revision,
+        supersedes_event_id=event.supersedes_event_id,
+        occurred_at=event.occurred_at,
+        recorded_at=event.recorded_at,
+        note=event.note,
+        inventory_status=effective_inventory_status,
+        inventory_applied=effective_inventory_status in {"applied", "compensated"},
+        current=current,
+        duplicate=duplicate,
+    )
 
 
 @router.post("", response_model=DoseEventResponse, status_code=status.HTTP_201_CREATED)
@@ -44,6 +82,11 @@ def log_dose(
             actor_account_id=principal.account_id,
             regimen=regimen,
             occurrence_id=payload.occurrence_id,
+            occurrence_kind=payload.occurrence_kind,
+            rule_id=payload.rule_id,
+            dose_variant_id=payload.dose_variant_id,
+            scheduled_at=payload.scheduled_at,
+            expected_revision=payload.expected_revision,
             action=payload.action,
             occurred_at=payload.occurred_at,
             device_id=payload.device_id,
@@ -53,18 +96,17 @@ def log_dose(
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
-    event = recorded.event
-    return DoseEventResponse(
-        id=event.id,
-        regimen_id=event.regimen_id,
-        profile_id=event.profile_id,
-        occurrence_id=event.occurrence_id,
-        action=event.action,
-        occurred_at=event.occurred_at,
-        recorded_at=event.recorded_at,
-        note=event.note,
-        inventory_applied=recorded.inventory_applied,
+    state = session.scalar(
+        select(OccurrenceState).where(
+            OccurrenceState.household_id == principal.household_id,
+            OccurrenceState.current_event_id == recorded.event.id,
+        )
+    )
+    return _to_response(
+        recorded.event,
         duplicate=recorded.duplicate,
+        current=state is not None,
+        inventory_status=state.inventory_status if state is not None else None,
     )
 
 
@@ -85,29 +127,105 @@ def list_doses(
             if not scope:
                 return []
             statement = statement.where(DoseEvent.profile_id.in_(scope))
-    events = session.scalars(statement.order_by(DoseEvent.occurred_at.desc()).limit(limit))
+    events = list(
+        session.scalars(statement.order_by(DoseEvent.occurred_at.desc()).limit(limit))
+    )
+    states_by_event = {
+        item.current_event_id: item
+        for item in session.scalars(
+            select(OccurrenceState).where(
+                OccurrenceState.household_id == principal.household_id,
+                OccurrenceState.current_event_id.in_([event.id for event in events]),
+            )
+        )
+    }
     return [
-        DoseEventResponse(
-            id=event.id,
-            regimen_id=event.regimen_id,
-            profile_id=event.profile_id,
-            occurrence_id=event.occurrence_id,
-            action=event.action,
-            occurred_at=event.occurred_at,
-            recorded_at=event.recorded_at,
-            note=event.note,
-            inventory_applied=False,
-            duplicate=False,
+        _to_response(
+            event,
+            current=event.id in states_by_event,
+            inventory_status=(
+                states_by_event[event.id].inventory_status
+                if event.id in states_by_event
+                else None
+            ),
         )
         for event in events
     ]
+
+
+@router.get("/attention", response_model=list[DoseInventoryAttentionResponse])
+def inventory_attention(
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> list[OccurrenceState]:
+    return list(
+        session.scalars(
+            select(OccurrenceState)
+            .where(
+                OccurrenceState.household_id == principal.household_id,
+                OccurrenceState.inventory_status.in_(
+                    {
+                        "needs_stock_reconciliation",
+                        "conversion_error",
+                        "compensation_error",
+                    }
+                ),
+            )
+            .order_by(OccurrenceState.updated_at.desc())
+        )
+    )
+
+
+@router.post(
+    "/attention/{occurrence_id}/mark-reconciled",
+    response_model=DoseInventoryAttentionResponse,
+)
+def mark_inventory_reconciled(
+    occurrence_id: UUID,
+    payload: InventoryReconciliationMark,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> OccurrenceState:
+    state = session.scalar(
+        select(OccurrenceState)
+        .where(
+            OccurrenceState.household_id == principal.household_id,
+            OccurrenceState.occurrence_id == occurrence_id,
+        )
+        .with_for_update()
+    )
+    if state is None:
+        raise HTTPException(status_code=404, detail="occurrence state not found")
+    if state.inventory_status not in {
+        "needs_stock_reconciliation",
+        "conversion_error",
+        "compensation_error",
+    }:
+        raise HTTPException(status_code=409, detail="occurrence does not need reconciliation")
+    previous = state.inventory_status
+    state.inventory_status = "manually_reconciled"
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "dose.inventory_manually_reconciled",
+        "dose_event",
+        state.current_event_id,
+        {
+            "occurrence_id": str(state.occurrence_id),
+            "previous_status": previous,
+            "note": payload.note,
+        },
+    )
+    session.flush()
+    return state
 
 
 @router.get("/prn-check/{regimen_id}", response_model=PrnCheckResponse)
 def prn_check(
     regimen_id: UUID,
     principal: CurrentPrincipal,
-    requested_at: datetime | None = None,
+    requested_at: AwareDatetime | None = None,
     session: Session = Depends(get_db),
 ) -> PrnCheckResponse:
     """Report whether an as-needed dose is within the recorded limits.

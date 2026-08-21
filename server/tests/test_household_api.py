@@ -190,11 +190,24 @@ def test_replaying_an_offline_outbox_does_not_double_count(
 
     schedule = client.get("/api/v1/schedule/today", headers=household["headers"]).json()
     occurrence = schedule[0]["occurrence_id"]
+    occurred_at = datetime.now(UTC)
 
-    first = _log(client, household["headers"], fixed_regimen["id"], occurrence)
+    first = _log(
+        client,
+        household["headers"],
+        fixed_regimen["id"],
+        occurrence,
+        occurred_at=occurred_at,
+    )
     assert first.json()["duplicate"] is False
 
-    second = _log(client, household["headers"], fixed_regimen["id"], occurrence)
+    second = _log(
+        client,
+        household["headers"],
+        fixed_regimen["id"],
+        occurrence,
+        occurred_at=occurred_at,
+    )
     assert second.json()["duplicate"] is True
     assert second.json()["id"] == first.json()["id"]
 

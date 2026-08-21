@@ -98,3 +98,20 @@ class ForecastTests(TestCase):
         )
         self.assertIsNone(result.days_remaining)
         self.assertIsNone(result.projected_runout_at)
+
+    def test_future_expiry_removes_unconsumed_stock_from_runout(self) -> None:
+        result = forecast_runout(
+            [
+                StockLot(LOT_A, Decimal("99"), "tablet", expires_on=date(2026, 8, 2)),
+                StockLot(LOT_B, Decimal("1"), "tablet"),
+            ],
+            Decimal("1"),
+            "tablet",
+            ConversionGraph(),
+            as_of=datetime(2026, 8, 1, tzinfo=UTC),
+        )
+        # Only two daily doses can be taken from the expiring lot before the
+        # unused remainder expires, followed by the one non-expiring tablet.
+        self.assertEqual(result.usable_quantity, Decimal("100"))
+        self.assertEqual(result.days_remaining, Decimal("3"))
+        self.assertEqual(result.projected_runout_at, datetime(2026, 8, 4, tzinfo=UTC))

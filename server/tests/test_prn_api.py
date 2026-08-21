@@ -51,7 +51,9 @@ def _take(
         headers=household["headers"],
         json={
             "regimen_id": regimen_id,
-            "occurrence_id": f"33333333-3333-3333-3333-{sequence:012d}",
+            # A PRN administration is deliberately client-created UUIDv4;
+            # scheduled logical slots occupy the UUIDv5 identity space.
+            "occurrence_id": f"33333333-3333-4333-8333-{sequence:012d}",
             "action": "taken",
             "occurred_at": when.isoformat(),
             "device_id": DEVICE,
@@ -130,7 +132,7 @@ def test_skipping_a_prn_dose_is_not_limited(
         headers=household["headers"],
         json={
             "regimen_id": prn_regimen["id"],
-            "occurrence_id": "44444444-4444-4444-4444-444444444444",
+            "occurrence_id": "44444444-4444-4444-8444-444444444444",
             "action": "skipped",
             "occurred_at": now.isoformat(),
             "device_id": DEVICE,

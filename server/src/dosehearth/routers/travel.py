@@ -1,0 +1,247 @@
+"""Explicit, profile-scoped travel timezone history."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from dosehearth.access import accessible_profile_ids, require_profile_access
+from dosehearth.auth import CurrentPrincipal, RequireManager
+from dosehearth.db import get_db
+from dosehearth.models import Regimen, TravelContext
+from dosehearth.routers.household import _get_profile
+from dosehearth.schemas import (
+    TravelContextCreate,
+    TravelContextEnd,
+    TravelContextResponse,
+    TravelImpactResponse,
+)
+from dosehearth.services import occurrences_for_regimen, record_audit
+
+router = APIRouter(prefix="/api/v1/travel-contexts", tags=["travel"])
+
+
+def _get_context(session: Session, household_id: UUID, context_id: UUID) -> TravelContext:
+    context = session.scalar(
+        select(TravelContext).where(
+            TravelContext.id == context_id,
+            TravelContext.household_id == household_id,
+        )
+    )
+    if context is None:
+        raise HTTPException(status_code=404, detail="travel context not found")
+    return context
+
+
+def _ensure_no_overlap(
+    session: Session,
+    household_id: UUID,
+    payload: TravelContextCreate,
+) -> None:
+    overlap = select(TravelContext.id).where(
+        TravelContext.household_id == household_id,
+        TravelContext.profile_id == payload.profile_id,
+        or_(
+            TravelContext.effective_until.is_(None),
+            TravelContext.effective_until > payload.effective_from,
+        ),
+    )
+    if payload.effective_until is not None:
+        overlap = overlap.where(TravelContext.effective_from < payload.effective_until)
+    if session.scalar(overlap) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="travel context overlaps an existing context for this profile",
+        )
+
+
+@router.get("", response_model=list[TravelContextResponse])
+def list_travel_contexts(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    session: Session = Depends(get_db),
+) -> list[TravelContext]:
+    statement = select(TravelContext).where(
+        TravelContext.household_id == principal.household_id
+    )
+    if profile_id is not None:
+        require_profile_access(session, principal, profile_id)
+        statement = statement.where(TravelContext.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids(session, principal)
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(TravelContext.profile_id.in_(scope))
+    return list(
+        session.scalars(
+            statement.order_by(TravelContext.profile_id, TravelContext.effective_from)
+        )
+    )
+
+
+@router.post(
+    "",
+    response_model=TravelContextResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_travel_context(
+    payload: TravelContextCreate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> TravelContext:
+    profile = _get_profile(session, principal.household_id, payload.profile_id)
+    if profile.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="cannot add travel context to an archived profile",
+        )
+    _ensure_no_overlap(session, principal.household_id, payload)
+
+    context = TravelContext(
+        household_id=principal.household_id,
+        profile_id=payload.profile_id,
+        timezone=payload.timezone,
+        effective_from=payload.effective_from,
+        effective_until=payload.effective_until,
+        verified_by=principal.account_id,
+        note=payload.note,
+    )
+    session.add(context)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "travel_context.created",
+        "travel_context",
+        context.id,
+        {
+            "profile_id": str(context.profile_id),
+            "timezone": context.timezone,
+            "effective_from": context.effective_from.isoformat(),
+            "effective_until": (
+                context.effective_until.isoformat() if context.effective_until else None
+            ),
+        },
+    )
+    return context
+
+
+@router.post("/preview", response_model=list[TravelImpactResponse])
+def preview_travel_context(
+    payload: TravelContextCreate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> list[TravelImpactResponse]:
+    profile = _get_profile(session, principal.household_id, payload.profile_id)
+    if profile.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="cannot preview travel context for an archived profile",
+        )
+    _ensure_no_overlap(session, principal.household_id, payload)
+    window_start = payload.effective_from
+    window_end = min(
+        payload.effective_until or (window_start + timedelta(days=30)),
+        window_start + timedelta(days=30),
+    )
+    regimens = session.scalars(
+        select(Regimen).where(
+            Regimen.household_id == principal.household_id,
+            Regimen.profile_id == payload.profile_id,
+            Regimen.status == "active",
+            Regimen.timezone_behavior == "travel_local",
+            Regimen.start_at < window_end,
+            or_(Regimen.end_at.is_(None), Regimen.end_at > window_start),
+        )
+    )
+    changes: list[TravelImpactResponse] = []
+    for regimen in regimens:
+        before = {
+            item.occurrence_id: item
+            for item in occurrences_for_regimen(
+                session,
+                regimen,
+                window_start,
+                window_end,
+            )
+        }
+        after = {
+            item.occurrence_id: item
+            for item in occurrences_for_regimen(
+                session,
+                regimen,
+                window_start,
+                window_end,
+                travel_timezone=payload.timezone,
+            )
+        }
+        for occurrence_id in sorted(set(before) | set(after), key=str):
+            old = before.get(occurrence_id)
+            new = after.get(occurrence_id)
+            if (
+                old is not None
+                and new is not None
+                and old.scheduled_at == new.scheduled_at
+                and old.timezone == new.timezone
+            ):
+                continue
+            changes.append(
+                TravelImpactResponse(
+                    occurrence_id=occurrence_id,
+                    regimen_id=regimen.id,
+                    medication_wording=regimen.medication.exact_wording,
+                    before_scheduled_at=old.scheduled_at if old else None,
+                    before_timezone=old.timezone if old else None,
+                    after_scheduled_at=new.scheduled_at if new else None,
+                    after_timezone=new.timezone if new else None,
+                )
+            )
+    changes.sort(
+        key=lambda item: (
+            item.after_scheduled_at or item.before_scheduled_at,
+            item.medication_wording,
+        )
+    )
+    return changes
+
+
+@router.post("/{context_id}/end", response_model=TravelContextResponse)
+def end_travel_context(
+    context_id: UUID,
+    payload: TravelContextEnd,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> TravelContext:
+    context = _get_context(session, principal.household_id, context_id)
+    if payload.effective_until <= context.effective_from:
+        raise HTTPException(status_code=422, detail="end must be after effective_from")
+    following = session.scalar(
+        select(TravelContext.effective_from)
+        .where(
+            TravelContext.household_id == principal.household_id,
+            TravelContext.profile_id == context.profile_id,
+            TravelContext.id != context.id,
+            TravelContext.effective_from > context.effective_from,
+        )
+        .order_by(TravelContext.effective_from)
+        .limit(1)
+    )
+    if following is not None and payload.effective_until > following:
+        raise HTTPException(status_code=409, detail="end would overlap the next travel context")
+    context.effective_until = payload.effective_until
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "travel_context.ended",
+        "travel_context",
+        context.id,
+        {"effective_until": context.effective_until.isoformat()},
+    )
+    return context

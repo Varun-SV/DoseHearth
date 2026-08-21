@@ -12,7 +12,7 @@ Scheduling is a pure domain function. Given the same versioned regimen, time-zon
 | Taper | 2 daily for 3 days, then 1 daily for 4 days | Ordered immutable phases |
 | Cycle | 21 days on, 7 days off | Anchor plus repeated phase pattern |
 | Alternating | 5 mg and 10 mg on alternating days | Anchor date plus phase parity |
-| Relative | With breakfast; 30 minutes before a meal | User-confirmed household anchor events |
+| Relative | With breakfast; 30 minutes before a meal | Planned profile routine, dated overrides, and recorded actual routine events |
 
 ## Time-zone policy per prescription
 
