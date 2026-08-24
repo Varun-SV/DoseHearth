@@ -269,6 +269,8 @@ def preview(
                     payload.window_start,
                     payload.window_end,
                 )
+    except ServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -303,9 +305,8 @@ def get_today(
     safely apply one travel zone to several profiles.
 
     Read-only clients may explicitly request ``omit_unresolved_travel_local``.
-    In that mode only fixed travel-local regimens lacking verified context are
-    omitted; home and elapsed schedules remain visible and no timezone is
-    inferred for the omitted regimens.
+    In that mode unresolved travel-local intervals are omitted while any
+    segments covered by persisted verified travel context remain visible.
     """
 
     now = datetime.now(UTC)
