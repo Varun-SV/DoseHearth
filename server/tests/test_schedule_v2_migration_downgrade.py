@@ -503,6 +503,207 @@ def test_unreversed_legacy_consumption_is_flagged_for_reconciliation(
         engine.dispose()
 
 
+def test_upgrading_a_regimen_with_an_invalid_home_timezone_fails_clearly(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A regimen whose home_timezone is not a known IANA zone (predating
+    server-side validation, or edited directly in the database) must not
+    crash the startup migration with a bare zoneinfo.ZoneInfoNotFoundError
+    from deep inside the upgrade. It should fail with a clear, actionable
+    error naming the offending regimen and timezone.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Not/AZone",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+        with pytest.raises(RuntimeError, match="Not/AZone"):
+            command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+    finally:
+        engine.dispose()
+
+
+def test_a_taken_dose_reconsumed_after_a_correction_is_flagged_for_reconciliation(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A "taken" dose (stock consumed) later corrected to "skipped" and then
+    taken again applies a *second* consumption -- V1 never reversed the
+    first one on correction. The migrated single-revision-per-occurrence
+    view can only ever show the final row as "applied", which would hide
+    that stock was actually decremented twice for one dose. It must be
+    flagged for a manager to reconcile the physical count by hand even
+    though the final action is "taken".
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+            nominal = datetime(2026, 1, 2, 8, 0)
+            zone = ZoneInfo("Asia/Kolkata")
+            scheduled_at = _resolve_local_time(nominal, zone, "earlier").astimezone(UTC)
+            legacy_occurrence_id = _legacy_fixed_id(
+                regimen_id, nominal, "Asia/Kolkata", scheduled_at
+            )
+
+            stock_lot_id = uuid.uuid4()
+            connection.execute(
+                tables["stock_lots"].insert().values(
+                    id=stock_lot_id,
+                    household_id=household_id,
+                    medication_id=medication_id,
+                    canonical_unit="tablet",
+                    quantity=Decimal("30"),
+                    created_at=start_at,
+                )
+            )
+
+            first_taken_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=first_taken_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=legacy_occurrence_id,
+                    action="taken",
+                    occurred_at=scheduled_at,
+                    recorded_at=scheduled_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+            connection.execute(
+                tables["inventory_transactions"].insert().values(
+                    id=uuid.uuid4(),
+                    household_id=household_id,
+                    stock_lot_id=stock_lot_id,
+                    dose_event_id=first_taken_id,
+                    transaction_type="consume",
+                    quantity_delta=Decimal("-1"),
+                    canonical_unit="tablet",
+                    occurred_at=scheduled_at,
+                    created_at=scheduled_at,
+                )
+            )
+
+            # Corrected away -- V1 never reverses the consumption above.
+            corrected_at = scheduled_at + timedelta(minutes=5)
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=uuid.uuid4(),
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=legacy_occurrence_id,
+                    action="skipped",
+                    occurred_at=corrected_at,
+                    recorded_at=corrected_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+
+            # Corrected back to "taken" -- V1 applies a second consumption.
+            retaken_at = corrected_at + timedelta(minutes=5)
+            second_taken_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=second_taken_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=legacy_occurrence_id,
+                    action="taken",
+                    occurred_at=retaken_at,
+                    recorded_at=retaken_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+            connection.execute(
+                tables["inventory_transactions"].insert().values(
+                    id=uuid.uuid4(),
+                    household_id=household_id,
+                    stock_lot_id=stock_lot_id,
+                    dose_event_id=second_taken_id,
+                    transaction_type="consume",
+                    quantity_delta=Decimal("-1"),
+                    canonical_unit="tablet",
+                    occurred_at=retaken_at,
+                    created_at=retaken_at,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        with engine.begin() as connection:
+            occurrence_states = sa.table(
+                "occurrence_states",
+                sa.column("regimen_id", sa.Uuid()),
+                sa.column("action", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            state = connection.execute(
+                sa.select(
+                    occurrence_states.c.action, occurrence_states.c.inventory_status
+                ).where(occurrence_states.c.regimen_id == regimen_id)
+            ).one()
+            assert state.action == "taken"
+            assert state.inventory_status == "needs_stock_reconciliation"
+    finally:
+        engine.dispose()
+
+
 def test_downgrading_a_travel_local_fixed_dose_event_refuses_to_guess(
     pre_v2_db: tuple[str, dict[str, sa.TableClause]],
 ) -> None:

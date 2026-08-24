@@ -166,6 +166,131 @@ def test_expiring_today_stock_is_capped_at_local_midnight() -> None:
     assert result.projected_runout_at == datetime(2026, 8, 25, 0, 0, tzinfo=UTC)
 
 
+def test_nonuniform_schedule_events_pin_the_exact_runout_moment() -> None:
+    """A taper or front-loaded schedule doses unevenly; flattening it into a
+    single average and applying that evenly across the whole forecast would
+    put the runout date wildly off. Passing the real per-dose events must
+    make the forecast run out exactly when the schedule -- not the average
+    -- actually exhausts the stock.
+    """
+
+    as_of = datetime(2026, 1, 1, tzinfo=UTC)
+    lot = StockLot(lot_id=uuid4(), quantity=Decimal("10"), unit="tablet")
+
+    # Heavy dosing on day 0, then a single light dose per day after: the
+    # 10 tablets are gone partway through the third scheduled dose of day 1.
+    events = [
+        (as_of + timedelta(hours=8), Decimal("4")),
+        (as_of + timedelta(hours=20), Decimal("4")),
+        (as_of + timedelta(days=1, hours=8), Decimal("1")),
+        (as_of + timedelta(days=1, hours=20), Decimal("1")),
+        (as_of + timedelta(days=2, hours=8), Decimal("1")),
+    ]
+    # A flat average over a much longer horizon would suggest the stock
+    # lasts far longer than it actually does.
+    flat_average = Decimal("11") / Decimal(90)
+
+    result = forecast_runout(
+        [lot],
+        flat_average,
+        "tablet",
+        ConversionGraph(),
+        as_of=as_of,
+        scheduled_consumption=events,
+    )
+
+    assert result.projected_runout_at == as_of + timedelta(days=2, hours=8)
+    assert result.days_remaining == Decimal(56) / Decimal(24)
+
+
+def test_scheduled_events_exhausted_extends_at_the_flat_rate() -> None:
+    """Once the known schedule of events runs out without exhausting stock,
+    the forecast must keep going at the flat rate from where it left off,
+    not treat the medication as never running out.
+    """
+
+    as_of = datetime(2026, 1, 1, tzinfo=UTC)
+    lot = StockLot(lot_id=uuid4(), quantity=Decimal("10"), unit="tablet")
+    events = [(as_of + timedelta(hours=8), Decimal("2"))]
+    rate = Decimal("1")
+
+    result = forecast_runout(
+        [lot],
+        rate,
+        "tablet",
+        ConversionGraph(),
+        as_of=as_of,
+        scheduled_consumption=events,
+    )
+
+    # 2 tablets consumed by the one known event, 8 left at 1/day from there.
+    assert result.days_remaining == Decimal(8) + Decimal(8) / Decimal(24)
+    assert result.projected_runout_at == as_of + timedelta(hours=8) + timedelta(days=8)
+
+
+def test_a_front_loaded_regimen_forecasts_a_much_sooner_runout_than_the_average(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """Two concurrent regimens for the same medication -- one a short, heavy
+    burst ending soon, the other a low, indefinite maintenance dose -- must
+    not be smeared into one flat rate applied for the whole 90-day horizon.
+    Averaged over that horizon the burst barely registers, understating how
+    fast the near-term stock actually disappears.
+    """
+
+    now = datetime.now(UTC)
+    burst = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {
+                "kind": "fixed",
+                "local_times": ["00:05", "04:05", "08:05", "12:05", "16:05", "20:05"],
+            },
+            "dose_quantity": "5",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(hours=1)).isoformat(),
+            "end_at": (now + timedelta(days=1)).isoformat(),
+        },
+    )
+    assert burst.status_code == 201, burst.text
+
+    maintenance = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["09:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(hours=1)).isoformat(),
+            "acknowledge_concurrent": True,
+        },
+    )
+    assert maintenance.status_code == 201, maintenance.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text
+    body = forecast.json()
+    usable_quantity = Decimal(body["usable_quantity"])
+    daily_average = Decimal(body["projected_daily_use"])
+    days_remaining = Decimal(body["days_remaining"])
+    assert daily_average > 0
+
+    # What the old, flat-average-only forecast would have reported.
+    naive_days_remaining = usable_quantity / daily_average
+    assert days_remaining < naive_days_remaining / 2
+
+
 def test_prn_dose_history_is_scoped_to_its_own_rule(
     client: TestClient,
     household: dict[str, Any],
@@ -376,3 +501,53 @@ def test_omit_mode_keeps_verified_travel_context_segments(
     assert scheduled
     assert regimen.json()["id"] in {item["regimen_id"] for item in scheduled}
     assert {item["timezone"] for item in scheduled} == {"Europe/London"}
+
+
+def test_repeated_override_upserts_for_the_same_date_update_in_place(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """upsert_override does a plain check-then-write: without serializing it,
+    two requests for the same anchor and date that both see no existing row
+    would both try to INSERT and one would fail on the unique constraint.
+    Two sequential upserts for the same date must always converge on a
+    single, updated row rather than a duplicate or an unhandled error.
+    """
+
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Dinner",
+            "default_local_time": "20:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    first = client.post(
+        f"/api/v1/routines/anchors/{anchor_id}/overrides",
+        headers=household["headers"],
+        json={"local_date": "2026-08-22", "local_time": "21:00:00"},
+    )
+    assert first.status_code == 200, first.text
+
+    second = client.post(
+        f"/api/v1/routines/anchors/{anchor_id}/overrides",
+        headers=household["headers"],
+        json={"local_date": "2026-08-22", "local_time": "22:00:00", "note": "Pushed later"},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] == first.json()["id"]
+    assert second.json()["local_time"] == "22:00:00"
+
+    overrides = client.get(
+        f"/api/v1/routines/anchors/{anchor_id}/overrides",
+        headers=household["headers"],
+    )
+    assert overrides.status_code == 200, overrides.text
+    matching = [item for item in overrides.json() if item["local_date"] == "2026-08-22"]
+    assert len(matching) == 1
+    assert matching[0]["local_time"] == "22:00:00"
+    assert matching[0]["note"] == "Pushed later"

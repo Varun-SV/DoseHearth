@@ -922,6 +922,45 @@ def _compensate_for_dose(
     return "compensated"
 
 
+_FORECAST_HORIZON_DAYS = 90
+
+
+def _regimen_consumption_events(
+    session: Session,
+    regimen: Regimen,
+    plan: SchedulePlanV2,
+    graph: ConversionGraph,
+    canonical_unit: str,
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, Decimal]]:
+    """Each of a regimen's scheduled occurrences in the window, as a
+    (scheduled_at, canonical-unit quantity) event -- the actual, possibly
+    nonuniform, dosing timeline rather than a single averaged rate.
+    """
+
+    occurrences = occurrences_for_regimen(
+        session,
+        regimen,
+        window_start,
+        window_end,
+        travel_timezone=(
+            regimen.home_timezone if regimen.timezone_behavior == "travel_local" else None
+        ),
+    )
+    events: list[tuple[datetime, Decimal]] = []
+    for occurrence in occurrences:
+        variant = plan.variant(occurrence.dose_variant)
+        try:
+            quantity = graph.convert(
+                variant.inventory_quantity, variant.inventory_unit, canonical_unit
+            )
+        except ConversionError as error:
+            raise ServiceError(str(error)) from error
+        events.append((occurrence.scheduled_at, quantity))
+    return events
+
+
 def projected_daily_use(
     session: Session,
     household_id: UUID,
@@ -936,8 +975,7 @@ def projected_daily_use(
     """
 
     now = datetime.now(UTC)
-    horizon_days = 90
-    window_end = now + timedelta(days=horizon_days)
+    window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
         Regimen.medication_id == medication_id,
@@ -961,28 +999,46 @@ def projected_daily_use(
     total = Decimal(0)
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
-        occurrences = occurrences_for_regimen(
-            session,
-            regimen,
-            now,
-            window_end,
-            travel_timezone=(
-                regimen.home_timezone
-                if regimen.timezone_behavior == "travel_local"
-                else None
-            ),
+        for _, quantity in _regimen_consumption_events(
+            session, regimen, plan, graph, medication.canonical_unit, now, window_end
+        ):
+            total += quantity
+    return total / Decimal(_FORECAST_HORIZON_DAYS)
+
+
+def _scheduled_consumption_events(
+    session: Session,
+    household_id: UUID,
+    medication: Medication,
+    *,
+    profile_ids: set[UUID] | None,
+    now: datetime,
+) -> list[tuple[datetime, Decimal]]:
+    """The medication's actual dose timeline over the forecast horizon, for
+    simulating runout against the real schedule instead of a flat average.
+    """
+
+    if profile_ids is not None and not profile_ids:
+        return []
+    window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
+    statement = select(Regimen).where(
+        Regimen.household_id == household_id,
+        Regimen.medication_id == medication.id,
+        Regimen.status == "active",
+    )
+    if profile_ids is not None:
+        statement = statement.where(Regimen.profile_id.in_(profile_ids))
+    graph = conversion_graph(medication)
+    events: list[tuple[datetime, Decimal]] = []
+    for regimen in session.scalars(statement):
+        plan = parse_schedule_plan(regimen.schedule_rule)
+        events.extend(
+            _regimen_consumption_events(
+                session, regimen, plan, graph, medication.canonical_unit, now, window_end
+            )
         )
-        for occurrence in occurrences:
-            variant = plan.variant(occurrence.dose_variant)
-            try:
-                total += graph.convert(
-                    variant.inventory_quantity,
-                    variant.inventory_unit,
-                    medication.canonical_unit,
-                )
-            except ConversionError as error:
-                raise ServiceError(str(error)) from error
-    return total / Decimal(horizon_days)
+    events.sort(key=lambda item: item[0])
+    return events
 
 
 def _forecastability(
@@ -1058,6 +1114,9 @@ def forecast_medication(
         daily,
         profile_ids,
     )
+    scheduled_consumption = _scheduled_consumption_events(
+        session, household_id, medication, profile_ids=profile_ids, now=moment
+    )
 
     try:
         result = forecast_runout(
@@ -1067,6 +1126,7 @@ def forecast_medication(
             conversion_graph(medication),
             as_of=moment,
             expiry_warning_days=expiry_warning_days,
+            scheduled_consumption=scheduled_consumption,
         )
     except ValueError as error:
         raise ServiceError(str(error)) from error

@@ -104,7 +104,13 @@ export function ProfilesPanel({
   );
 }
 
-export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
+export function RoutineAndTravelPanel({
+  profiles,
+  onChanged,
+}: {
+  profiles: Profile[];
+  onChanged: () => void;
+}) {
   const [anchors, setAnchors] = useState<RoutineAnchor[]>([]);
   const [contexts, setContexts] = useState<TravelContext[]>([]);
   const [addingAnchor, setAddingAnchor] = useState(false);
@@ -131,9 +137,19 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
     profiles.find((profile) => profile.id === id)?.display_name ?? "Unknown profile";
 
   async function endTravelContext(context: TravelContext) {
+    const now = new Date();
+    // toISOString() reports the UTC clock reading. Slicing it and offering
+    // that as a "local date and time" default, then re-parsing the prompt's
+    // answer with `new Date(input)` (which reads a bare string as browser-
+    // local time), shifts the default by the browser's UTC offset -- outside
+    // UTC, "now" is offered as a time in the past. Shifting by the offset
+    // first makes the sliced digits match the local wall clock instead.
+    const localDefault = new Date(now.getTime() - now.getTimezoneOffset() * 60_000)
+      .toISOString()
+      .slice(0, 16);
     const input = window.prompt(
       "End this travel context at what local date and time? (YYYY-MM-DDTHH:MM)",
-      new Date().toISOString().slice(0, 16),
+      localDefault,
     );
     if (input === null) return;
     const parsed = new Date(input);
@@ -146,6 +162,7 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
       await api.endTravelContext(context.id, { effective_until: parsed.toISOString() });
       setError(null);
       await load();
+      onChanged();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not end that travel context.");
     }
@@ -190,9 +207,9 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
           ))}
         </div>
       </div>
-      {addingAnchor && <RoutineAnchorDialog profiles={profiles} onClose={() => setAddingAnchor(false)} onDone={() => { setAddingAnchor(false); void load(); }} />}
-      {overriding && <RoutineOverrideDialog anchor={overriding} onClose={() => setOverriding(null)} onDone={() => { setOverriding(null); void load(); }} />}
-      {addingTravel && <TravelContextDialog profiles={profiles} onClose={() => setAddingTravel(false)} onDone={() => { setAddingTravel(false); void load(); }} />}
+      {addingAnchor && <RoutineAnchorDialog profiles={profiles} onClose={() => setAddingAnchor(false)} onDone={() => { setAddingAnchor(false); void load(); onChanged(); }} />}
+      {overriding && <RoutineOverrideDialog anchor={overriding} onClose={() => setOverriding(null)} onDone={() => { setOverriding(null); void load(); onChanged(); }} />}
+      {addingTravel && <TravelContextDialog profiles={profiles} onClose={() => setAddingTravel(false)} onDone={() => { setAddingTravel(false); void load(); onChanged(); }} />}
     </section>
   );
 }

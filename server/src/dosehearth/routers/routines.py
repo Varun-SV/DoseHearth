@@ -46,6 +46,23 @@ def _get_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> Routin
     return anchor
 
 
+def _lock_anchor_overrides(session: Session, household_id: UUID, anchor_id: UUID) -> None:
+    """Serialize override upserts for an anchor.
+
+    The check-then-write below is a plain SELECT: without a lock, two
+    concurrent requests for the same anchor and date can each see no
+    existing override and both try to INSERT, leaving one to fail on the
+    unique constraint with an unhandled IntegrityError instead of updating
+    the row the other just created. Locking the anchor row makes the
+    check-then-write atomic across transactions.
+    """
+    session.execute(
+        select(RoutineAnchor.id)
+        .where(RoutineAnchor.id == anchor_id, RoutineAnchor.household_id == household_id)
+        .with_for_update()
+    ).first()
+
+
 @router.get("/anchors", response_model=list[RoutineAnchorResponse])
 def list_anchors(
     principal: CurrentPrincipal,
@@ -142,6 +159,7 @@ def upsert_override(
     session: Session = Depends(get_db),
 ) -> RoutineAnchorOverride:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
+    _lock_anchor_overrides(session, principal.household_id, anchor.id)
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,

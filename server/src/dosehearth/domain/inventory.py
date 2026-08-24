@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -174,7 +175,21 @@ def forecast_runout(
     *,
     as_of: datetime,
     expiry_warning_days: int = 30,
+    scheduled_consumption: Sequence[tuple[datetime, Decimal]] = (),
 ) -> RunoutForecast:
+    """Project when usable stock runs out.
+
+    ``projected_daily_use`` is a flat rate, used directly when
+    ``scheduled_consumption`` is empty and as the extrapolated rate for any
+    stretch beyond it. A taper or front-loaded schedule doses unevenly across
+    a horizon, so flattening it into one average and applying that evenly
+    for the whole forecast can put the runout date wildly off; passing the
+    actual dose events in ``scheduled_consumption`` (sorted or not, each a
+    UTC-aware ``occurred_at``/canonical-quantity pair at or after ``as_of``)
+    consumes stock exactly as the real schedule would, falling back to the
+    flat rate only once those events are exhausted.
+    """
+
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     if projected_daily_use < 0:
@@ -199,45 +214,76 @@ def forecast_runout(
         start=Decimal(0),
     )
 
-    if projected_daily_use == 0:
-        days_remaining = None
-        runout_at = None
+    events = sorted(
+        (
+            (occurred_at, quantity)
+            for occurred_at, quantity in scheduled_consumption
+            if quantity > 0 and occurred_at >= as_of
+        ),
+        key=lambda item: item[0],
+    )
+
+    if not events:
+        if projected_daily_use == 0:
+            days_remaining = None
+            runout_at = None
+        else:
+            days_remaining = _flat_rate_elapsed_days(
+                lots, projected_daily_use, unit, conversions, as_of
+            )
+            runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
     else:
-        # Consume continuously in FEFO order. A dated lot remains usable only
-        # until the end of its expiry date in the forecast's local timezone.
-        # The previous whole-day calculation accidentally gave a lot expiring
-        # today another 24 hours when the forecast was run at noon.
-        elapsed = Decimal(0)
-        for lot in sorted(
-            (item for item in lots if item.is_usable_on(current_date)),
-            key=_fefo_key,
-        ):
-            quantity = conversions.convert(lot.quantity, lot.unit, unit)
-            if quantity <= 0:
-                continue
-            if lot.expires_on is None:
-                elapsed += quantity / projected_daily_use
-                continue
+        # Consume exactly as the real, possibly nonuniform, schedule would:
+        # walk the known dose events in order, taking each one from usable
+        # stock in FEFO order the instant it is due.
+        remaining = {
+            lot.lot_id: conversions.convert(lot.quantity, lot.unit, unit) for lot in lots
+        }
+        ordered_lots = sorted(lots, key=_fefo_key)
+        exhausted_at: datetime | None = None
+        for occurred_at, quantity in events:
+            day = occurred_at.date()
+            usable = [
+                lot
+                for lot in ordered_lots
+                if lot.is_usable_on(day) and remaining[lot.lot_id] > 0
+            ]
+            available = sum((remaining[lot.lot_id] for lot in usable), start=Decimal(0))
+            if available < quantity:
+                exhausted_at = occurred_at
+                break
+            need = quantity
+            for lot in usable:
+                if need <= 0:
+                    break
+                take = min(need, remaining[lot.lot_id])
+                remaining[lot.lot_id] -= take
+                need -= take
 
-            expiry_boundary = datetime.combine(
-                lot.expires_on + timedelta(days=1),
-                time.min,
-                tzinfo=as_of.tzinfo,
+        if exhausted_at is not None:
+            days_remaining = _timedelta_days(
+                exhausted_at.astimezone(UTC) - as_of.astimezone(UTC)
             )
-            remaining_until_expiry = (
-                expiry_boundary.astimezone(UTC) - as_of.astimezone(UTC)
+            runout_at = exhausted_at.astimezone(UTC)
+        elif projected_daily_use == 0:
+            # Every known event was covered and nothing further is scheduled.
+            days_remaining = None
+            runout_at = None
+        else:
+            # The known schedule ran out without exhausting stock; extend the
+            # forecast at the flat rate from where the known events end.
+            tail_start = events[-1][0]
+            tail_lots = [
+                replace(lot, quantity=conversions.convert(remaining[lot.lot_id], unit, lot.unit))
+                for lot in ordered_lots
+                if remaining[lot.lot_id] > 0
+            ]
+            tail_elapsed = _flat_rate_elapsed_days(
+                tail_lots, projected_daily_use, unit, conversions, tail_start
             )
-            usable_days = max(Decimal(0), _timedelta_days(remaining_until_expiry))
-            if elapsed >= usable_days:
-                continue
-            consumable_before_expiry = (usable_days - elapsed) * projected_daily_use
-            if quantity <= consumable_before_expiry:
-                elapsed += quantity / projected_daily_use
-            else:
-                elapsed = usable_days
-
-        days_remaining = elapsed
-        runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
+            offset = _timedelta_days(tail_start.astimezone(UTC) - as_of.astimezone(UTC))
+            days_remaining = offset + tail_elapsed
+            runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
 
     return RunoutForecast(
         usable_quantity=usable_quantity,
@@ -248,6 +294,52 @@ def forecast_runout(
         expired_lot_ids=expired,
         expiring_lot_ids=expiring,
     )
+
+
+def _flat_rate_elapsed_days(
+    lots: list[StockLot],
+    rate: Decimal,
+    unit: str,
+    conversions: ConversionGraph,
+    start: datetime,
+) -> Decimal:
+    """Days from ``start`` to consume all usable stock at a constant rate.
+
+    Consumes continuously in FEFO order. A dated lot remains usable only
+    until the end of its expiry date in the forecast's local timezone: a
+    whole-day calculation would accidentally give a lot expiring today
+    another 24 hours when the forecast is run at noon.
+    """
+
+    current_date = start.date()
+    elapsed = Decimal(0)
+    for lot in sorted(
+        (item for item in lots if item.is_usable_on(current_date)),
+        key=_fefo_key,
+    ):
+        quantity = conversions.convert(lot.quantity, lot.unit, unit)
+        if quantity <= 0:
+            continue
+        if lot.expires_on is None:
+            elapsed += quantity / rate
+            continue
+
+        expiry_boundary = datetime.combine(
+            lot.expires_on + timedelta(days=1),
+            time.min,
+            tzinfo=start.tzinfo,
+        )
+        remaining_until_expiry = expiry_boundary.astimezone(UTC) - start.astimezone(UTC)
+        usable_days = max(Decimal(0), _timedelta_days(remaining_until_expiry))
+        if elapsed >= usable_days:
+            continue
+        consumable_before_expiry = (usable_days - elapsed) * rate
+        if quantity <= consumable_before_expiry:
+            elapsed += quantity / rate
+        else:
+            elapsed = usable_days
+
+    return elapsed
 
 
 def _timedelta_days(value: timedelta) -> Decimal:
