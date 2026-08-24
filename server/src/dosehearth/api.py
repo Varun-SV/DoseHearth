@@ -26,7 +26,13 @@ from dosehearth import __version__
 from dosehearth.backup import backup_filename, create_verified_backup
 from dosehearth.backup_service import process_due_backups
 from dosehearth.db import get_engine, get_migration_engine, session_scope
-from dosehearth.migrate import current_revision, ensure_current, head_revision, verify_current
+from dosehearth.migrate import (
+    current_revision,
+    ensure_current,
+    head_revision,
+    legacy_baseline_state,
+    verify_current,
+)
 from dosehearth.models import TenantDirectory
 from dosehearth.notification_delivery import process_notification_deliveries
 from dosehearth.routers import (
@@ -108,7 +114,14 @@ def _verified_pre_upgrade_backup() -> None:
     migration_engine = get_migration_engine()
     before = current_revision(migration_engine)
     after = head_revision()
-    if before is None or before == after:
+    if before == after:
+        return
+    if before is None and legacy_baseline_state(migration_engine) == "empty":
+        # No alembic_version row and none of the pre-Alembic tables either:
+        # a genuinely fresh install, not a populated database that predates
+        # Alembic. ensure_current() adopts a populated one at the baseline
+        # revision below, which is exactly the "data-bearing" migration
+        # this snapshot exists to protect.
         return
     passphrase = os.getenv("DOSEHEARTH_BACKUP_PASSPHRASE", "")
     single_household = (

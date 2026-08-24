@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -490,7 +490,7 @@ def check_prn(
     rule = _select_prn_rule(parse_schedule_plan(regimen.schedule_rule), rule_id)
     return evaluate_prn_policy(
         rule.to_domain(),
-        _effective_taken_times(session, regimen),
+        _effective_taken_times(session, regimen, rule_id=rule.rule_id),
         requested_at,
     )
 
@@ -513,6 +513,7 @@ def _effective_taken_times(
     session: Session,
     regimen: Regimen,
     *,
+    rule_id: UUID,
     excluding_occurrence_id: UUID | None = None,
 ) -> list[datetime]:
     statement = (
@@ -522,6 +523,7 @@ def _effective_taken_times(
             OccurrenceState.household_id == regimen.household_id,
             OccurrenceState.regimen_id == regimen.id,
             OccurrenceState.action == "taken",
+            DoseEvent.rule_id == rule_id,
         )
     )
     if excluding_occurrence_id is not None:
@@ -736,6 +738,7 @@ def record_dose(
             _effective_taken_times(
                 session,
                 regimen,
+                rule_id=resolved.rule_id,
                 excluding_occurrence_id=occurrence_id,
             ),
             occurred_at,
@@ -1362,13 +1365,27 @@ def advance_reminders(
             )
             alerts_resolved += 1
 
+    household = session.get(Household, household_id)
+    # A server that was down, or had the reminder worker disabled, for
+    # longer than the usual 8-day lookback would otherwise permanently
+    # skip occurrences from the start of the outage: no ReminderState was
+    # persisted for them while offline, and every later tick looks back
+    # only 8 days from its own "now". Widening the window to the last
+    # point reminders were actually advanced through closes that gap; it
+    # narrows back to the normal 8 days once ticks catch up.
+    default_window_start = moment - timedelta(days=8)
+    window_start = default_window_start
+    if household is not None and household.reminders_advanced_through is not None:
+        window_start = min(default_window_start, household.reminders_advanced_through)
     scheduled = build_schedule(
         session,
         household_id,
-        moment - timedelta(days=8),
+        window_start,
         moment + timedelta(minutes=1),
         now=moment,
     )
+    if household is not None:
+        household.reminders_advanced_through = moment
     alerts_created = 0
     deliveries_queued = 0
     for item in scheduled:
@@ -1463,6 +1480,26 @@ def _flush_dose_transition(session: Session) -> None:
         ) from error
 
 
+def _effective_profile_zone(regimen: Regimen) -> ZoneInfo:
+    """The profile's timezone, or the regimen's already-validated home
+    timezone if the profile's is unset or not a recognized IANA name.
+
+    `ProfileCreate.timezone` accepts any string, so a stored value can be
+    invalid; `ZoneInfo` raises `ZoneInfoNotFoundError`, a `KeyError`
+    subclass that a `ValueError` handler around this call would not catch,
+    turning a routine taken-dose request into an 500 that rolls back the
+    dose record.
+    """
+
+    name = regimen.profile.timezone
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return ZoneInfo(regimen.home_timezone)
+
+
 def _consume_for_dose(
     session: Session,
     household_id: UUID,
@@ -1517,9 +1554,7 @@ def _consume_for_dose(
             variant.inventory_quantity,
             variant.inventory_unit,
             graph,
-            as_of=event.occurred_at.astimezone(
-                ZoneInfo(regimen.profile.timezone or regimen.home_timezone)
-            ).date(),
+            as_of=event.occurred_at.astimezone(_effective_profile_zone(regimen)).date(),
         )
     except InsufficientStockError:
         return "needs_stock_reconciliation"

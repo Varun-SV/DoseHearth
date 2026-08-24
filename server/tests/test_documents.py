@@ -172,6 +172,162 @@ def test_prescription_requires_field_review_approval_and_explicit_activation(
     assert activated.json()["prescription_version_id"] == draft.json()["id"]
 
 
+def _reviewed_prescription_draft(
+    client: TestClient,
+    household: dict,
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    schedule: dict,
+) -> dict:
+    monkeypatch.setenv("DOSEHEARTH_DOCUMENT_DIR", str(tmp_path / "documents"))
+    document = _upload(
+        client,
+        household["headers"],
+        household["profile"]["id"],
+        b"Reviewed prescription source",
+    )
+    required = {
+        "subject": "Amma",
+        "medication_exact_wording": household["medication"]["exact_wording"],
+        "dose_quantity": "1",
+        "dose_unit": "tablet",
+        "schedule": schedule,
+    }
+    for field_key, value in required.items():
+        created = client.post(
+            f"/api/v1/documents/{document['id']}/fields",
+            headers=household["headers"],
+            json={"field_key": field_key, "raw_text": str(value), "candidate": value},
+        )
+        assert created.status_code == 201, created.text
+        reviewed = client.post(
+            f"/api/v1/documents/{document['id']}/fields/{created.json()['id']}/review",
+            headers=household["headers"],
+            json={"decision": "confirmed"},
+        )
+        assert reviewed.status_code == 200, reviewed.text
+
+    draft = client.post(
+        f"/api/v1/documents/{document['id']}/prescription-draft",
+        headers=household["headers"],
+    )
+    assert draft.status_code == 201, draft.text
+    approved = client.post(
+        f"/api/v1/prescriptions/{draft.json()['id']}/approve",
+        headers=household["headers"],
+    )
+    assert approved.status_code == 200, approved.text
+    return draft.json()
+
+
+def test_activation_rejects_a_schedule_that_diverges_from_the_approved_one(
+    client: TestClient,
+    household: dict,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """A prescription reviewed and approved for 08:00 must not be
+    activatable at a different time just because the dose quantity and
+    unit still match."""
+
+    draft = _reviewed_prescription_draft(
+        client,
+        household,
+        tmp_path,
+        monkeypatch,
+        schedule={"kind": "fixed", "local_times": ["08:00"]},
+    )
+
+    mismatched_time = client.post(
+        f"/api/v1/prescriptions/{draft['id']}/activate",
+        headers=household["headers"],
+        json={
+            "regimen": {
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "schedule_rule": {"kind": "fixed", "local_times": ["09:00"]},
+                "home_timezone": "Asia/Kolkata",
+                "dose_quantity": "1",
+                "dose_unit": "tablet",
+                "start_at": datetime.now(UTC).isoformat(),
+            }
+        },
+    )
+    assert mismatched_time.status_code == 409, mismatched_time.text
+    assert "schedule" in mismatched_time.json()["detail"]
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
+
+
+def test_activation_rejects_an_extra_unapproved_dose_variant(
+    client: TestClient,
+    household: dict,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Only dose_variants[0] was checked against the approved dose, so a
+    second, unreviewed variant could previously ride along on activation."""
+
+    draft = _reviewed_prescription_draft(
+        client,
+        household,
+        tmp_path,
+        monkeypatch,
+        schedule={"kind": "fixed", "local_times": ["08:00"]},
+    )
+    variant_id = "11111111-1111-1111-1111-111111111111"
+    extra_variant_id = "22222222-2222-2222-2222-222222222222"
+
+    extra_variant = client.post(
+        f"/api/v1/prescriptions/{draft['id']}/activate",
+        headers=household["headers"],
+        json={
+            "regimen": {
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "schedule": {
+                    "version": 2,
+                    "dose_variants": [
+                        {
+                            "variant_id": variant_id,
+                            "label": "Approved dose",
+                            "prescribed_quantity": "1",
+                            "prescribed_unit": "tablet",
+                            "inventory_quantity": "1",
+                            "inventory_unit": "tablet",
+                        },
+                        {
+                            "variant_id": extra_variant_id,
+                            "label": "Unapproved extra dose",
+                            "prescribed_quantity": "2",
+                            "prescribed_unit": "tablet",
+                            "inventory_quantity": "2",
+                            "inventory_unit": "tablet",
+                        },
+                    ],
+                    "rules": [
+                        {
+                            "kind": "calendar",
+                            "dose_variant_id": variant_id,
+                            "local_times": ["08:00"],
+                            "recurrence": {
+                                "kind": "daily",
+                                "anchor_date": datetime.now(UTC).date().isoformat(),
+                                "interval": 1,
+                            },
+                        }
+                    ],
+                },
+                "home_timezone": "Asia/Kolkata",
+                "start_at": datetime.now(UTC).isoformat(),
+            }
+        },
+    )
+    assert extra_variant.status_code == 409, extra_variant.text
+    assert "dose variant" in extra_variant.json()["detail"]
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
+
+
 def test_upload_rejects_declared_type_mismatch_and_duplicate_content(
     client: TestClient,
     household: dict,

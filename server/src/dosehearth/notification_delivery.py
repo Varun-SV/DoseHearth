@@ -245,6 +245,14 @@ def process_notification_deliveries(
                 continue
             if settings is None:
                 error: Exception | None = RuntimeError("notification settings are missing")
+            elif (
+                delivery.channel == "smtp"
+                and delivery.recipient_key not in settings.smtp_recipients
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "recipient is no longer configured"
+                cancelled += 1
+                continue
             else:
                 error = None
                 try:

@@ -8,6 +8,7 @@ never silently stops or replaces an active regimen.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -22,7 +23,19 @@ from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, RoutineAnchor
 from dosehearth.routers.household import _get_profile, get_medication
-from dosehearth.schemas import RegimenCreate, RegimenResponse, RegimenStop, RelativeScheduleRuleV2
+from dosehearth.schemas import (
+    CalendarScheduleRuleV2,
+    ElapsedScheduleRuleV2,
+    FixedScheduleRule,
+    IntervalScheduleRule,
+    PrnScheduleRule,
+    PrnScheduleRuleV2,
+    RegimenCreate,
+    RegimenResponse,
+    RegimenStop,
+    RelativeScheduleRuleV2,
+    ScheduleRuleV2,
+)
 from dosehearth.services import (
     ServiceError,
     conversion_graph,
@@ -31,6 +44,48 @@ from dosehearth.services import (
 )
 
 router = APIRouter(prefix="/api/v1/regimens", tags=["regimens"])
+
+
+def _v1_compat_schedule_rule(rule: ScheduleRuleV2) -> dict:
+    """Reduce a single V2 rule back to its V1 shape when one exists.
+
+    Legacy clients (including the mobile app's travel-local detection) key
+    off the V1 ``kind`` values. Regimens migrated from V1 now carry a V2
+    ``calendar``/``elapsed_interval``/``prn`` rule that is otherwise
+    identical to the old V1 rule, so translate those back rather than
+    exposing the V2 shape and silently breaking that detection.
+    """
+
+    if (
+        isinstance(rule, CalendarScheduleRuleV2)
+        and rule.recurrence.kind in {"daily", "weekly"}
+        and not rule.included_dates
+        and not rule.excluded_dates
+        and rule.active_from is None
+        and rule.active_until is None
+    ):
+        weekdays = (
+            list(range(7))
+            if rule.recurrence.kind == "daily"
+            else sorted(rule.recurrence.weekdays)
+        )
+        return FixedScheduleRule(
+            local_times=rule.local_times,
+            weekdays=weekdays,
+            ambiguous_time_policy=rule.ambiguous_time_policy,
+        ).model_dump(mode="json")
+    if isinstance(rule, ElapsedScheduleRuleV2):
+        return IntervalScheduleRule(
+            anchor_utc=rule.anchor_utc,
+            every_hours=rule.every_minutes / Decimal(60),
+        ).model_dump(mode="json")
+    if isinstance(rule, PrnScheduleRuleV2):
+        return PrnScheduleRule(
+            max_doses=rule.max_doses,
+            rolling_window_hours=rule.rolling_window_hours,
+            minimum_interval_hours=rule.minimum_interval_hours,
+        ).model_dump(mode="json")
+    return rule.model_dump(mode="json")
 
 
 def _to_response(regimen: Regimen) -> RegimenResponse:
@@ -43,7 +98,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         medication_wording=regimen.medication.exact_wording,
         status=regimen.status,
         schedule=schedule,
-        schedule_rule=schedule.rules[0].model_dump(mode="json"),
+        schedule_rule=_v1_compat_schedule_rule(schedule.rules[0]),
         dose_quantity=regimen.dose_quantity,
         dose_unit=regimen.dose_unit,
         home_timezone=regimen.home_timezone,

@@ -104,6 +104,9 @@ class Household(Base):
     default_timezone: Mapped[str] = mapped_column(Text, nullable=False, default="UTC")
     push_relay_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    reminders_advanced_through: Mapped[datetime | None] = mapped_column(
+        UtcDateTime, nullable=True
+    )
 
     profiles: Mapped[list[Profile]] = relationship(
         back_populates="household", cascade="all, delete-orphan"

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from dosehearth import db
 from dosehearth.models import NotificationDelivery, NotificationSettings
@@ -301,6 +302,59 @@ def test_escalation_queues_every_selected_channel_and_inbox(
     assert current_snooze.json()["next_alert_at"] is None
 
 
+def test_removing_a_recipient_cancels_their_pending_smtp_delivery(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """A manager can remove an address from smtp_recipients while a delivery
+    to that address is still pending retry. It must not be sent once the
+    address is no longer configured, or a former recipient can receive an
+    alert despite having been removed."""
+
+    settings = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "smtp_enabled": True,
+            "smtp_host": "smtp.internal.example",
+            "smtp_from_address": "dosehearth@example.test",
+            "smtp_recipients": ["keep@example.test", "remove@example.test"],
+        },
+    )
+    assert settings.status_code == 200, settings.text
+    _regimen(client, household, channels=["smtp"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+    assert advanced.json()["deliveries_queued"] == 2
+
+    updated = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={"smtp_recipients": ["keep@example.test"]},
+    )
+    assert updated.status_code == 200, updated.text
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        "dosehearth.notification_delivery._deliver_smtp",
+        lambda settings, recipient, alert: sent.append(recipient),
+    )
+    with db.session_scope() as session:
+        result = process_notification_deliveries(session)
+        statuses = {
+            item.recipient_key: item.status
+            for item in session.scalars(select(NotificationDelivery))
+        }
+    assert sent == ["keep@example.test"]
+    assert result.delivered == 1
+    assert result.cancelled == 1
+    assert statuses == {
+        "keep@example.test": "delivered",
+        "remove@example.test": "cancelled",
+    }
+
+
 def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
     client: TestClient,
     household: dict[str, Any],
@@ -389,6 +443,67 @@ def test_switching_an_existing_http_relay_to_hosted_mode_is_revalidated(
     )
     assert switched.status_code == 422
     assert "HTTPS" in switched.json()["detail"]
+
+
+def test_rotating_the_relay_token_invalidates_existing_subscriptions(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """A relay handle is owned by a hash of the bearer token used to
+    register it. Replacing the token with the mode and URL unchanged must
+    still invalidate existing subscriptions, or wake requests signed with
+    the new token can no longer reach those handles."""
+
+    configured = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "self_hosted",
+            "relay_url": "http://relay.internal.example/wake",
+            "relay_token": "relay-secret-one",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+
+    device_id = str(uuid4())
+    monkeypatch.setattr(
+        "dosehearth.routers.reminders.register_push_provider_token",
+        lambda *_args, **_kwargs: "opaque-handle",
+    )
+    registered = client.post(
+        "/api/v1/reminders/push-subscriptions/register",
+        headers=household["headers"],
+        json={
+            "device_id": device_id,
+            "platform": "android",
+            "provider_token": "transient-provider-token-for-tests",
+        },
+    )
+    assert registered.status_code == 200, registered.text
+
+    status_before = client.get(
+        "/api/v1/reminders/push-registration",
+        headers=household["headers"],
+        params={"device_id": device_id},
+    )
+    assert status_before.status_code == 200
+    assert status_before.json()["registration_required"] is False
+
+    rotated = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={"relay_token": "relay-secret-two"},
+    )
+    assert rotated.status_code == 200, rotated.text
+
+    status_after = client.get(
+        "/api/v1/reminders/push-registration",
+        headers=household["headers"],
+        params={"device_id": device_id},
+    )
+    assert status_after.status_code == 200
+    assert status_after.json()["registration_required"] is True
 
 
 def test_webhook_requires_signing_and_smtp_password_is_not_reused_for_new_host(

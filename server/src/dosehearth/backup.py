@@ -234,16 +234,24 @@ def _table_counts(connection) -> dict[str, int]:
     }
 
 
-def _sqlite_snapshot_counts(path: Path) -> dict[str, int]:
+def _document_storage_keys(connection) -> set[str]:
+    if "documents" not in inspect(connection).get_table_names():
+        return set()
+    return {
+        str(row[0]) for row in connection.execute(text("SELECT storage_key FROM documents"))
+    }
+
+
+def _sqlite_snapshot_counts(path: Path) -> tuple[dict[str, int], set[str]]:
     engine = create_engine(f"sqlite+pysqlite:///{path}")
     try:
         with engine.connect() as connection:
-            return _table_counts(connection)
+            return _table_counts(connection), _document_storage_keys(connection)
     finally:
         engine.dispose()
 
 
-def _postgres_snapshot(engine: Engine, target: Path) -> dict[str, int]:
+def _postgres_snapshot(engine: Engine, target: Path) -> tuple[dict[str, int], set[str]]:
     del engine
     configured = os.getenv("DOSEHEARTH_BACKUP_DATABASE_URL", "").strip()
     if not configured:
@@ -278,7 +286,7 @@ def _postgres_snapshot(engine: Engine, target: Path) -> dict[str, int]:
                     ],
                     environment=_pg_environment(url),
                 )
-                return _table_counts(connection)
+                return _table_counts(connection), _document_storage_keys(connection)
             finally:
                 transaction.rollback()
     except BackupError:
@@ -312,10 +320,14 @@ def _payload(engine: Engine, target: Path) -> dict[str, Any]:
         if dialect == "sqlite":
             database_name = "database.sqlite3"
             _sqlite_snapshot(engine, root / database_name)
-            database_counts = _sqlite_snapshot_counts(root / database_name)
+            database_counts, document_storage_keys = _sqlite_snapshot_counts(
+                root / database_name
+            )
         elif dialect == "postgresql":
             database_name = "database.dump"
-            database_counts = _postgres_snapshot(engine, root / database_name)
+            database_counts, document_storage_keys = _postgres_snapshot(
+                engine, root / database_name
+            )
         else:
             raise BackupError("unsupported_database", f"unsupported database: {dialect}")
 
@@ -335,10 +347,16 @@ def _payload(engine: Engine, target: Path) -> dict[str, Any]:
             manifest["files"].append(_add_file(archive, root / database_name, database_name))
             documents = document_root()
             if documents.is_dir():
-                for path in sorted(documents.rglob("*.dhdoc")):
+                # Select companion files by the storage_key rows the database
+                # snapshot above actually captured, not by re-scanning the
+                # live directory afterward: a document upload that commits
+                # in between would add a file with no row in this snapshot,
+                # leaving the archive's file set inconsistent with its own
+                # embedded database.
+                for relative in sorted(document_storage_keys):
+                    path = documents.joinpath(*PurePosixPath(relative).parts)
                     if path.is_symlink() or not path.is_file():
                         continue
-                    relative = path.relative_to(documents).as_posix()
                     name = f"documents/{relative}"
                     manifest["files"].append(_add_file(archive, path, name))
 

@@ -292,7 +292,7 @@ def _administration_resource(
         },
     }
     resource.update(_medication_reference(version, regimen.medication_id))
-    time_key = "effectiveDateTime" if version == "R4" else "occurenceDateTime"
+    time_key = "effectiveDateTime" if version == "R4" else "occurrenceDateTime"
     resource[time_key] = event.occurred_at.isoformat()
     if not completed:
         reason = f"DoseHearth resolution: {state.action}"

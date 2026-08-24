@@ -36,6 +36,11 @@ def upgrade() -> None:
             )
         )
 
+    with op.batch_alter_table("households") as batch_op:
+        batch_op.add_column(
+            sa.Column("reminders_advanced_through", dosehearth.db.UtcDateTime(), nullable=True)
+        )
+
     op.create_table(
         "reminder_interactions",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -253,5 +258,7 @@ def downgrade() -> None:
         table_name="reminder_interactions",
     )
     op.drop_table("reminder_interactions")
+    with op.batch_alter_table("households") as batch_op:
+        batch_op.drop_column("reminders_advanced_through")
     with op.batch_alter_table("regimens") as batch_op:
         batch_op.drop_column("reminder_policy")

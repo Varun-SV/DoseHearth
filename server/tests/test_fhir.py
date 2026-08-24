@@ -74,12 +74,12 @@ def test_fhir_export_uses_version_correct_medication_and_occurrence_fields(
         assert request["medicationReference"]["reference"] == expected_reference
         assert administration["medicationReference"]["reference"] == expected_reference
         assert "effectiveDateTime" in administration
-        assert "occurenceDateTime" not in administration
+        assert "occurrenceDateTime" not in administration
         assert "medication" not in request
     else:
         assert request["medication"]["reference"]["reference"] == expected_reference
         assert administration["medication"]["reference"]["reference"] == expected_reference
-        assert "occurenceDateTime" in administration
+        assert "occurrenceDateTime" in administration
         assert "effectiveDateTime" not in administration
         assert "effectiveDosePeriod" in request
         assert "medicationReference" not in request

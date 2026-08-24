@@ -371,9 +371,17 @@ class MobileDataController extends ChangeNotifier {
         history = history
             .where((MobileDoseRecord item) => allowed.contains(item.profileId))
             .toList();
+        // A caregiver can be granted inventory access (view_inventory)
+        // without schedule access, so the server can authorize stock lots
+        // for medications that never appear in this account's regimens or
+        // today's schedule. Deriving medicationIds from schedule
+        // collections alone would then filter those lots (and their
+        // medication metadata) back out even though the server already
+        // scoped them correctly for this account.
         final Set<String> medicationIds = <String>{
           ...regimens.map((MobileRegimen item) => item.medicationId),
           ...today.map((MobileScheduledDose item) => item.medicationId),
+          ...lots.map((MobileStockLot item) => item.medicationId),
         };
         medications = medications
             .where((MobileMedication item) => medicationIds.contains(item.id))

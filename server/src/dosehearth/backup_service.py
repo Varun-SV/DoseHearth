@@ -148,12 +148,17 @@ def run_backup(
         run.size_bytes = artifact.size_bytes
         run.schema_revision = artifact.schema_revision
         run.restore_verified_at = artifact.restore_verified_at
+        # The local archive is already verified and durable at this point,
+        # independent of whether a remote destination is reachable, so
+        # apply retention now. Deferring it until after _deliver() succeeds
+        # means a remote outage leaves every scheduled retry's local
+        # archive undeleted, eventually exhausting the server volume.
+        apply_retention(directory, settings.retention_count)
         run.destinations = _deliver(artifact, settings)
         run.status = "succeeded"
         run.completed_at = datetime.now(UTC)
         settings.last_run_at = run.completed_at
         settings.next_run_at = run.completed_at + timedelta(hours=settings.interval_hours)
-        apply_retention(directory, settings.retention_count)
         _resolve_failure_alerts(session, settings.household_id)
     except BackupError as exc:
         run.status = "failed"

@@ -434,6 +434,7 @@ def update_notification_settings(
     fields = payload.model_fields_set
     previous_relay_mode = row.relay_mode
     previous_relay_url = row.relay_url
+    previous_relay_token = row.relay_token
     relay_token_replacement = (
         _clean(payload.relay_token) if "relay_token" in fields else None
     )
@@ -553,7 +554,12 @@ def update_notification_settings(
     if (
         row.relay_mode != previous_relay_mode
         or row.relay_url != previous_relay_url
+        or row.relay_token != previous_relay_token
     ):
+        # Relay handles are keyed by a hash of the bearer token used to
+        # register them. Replacing or clearing the token, even with the
+        # mode and URL unchanged, means wake requests signed with the new
+        # token can no longer reach those handles.
         for subscription in session.scalars(
             select(PushSubscription).where(
                 PushSubscription.household_id == principal.household_id,

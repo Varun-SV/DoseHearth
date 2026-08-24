@@ -6,14 +6,17 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from alembic import command
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
 from dosehearth import api, db
+from dosehearth import migrate as migrate_module
 from dosehearth.backup import (
     MAGIC,
     BackupArtifact,
     BackupError,
+    opened_backup,
     restore_sqlite_backup,
     verify_backup,
 )
@@ -146,6 +149,53 @@ def test_verified_backup_restores_database_documents_and_master_key_atomically(
     assert target_key.read_text(encoding="ascii").strip()
 
 
+def test_archived_documents_are_selected_from_the_database_snapshot(
+    client: TestClient,
+    household: dict,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """A document upload that writes its file but has not (yet) committed a
+    matching database row must not be archived just because the file
+    happens to exist when the document directory is scanned -- the
+    archive's file set must reflect exactly what the embedded database
+    snapshot captured, or the backup's own database and file set disagree
+    with each other."""
+
+    source_documents = tmp_path / "source-documents"
+    monkeypatch.setenv("DOSEHEARTH_DOCUMENT_DIR", str(source_documents))
+    uploaded = client.post(
+        "/api/v1/documents",
+        params={
+            "profile_id": household["profile"]["id"],
+            "document_type": "prescription",
+        },
+        headers={
+            **household["headers"],
+            "Content-Type": "text/plain",
+            "X-DoseHearth-Filename": "source.txt",
+        },
+        content=b"a real, committed document",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+
+    # A file on disk with no corresponding "documents" row -- standing in
+    # for an upload whose file write finished but whose row had not yet
+    # committed when the backup's database snapshot was taken.
+    stray = source_documents / "11111111-1111-1111-1111-111111111111" / "stray.dhdoc"
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_bytes(b"not really a document, no db row")
+
+    _, backup_path = _configure_and_run(client, household["headers"], tmp_path / "backups")
+
+    with opened_backup(backup_path, PASSPHRASE) as (_root, manifest):
+        archived_document_paths = {
+            entry["path"] for entry in manifest["files"] if entry["path"].startswith("documents/")
+        }
+    assert len(archived_document_paths) == 1
+    assert not any("stray" in path for path in archived_document_paths)
+
+
 def test_tampering_or_wrong_passphrase_fails_authentication(
     client: TestClient,
     manager: dict[str, str],
@@ -202,6 +252,50 @@ def test_failed_backup_is_persisted_in_the_attention_inbox(
     assert acknowledged.json()["status"] == "acknowledged"
 
 
+def test_local_retention_still_applies_when_remote_delivery_fails(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A backup whose local archive is verified but whose remote (WebDAV/S3)
+    upload fails must still have retention applied locally, or every failed
+    scheduled retry leaves another undeleted archive on the server volume."""
+
+    directory = tmp_path / "backups"
+    configured = client.post(
+        "/api/v1/backups/settings",
+        headers=manager,
+        json={
+            "enabled": True,
+            "interval_hours": 12,
+            "retention_count": 1,
+            "local_directory": str(directory),
+            "encryption_passphrase": PASSPHRASE,
+            "webdav_enabled": True,
+            "webdav_url": "https://webdav.example.test/dosehearth",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+
+    def failing_upload(*args: object, **kwargs: object) -> None:
+        raise BackupError("webdav_upload_failed", "could not reach the WebDAV destination")
+
+    monkeypatch.setattr("dosehearth.backup_service.upload_webdav", failing_upload)
+
+    first = client.post("/api/v1/backups/run", headers=manager)
+    assert first.status_code == 201, first.text
+    assert first.json()["status"] == "failed"
+
+    second = client.post("/api/v1/backups/run", headers=manager)
+    assert second.status_code == 201, second.text
+    assert second.json()["status"] == "failed"
+
+    remaining = sorted(directory.glob("DoseHearth-*.dhbackup"))
+    assert len(remaining) == 1
+    assert remaining[0].name == second.json()["backup_name"]
+
+
 def test_pre_upgrade_backup_reuses_the_encrypted_configured_passphrase(
     monkeypatch,
     tmp_path: Path,
@@ -252,3 +346,69 @@ def test_pre_upgrade_backup_reuses_the_encrypted_configured_passphrase(
     assert captured["engine"] is runtime_engine
     assert captured["passphrase"] == PASSPHRASE
     assert Path(captured["target"]).parent == tmp_path / "state/backups/pre-upgrade"
+
+
+def test_pre_upgrade_backup_is_not_skipped_for_a_populated_unversioned_database(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """current_revision() returning None means either a fresh database or a
+    pre-Alembic install whose create_all() predates the alembic_version
+    table -- both look identical from that one signal. Skipping the backup
+    for both would silently migrate a populated legacy database without
+    the promised verified recovery snapshot."""
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'legacy.sqlite3'}"
+    command.upgrade(
+        migrate_module.alembic_config(url), migrate_module.LEGACY_BASELINE_REVISION
+    )
+    migration_engine = create_engine(url, future=True)
+    with migration_engine.begin() as connection:
+        connection.execute(text("DROP TABLE alembic_version"))
+        connection.execute(
+            text(
+                "INSERT INTO households "
+                "(id, name, default_locale, default_timezone, push_relay_enabled, created_at) "
+                "VALUES (:id, 'Existing household', 'en', 'UTC', 0, :created_at)"
+            ),
+            {"id": str(UUID(int=1)), "created_at": datetime.now(UTC).isoformat()},
+        )
+
+    captured: dict[str, object] = {}
+
+    def create_backup(engine, target: Path, passphrase: str) -> BackupArtifact:
+        captured.update(engine=engine, target=target, passphrase=passphrase)
+        return BackupArtifact(
+            path=target,
+            sha256="0" * 64,
+            size_bytes=1,
+            schema_revision="old-revision",
+            restore_verified_at=datetime.now(UTC),
+        )
+
+    runtime_engine = object()
+    monkeypatch.setenv("DOSEHEARTH_BACKUP_PASSPHRASE", PASSPHRASE)
+    monkeypatch.setattr(api, "get_migration_engine", lambda: migration_engine)
+    monkeypatch.setattr(api, "get_engine", lambda: runtime_engine)
+    monkeypatch.setattr(api, "create_verified_backup", create_backup)
+
+    api._verified_pre_upgrade_backup()
+
+    assert captured["engine"] is runtime_engine
+
+
+def test_pre_upgrade_backup_is_skipped_for_a_genuinely_empty_database(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    url = f"sqlite+pysqlite:///{tmp_path / 'empty.sqlite3'}"
+    migration_engine = create_engine(url, future=True)
+
+    def fail_if_called(*args: object, **kwargs: object) -> BackupArtifact:
+        raise AssertionError("a genuinely empty database should not be backed up")
+
+    monkeypatch.setenv("DOSEHEARTH_BACKUP_PASSPHRASE", PASSPHRASE)
+    monkeypatch.setattr(api, "get_migration_engine", lambda: migration_engine)
+    monkeypatch.setattr(api, "create_verified_backup", fail_if_called)
+
+    api._verified_pre_upgrade_backup()

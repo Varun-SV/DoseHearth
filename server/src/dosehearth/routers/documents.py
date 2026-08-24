@@ -11,7 +11,7 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -44,7 +44,7 @@ from dosehearth.models import (
     PrescriptionVersion,
 )
 from dosehearth.routers.regimens import create_regimen_record
-from dosehearth.schemas import RegimenCreate, RegimenResponse
+from dosehearth.schemas import RegimenCreate, RegimenResponse, ScheduleRule
 from dosehearth.services import record_audit
 
 router = APIRouter(prefix="/api/v1", tags=["documents"])
@@ -61,6 +61,18 @@ ReviewStatus = Literal["confirmed", "corrected", "rejected"]
 REQUIRED_PRESCRIPTION_FIELDS = frozenset(
     {"subject", "medication_exact_wording", "dose_quantity", "dose_unit", "schedule"}
 )
+_APPROVED_SCHEDULE_RULE_ADAPTER: TypeAdapter[Any] = TypeAdapter(ScheduleRule)
+
+
+def _rule_shape(rule: Any) -> dict[str, Any]:
+    """A V2 rule's dict form with its randomly-generated identifiers
+    stripped, so two independently-constructed rules with the same
+    schedule can be compared for equality."""
+
+    dumped = rule.model_dump(mode="json")
+    dumped.pop("rule_id", None)
+    dumped.pop("dose_variant_id", None)
+    return dumped
 
 
 class DocumentResponse(BaseModel):
@@ -809,6 +821,36 @@ def activate_prescription(
         raise HTTPException(
             status_code=409,
             detail="regimen prescribed dose does not match the approved prescription",
+        )
+    if len(payload.regimen.schedule.dose_variants) != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="regimen must have exactly the one dose variant that was approved",
+        )
+    approved_schedule_raw = version.reviewed_fields.get("schedule")
+    try:
+        approved_rule = _APPROVED_SCHEDULE_RULE_ADAPTER.validate_python(approved_schedule_raw)
+        approved_regimen = RegimenCreate(
+            profile_id=payload.regimen.profile_id,
+            medication_id=payload.regimen.medication_id,
+            schedule_rule=approved_rule,
+            dose_quantity=approved_decimal,
+            dose_unit=approved_unit,
+            home_timezone=payload.regimen.home_timezone,
+            timezone_behavior=payload.regimen.timezone_behavior,
+            start_at=payload.regimen.start_at,
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=409, detail="approved prescription schedule is invalid"
+        ) from exc
+    assert approved_regimen.schedule is not None
+    if [_rule_shape(rule) for rule in payload.regimen.schedule.rules] != [
+        _rule_shape(rule) for rule in approved_regimen.schedule.rules
+    ]:
+        raise HTTPException(
+            status_code=409,
+            detail="regimen schedule does not match the approved prescription",
         )
     approved_instructions = version.reviewed_fields.get("instructions_as_written")
     if isinstance(approved_instructions, str) and (

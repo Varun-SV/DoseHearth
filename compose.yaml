@@ -25,6 +25,36 @@ services:
       timeout: 5s
       retries: 10
 
+  # docker-entrypoint-initdb.d only runs against a freshly initialized (empty)
+  # postgres-data volume, so it alone leaves the split roles missing after an
+  # upgrade from a compose.yaml that predates them, on a volume Postgres
+  # already initialized. This runs the same idempotent role script over the
+  # network on every `up` instead, so an existing volume gets the roles it
+  # is still missing; it is a fast no-op once they already exist.
+  postgres-roles:
+    image: postgres:16-alpine
+    restart: "no"
+    entrypoint: ["/bin/sh", "/deploy/postgres-init.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      POSTGRES_DB: ${DOSEHEARTH_POSTGRES_DB:-dosehearth}
+      POSTGRES_USER: ${DOSEHEARTH_POSTGRES_ADMIN_USER:-dosehearth_admin}
+      PGPASSWORD: ${DOSEHEARTH_POSTGRES_ADMIN_PASSWORD:?set the PostgreSQL admin password in .env}
+      DOSEHEARTH_RUNTIME_DATABASE_USER: ${DOSEHEARTH_RUNTIME_DATABASE_USER:-dosehearth_runtime}
+      DOSEHEARTH_RUNTIME_DATABASE_PASSWORD: ${DOSEHEARTH_RUNTIME_DATABASE_PASSWORD:?set the runtime database password in .env}
+      DOSEHEARTH_MIGRATION_DATABASE_USER: ${DOSEHEARTH_MIGRATION_DATABASE_USER:-dosehearth_migrator}
+      DOSEHEARTH_MIGRATION_DATABASE_PASSWORD: ${DOSEHEARTH_MIGRATION_DATABASE_PASSWORD:?set the migration database password in .env}
+      DOSEHEARTH_BACKUP_DATABASE_USER: ${DOSEHEARTH_BACKUP_DATABASE_USER:-dosehearth_backup}
+      DOSEHEARTH_BACKUP_DATABASE_PASSWORD: ${DOSEHEARTH_BACKUP_DATABASE_PASSWORD:?set the backup database password in .env}
+      DOSEHEARTH_RESTORE_DATABASE_USER: ${DOSEHEARTH_RESTORE_DATABASE_USER:-dosehearth_restore}
+      DOSEHEARTH_RESTORE_DATABASE_PASSWORD: ${DOSEHEARTH_RESTORE_DATABASE_PASSWORD:?set the restore database password in .env}
+    volumes:
+      - ./deploy/postgres-init.sh:/deploy/postgres-init.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   server:
     build:
       context: ./server
@@ -51,8 +81,8 @@ services:
     volumes:
       - server-data:/var/lib/dosehearth
     depends_on:
-      postgres:
-        condition: service_healthy
+      postgres-roles:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
       interval: 15s

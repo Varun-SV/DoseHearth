@@ -21,7 +21,10 @@ from dosehearth.models import (
     Profile,
     Regimen,
     ReminderInteraction,
+    RoutineAnchor,
+    RoutineEvent,
     StockLot,
+    TravelContext,
 )
 from dosehearth.schemas import (
     MedicationCreate,
@@ -41,6 +44,9 @@ MOBILE_AUDIT_TARGET_TYPES = (
     "stock_lot",
     "reminder_interaction",
     "caregiver_alert",
+    "routine_anchor",
+    "routine_event",
+    "travel_context",
 )
 
 
@@ -78,6 +84,18 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             CaregiverAlert.household_id == principal.household_id,
             CaregiverAlert.profile_id.in_(profile_scope),
         )
+        routine_anchor_ids = select(RoutineAnchor.id).where(
+            RoutineAnchor.household_id == principal.household_id,
+            RoutineAnchor.profile_id.in_(profile_scope),
+        )
+        routine_event_ids = select(RoutineEvent.id).where(
+            RoutineEvent.household_id == principal.household_id,
+            RoutineEvent.profile_id.in_(profile_scope),
+        )
+        travel_context_ids = select(TravelContext.id).where(
+            TravelContext.household_id == principal.household_id,
+            TravelContext.profile_id.in_(profile_scope),
+        )
         visible_target = or_(
             and_(AuditEvent.target_type == "profile", AuditEvent.target_id.in_(profile_scope)),
             and_(AuditEvent.target_type == "regimen", AuditEvent.target_id.in_(regimen_ids)),
@@ -97,6 +115,29 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             and_(
                 AuditEvent.target_type == "caregiver_alert",
                 AuditEvent.target_id.in_(caregiver_alert_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "routine_anchor",
+                AuditEvent.target_id.in_(routine_anchor_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "routine_event",
+                AuditEvent.target_id.in_(routine_event_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "travel_context",
+                AuditEvent.target_id.in_(travel_context_ids),
+            ),
+            # A scoped (non-manager) caller's own capability/profile grants
+            # are audited against "account", not a profile, so they are
+            # invisible to the profile-scoped clauses above. Without this,
+            # a manager revoking or narrowing this account's access (e.g.
+            # dropping view_inventory) leaves the token unchanged, and a
+            # concurrent fan-out sync can accept a mixed-authorization
+            # snapshot spanning the change.
+            and_(
+                AuditEvent.target_type == "account",
+                AuditEvent.target_id == principal.account_id,
             ),
         )
         count = session.scalar(
