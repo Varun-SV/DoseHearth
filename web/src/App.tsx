@@ -117,15 +117,19 @@ export function App() {
   const [view, setView] = useState<View>("overview");
   const [accountId, setAccountId] = useState<string>("");
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (viewerRole: string) => {
     try {
-      const [profiles, medications, schedule, lots, anchors, inventoryAttention] = await Promise.all([
+      const inventoryAttention =
+        viewerRole === "manager"
+          ? api.doseInventoryAttention()
+          : Promise.resolve<DoseInventoryAttention[]>([]);
+      const [profiles, medications, schedule, lots, anchors, attentionItems] = await Promise.all([
         api.profiles(),
         api.medications(),
         api.today(),
         api.lots(),
         api.routineAnchors(),
-        api.doseInventoryAttention().catch(() => []),
+        inventoryAttention,
       ]);
       // Forecasts are per medication; a failure on one must not blank the page.
       const entries = await Promise.all(
@@ -140,7 +144,15 @@ export function App() {
       const forecasts: Record<string, Forecast> = {};
       for (const entry of entries) if (entry) forecasts[entry[0]] = entry[1];
 
-      setData({ profiles, medications, schedule, lots, forecasts, anchors, inventoryAttention });
+      setData({
+        profiles,
+        medications,
+        schedule,
+        lots,
+        forecasts,
+        anchors,
+        inventoryAttention: attentionItems,
+      });
       setLoadError(null);
     } catch (caught) {
       // 401: the token itself is invalid. 403 here specifically means the
@@ -179,7 +191,7 @@ export function App() {
           setBoot("must-change-password");
           return;
         }
-        await load();
+        await load(me.role);
         if (!cancelled) setBoot("ready");
       } catch (caught) {
         if (cancelled) return;
@@ -214,7 +226,7 @@ export function App() {
       setBoot("must-change-password");
       return;
     }
-    await load();
+    await load(next.role);
     setBoot("ready");
   }
 
@@ -223,7 +235,7 @@ export function App() {
     setRole(me.role);
     setAccountId(me.account_id);
     setView("overview");
-    await load();
+    await load(me.role);
     setBoot("ready");
   }
 
@@ -251,9 +263,39 @@ export function App() {
           ? `Dose recorded. Inventory needs attention (${result.inventory_status.replaceAll("_", " ")}).`
           : null,
       );
-      await load();
+      await load(role);
     } catch (caught) {
       setNotice(caught instanceof ApiError ? caught.message : "Could not record the dose.");
+    }
+  }
+
+  async function markInventoryReconciled(item: DoseInventoryAttention) {
+    const note = window.prompt(
+      "Describe the stock correction or count you reviewed before closing this reconciliation.",
+    );
+    if (note === null) return;
+    const trimmedNote = note.trim();
+    if (!trimmedNote) {
+      setNotice("Add a reconciliation note before marking this inventory item complete.");
+      return;
+    }
+    if (
+      !window.confirm(
+        "Mark this inventory item reconciled? Continue only after the stock ledger has been reviewed or corrected.",
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.markDoseInventoryReconciled(item.occurrence_id, trimmedNote);
+      setNotice("Inventory reconciliation marked complete.");
+      await load(role);
+    } catch (caught) {
+      setNotice(
+        caught instanceof ApiError
+          ? caught.message
+          : "Could not mark the inventory reconciliation complete.",
+      );
     }
   }
 
@@ -427,7 +469,7 @@ export function App() {
             role={role}
             accountId={accountId}
             profiles={data.profiles}
-            onProfilesChanged={() => void load()}
+            onProfilesChanged={() => void load(role)}
             onSignedOut={() => void signOut()}
           />
         ) : view === "inventory" ? (
@@ -435,7 +477,7 @@ export function App() {
             medications={data.medications}
             lots={data.lots}
             canManage={role === "manager" || role === "member"}
-            onChanged={load}
+            onChanged={() => load(role)}
           />
         ) : view === "settings" && canManage ? (
           <Settings onOpenPeople={() => setView("household")} />
@@ -691,9 +733,23 @@ export function App() {
                     <div>
                       <strong>Inventory reconciliation needed</strong>
                       <p>{item.inventory_status.replaceAll("_", " ")}</p>
-                      <small>Dose resolution revision {item.revision} remains recorded.</small>
+                      <small>
+                        Review or correct the stock ledger, then close revision {item.revision}
+                        with a reconciliation note.
+                      </small>
                     </div>
-                    <button type="button" onClick={() => setView("inventory")}>Review stock</button>
+                    <span className="row-actions">
+                      <button type="button" onClick={() => setView("inventory")}>
+                        Review stock
+                      </button>
+                      <button
+                        className="primary-button small"
+                        type="button"
+                        onClick={() => void markInventoryReconciled(item)}
+                      >
+                        Mark reconciled
+                      </button>
+                    </span>
                   </article>
                 ))}
                 </>
@@ -795,7 +851,7 @@ export function App() {
           onClose={() => setDialog(null)}
           onDone={() => {
             setDialog(null);
-            void load();
+            void load(role);
           }}
         />
       )}
@@ -804,7 +860,7 @@ export function App() {
           onClose={() => setDialog(null)}
           onDone={() => {
             setDialog(null);
-            void load();
+            void load(role);
           }}
         />
       )}
@@ -816,7 +872,7 @@ export function App() {
           onClose={() => setDialog(null)}
           onDone={() => {
             setDialog(null);
-            void load();
+            void load(role);
           }}
         />
       )}
