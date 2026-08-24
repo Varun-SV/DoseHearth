@@ -395,6 +395,14 @@ class RoutineAnchorCreate(BaseModel):
     label: str = Field(min_length=1, max_length=120)
     default_local_time: time
 
+    @field_validator("label")
+    @classmethod
+    def _non_blank_label(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("routine anchor label cannot be blank")
+        return stripped
+
     @field_validator("default_local_time")
     @classmethod
     def _naive_local_time(cls, value: time) -> time:

@@ -425,7 +425,7 @@ def check_prn(
     rule = _select_prn_rule(parse_schedule_plan(regimen.schedule_rule), rule_id)
     return evaluate_prn_policy(
         rule.to_domain(),
-        _effective_taken_times(session, regimen),
+        _effective_taken_times(session, regimen, rule_id=rule.rule_id),
         requested_at,
     )
 
@@ -448,6 +448,7 @@ def _effective_taken_times(
     session: Session,
     regimen: Regimen,
     *,
+    rule_id: UUID,
     excluding_occurrence_id: UUID | None = None,
 ) -> list[datetime]:
     statement = (
@@ -457,6 +458,7 @@ def _effective_taken_times(
             OccurrenceState.household_id == regimen.household_id,
             OccurrenceState.regimen_id == regimen.id,
             OccurrenceState.action == "taken",
+            DoseEvent.rule_id == rule_id,
         )
     )
     if excluding_occurrence_id is not None:
@@ -637,6 +639,7 @@ def record_dose(
             _effective_taken_times(
                 session,
                 regimen,
+                rule_id=resolved.rule_id,
                 excluding_occurrence_id=occurrence_id,
             ),
             occurred_at,

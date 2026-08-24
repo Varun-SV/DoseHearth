@@ -748,6 +748,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  endTravelContext: (contextId: string, payload: { effective_until: string }) =>
+    request<TravelContext>(`/api/v1/travel-contexts/${contextId}/end`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   lots: () => request<StockLot[]>("/api/v1/inventory/lots"),
 
   createLot: (payload: {

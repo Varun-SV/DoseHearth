@@ -130,6 +130,27 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
   const profileName = (id: string) =>
     profiles.find((profile) => profile.id === id)?.display_name ?? "Unknown profile";
 
+  async function endTravelContext(context: TravelContext) {
+    const input = window.prompt(
+      "End this travel context at what local date and time? (YYYY-MM-DDTHH:MM)",
+      new Date().toISOString().slice(0, 16),
+    );
+    if (input === null) return;
+    const parsed = new Date(input);
+    if (Number.isNaN(parsed.getTime())) {
+      setError("Enter a valid date and time to end this travel context.");
+      return;
+    }
+    if (!window.confirm(`End the ${context.timezone} travel context now?`)) return;
+    try {
+      await api.endTravelContext(context.id, { effective_until: parsed.toISOString() });
+      setError(null);
+      await load();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not end that travel context.");
+    }
+  }
+
   return (
     <section className="panel padded admin-subsection">
       <div className="panel-heading">
@@ -162,6 +183,9 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
           {contexts.length === 0 ? <p className="empty-state">No travel contexts recorded.</p> : contexts.map((context) => (
             <article className="context-card" key={context.id}>
               <div><strong>{context.timezone}</strong><small>{profileName(context.profile_id)} · {new Date(context.effective_from).toLocaleString()} → {context.effective_until ? new Date(context.effective_until).toLocaleString() : "until ended"}</small></div>
+              {context.effective_until === null && (
+                <button type="button" onClick={() => void endTravelContext(context)}>End trip</button>
+              )}
             </article>
           ))}
         </div>
