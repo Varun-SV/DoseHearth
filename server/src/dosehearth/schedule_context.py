@@ -15,7 +15,7 @@ from uuid import UUID
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from dosehearth.models import Regimen
+from dosehearth.models import Regimen, TravelContext
 from dosehearth.services import (
     ScheduledDose,
     _events_by_occurrence,
@@ -26,6 +26,52 @@ from dosehearth.services import (
 )
 
 
+def _verified_travel_occurrences(
+    session: Session,
+    regimen: Regimen,
+    window_start: datetime,
+    window_end: datetime,
+):
+    """Project only the parts of a travel-local regimen covered by verified context.
+
+    ``omit_unresolved_travel_local`` is intentionally different from the normal
+    schedule projection. Normal reads fall back to the home timezone outside a
+    persisted travel context; omit mode must instead leave those uncovered gaps
+    out while retaining any segments whose travel timezone has been verified.
+    """
+
+    contexts = list(
+        session.scalars(
+            select(TravelContext)
+            .where(
+                TravelContext.household_id == regimen.household_id,
+                TravelContext.profile_id == regimen.profile_id,
+                TravelContext.effective_from < window_end,
+                or_(
+                    TravelContext.effective_until.is_(None),
+                    TravelContext.effective_until > window_start,
+                ),
+            )
+            .order_by(TravelContext.effective_from)
+        )
+    )
+    by_id = {}
+    for context in contexts:
+        segment_start = max(window_start, context.effective_from)
+        segment_end = min(window_end, context.effective_until or window_end)
+        if segment_start >= segment_end:
+            continue
+        for occurrence in occurrences_for_regimen(
+            session,
+            regimen,
+            segment_start,
+            segment_end,
+            travel_timezone=context.timezone,
+        ):
+            by_id.setdefault(occurrence.occurrence_id, occurrence)
+    return sorted(by_id.values(), key=lambda item: (item.scheduled_at, str(item.rule_id)))
+
+
 def _project_regimens(
     session: Session,
     household_id: UUID,
@@ -34,6 +80,7 @@ def _project_regimens(
     window_end: datetime,
     *,
     travel_timezone: str | None = None,
+    verified_travel_only: bool = False,
     now: datetime | None = None,
 ) -> list[ScheduledDose]:
     if not regimens:
@@ -45,13 +92,22 @@ def _project_regimens(
     scheduled: list[ScheduledDose] = []
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
-        for occurrence in occurrences_for_regimen(
-            session,
-            regimen,
-            window_start,
-            window_end,
-            travel_timezone=travel_timezone,
-        ):
+        if verified_travel_only and regimen.timezone_behavior == "travel_local":
+            occurrences = _verified_travel_occurrences(
+                session,
+                regimen,
+                window_start,
+                window_end,
+            )
+        else:
+            occurrences = occurrences_for_regimen(
+                session,
+                regimen,
+                window_start,
+                window_end,
+                travel_timezone=travel_timezone,
+            )
+        for occurrence in occurrences:
             event = events_by_occurrence.get(occurrence.occurrence_id)
             state = states_by_occurrence.get(occurrence.occurrence_id)
             scheduled.append(
@@ -117,12 +173,12 @@ def build_schedule_omitting_unresolved_travel_local(
     profile_ids: set[UUID] | None = None,
     now: datetime | None = None,
 ) -> list[ScheduledDose]:
-    """Project schedules that do not require missing travel context.
+    """Project schedules while omitting only unresolved travel-local gaps.
 
-    This is used only by read-only surfaces that explicitly opt into a partial
-    Today projection. Fixed ``travel_local`` regimens are omitted because their
-    current wall-clock zone is unknown; home and elapsed schedules remain
-    visible, including schedules belonging to the same profile.
+    Home and elapsed schedules are always projected. A travel-local regimen is
+    included only for intervals covered by a persisted verified travel context;
+    uncovered intervals are omitted rather than silently interpreted in the
+    home timezone.
     """
 
     statement = select(Regimen).where(
@@ -138,16 +194,13 @@ def build_schedule_omitting_unresolved_travel_local(
             return []
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
 
-    regimens = [
-        regimen
-        for regimen in session.scalars(statement)
-        if regimen.timezone_behavior != "travel_local"
-    ]
+    regimens = list(session.scalars(statement))
     return _project_regimens(
         session,
         household_id,
         regimens,
         window_start,
         window_end,
+        verified_travel_only=True,
         now=now,
     )
