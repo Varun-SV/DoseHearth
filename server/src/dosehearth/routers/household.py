@@ -268,3 +268,14 @@ def _get_profile(session: Session, household_id: UUID, profile_id: UUID) -> Prof
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
     return profile
+
+
+def get_medication(session: Session, household_id: UUID, medication_id: UUID) -> Medication:
+    medication = session.scalar(
+        select(Medication).where(
+            Medication.id == medication_id, Medication.household_id == household_id
+        )
+    )
+    if medication is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="medication not found")
+    return medication
