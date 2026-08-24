@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import and_, func, or_, select
@@ -126,6 +127,15 @@ def create_profile(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> Profile:
+    if payload.timezone:
+        try:
+            ZoneInfo(payload.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown IANA timezone {payload.timezone!r}",
+            ) from error
+
     profile = Profile(
         household_id=principal.household_id,
         profile_type=payload.profile_type,
@@ -258,14 +268,3 @@ def _get_profile(session: Session, household_id: UUID, profile_id: UUID) -> Prof
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
     return profile
-
-
-def get_medication(session: Session, household_id: UUID, medication_id: UUID) -> Medication:
-    medication = session.scalar(
-        select(Medication).where(
-            Medication.id == medication_id, Medication.household_id == household_id
-        )
-    )
-    if medication is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="medication not found")
-    return medication
