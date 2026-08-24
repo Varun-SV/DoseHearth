@@ -2,7 +2,7 @@
 
 ## Pre-alpha operating boundary
 
-Only disposable test deployments with synthetic data are supported. Production operation requires the release gates in the [delivery plan](delivery-plan.md), including tenant-isolation tests, encrypted backups, scheduled restore verification, upgrade rollback, accessibility review, and an independent security assessment.
+Only disposable test deployments with synthetic data are supported. The repository now exercises tenant isolation, encrypted backups, disposable restore verification, and installer data-retention lifecycles, but production operation still requires every gate in the [delivery plan](delivery-plan.md), including platform recovery drills, real-device qualification, accessibility review, and an independent security assessment.
 
 ## First-run checklist
 
@@ -26,15 +26,51 @@ These commands control a Docker-free native installation. From the current sourc
 
 ## Data lifecycle
 
-The current source-evaluation PostgreSQL data is stored in the `postgres-data` Docker volume. Caddy state is stored in `caddy-data` and `caddy-config`. Removing containers does not remove those volumes; running `docker compose down --volumes` does. The setup tooling never runs that destructive form.
+The source-evaluation PostgreSQL data is stored in the `postgres-data` Docker volume. Encrypted documents and local backup artifacts use `server-data`; Caddy state uses `caddy-data` and `caddy-config`; an enabled opaque relay uses `relay-data`. Removing containers does not remove those volumes; running `docker compose down --volumes` does. The setup tooling never runs that destructive form.
 
-Native package lifecycle tests use the platform data location (`%ProgramData%\DoseHearth`, `/var/lib/dosehearth`, or `/Library/Application Support/DoseHearth/data`) and assert that uninstall retains it. The complete storage and backup implementation remains a product release gate.
+Native package lifecycle tests use the platform data location (`%ProgramData%\DoseHearth`, `/var/lib/dosehearth`, or `/Library/Application Support/DoseHearth/data`) and assert that uninstall retains it.
 
-Backups are not release-ready yet. Copying a database volume while PostgreSQL is running is not a valid backup strategy. The eventual backup subsystem must create encrypted, restorable snapshots and run scheduled restore tests.
+## Backup and recovery
+
+Managers configure single-household backup scheduling in **Settings → Backup & recovery**. Every
+`.dhbackup` contains a transactionally consistent database snapshot, encrypted document envelopes,
+and the application master key. The whole archive is then encrypted with the separately retained
+recovery passphrase. A backup is not marked successful until DoseHearth decrypts it into a
+disposable database, checks schema/table counts and database integrity, and authenticates every
+document. Optional WebDAV and S3-compatible uploads occur only after that verification.
+
+For a Docker-free SQLite service, the equivalent offline commands are:
+
+```bash
+dosehearth backup create --passphrase-file /protected/recovery-passphrase
+dosehearth backup verify /path/to/DoseHearth-....dhbackup \
+  --passphrase-file /protected/recovery-passphrase
+sudo dosehearth restore /path/to/DoseHearth-....dhbackup \
+  --passphrase-file /protected/recovery-passphrase \
+  --confirm-replace RESTORE
+```
+
+The launcher stops the native service for restore, keeps timestamped recovery copies of the
+previous SQLite database/documents/key, swaps the verified database last, and restarts the service.
+Keep the passphrase outside the DoseHearth host and test a downloaded backup on a disposable host.
+
+PostgreSQL creation uses `pg_dump` under an exported repeatable-read snapshot and verifies the
+archive by restoring it into a disposable database through the separated backup/restore roles.
+The repository does **not yet** provide the destructive operator command that replaces a live
+PostgreSQL installation from that archive; this remains a release gate and is reported as such by
+the capability endpoint. Never copy a running PostgreSQL volume as a backup.
 
 ## Upgrade boundary
 
-The pre-alpha source-evaluation `update` command rebuilds installed source and restarts containers. The native updater is not implemented yet. Neither route currently performs qualified schema migration planning, compatibility checks, automatic snapshots, rollback, or restore verification. Do not use either on irreplaceable data.
+The source-evaluation `update` command rebuilds and restarts containers; native packages are
+upgraded through their operating-system package lifecycle. On server startup, a schema change first
+creates and verifies an encrypted pre-upgrade backup. Startup refuses the migration if no recovery
+passphrase is available. Compose supplies `DOSEHEARTH_BACKUP_PASSPHRASE`; a single-household native
+service can reuse the manager-configured, master-key-encrypted backup passphrase. Very old databases
+that predate backup settings require the environment variable for their first upgrade.
+
+Automatic rollback after a failed migration and a qualified live-PostgreSQL replacement restore
+are still open. Do not use these pre-alpha paths on irreplaceable data.
 
 ## Troubleshooting
 

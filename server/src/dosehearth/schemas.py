@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -370,17 +370,34 @@ class SchedulePlanV2(BaseModel):
 
 class SetupRequest(BaseModel):
     household_name: str = Field(min_length=1, max_length=200)
+    household_slug: str | None = Field(
+        default=None, min_length=3, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*[a-z0-9]$"
+    )
     default_timezone: str = Field(default="UTC", max_length=64)
     manager_login_name: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
     manager_display_name: str = Field(min_length=1, max_length=200)
     manager_password: str = Field(min_length=12, max_length=256)
+    client_kind: Literal["bearer", "web"] = "bearer"
+
+    @field_validator("default_timezone")
+    @classmethod
+    def _setup_timezone_exists(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("default_timezone must be an IANA timezone") from exc
+        return value
 
 
 class LoginRequest(BaseModel):
+    household_slug: str | None = Field(
+        default=None, min_length=3, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*[a-z0-9]$"
+    )
     login_name: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
     # Shown when listing sessions so a person can tell their devices apart.
     client_label: str | None = Field(default=None, max_length=120)
+    client_kind: Literal["bearer", "web"] = "bearer"
 
 
 class SessionResponse(BaseModel):
@@ -389,9 +406,11 @@ class SessionResponse(BaseModel):
     expires_at: datetime
     account_id: UUID
     household_id: UUID
+    household_slug: str
     role: str
     display_name: str
     password_reset_required: bool = False
+    browser_session: bool = False
 
 
 class PrincipalResponse(BaseModel):
@@ -399,6 +418,7 @@ class PrincipalResponse(BaseModel):
     login_name: str
     display_name: str
     household_id: UUID
+    household_slug: str
     role: str
     password_reset_required: bool = False
 
@@ -669,6 +689,7 @@ class RegimenResponse(BaseModel):
     id: UUID
     profile_id: UUID
     medication_id: UUID
+    prescription_version_id: UUID | None = None
     medication_wording: str
     status: str
     schedule: SchedulePlanV2

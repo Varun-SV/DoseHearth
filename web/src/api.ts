@@ -1,9 +1,9 @@
 /**
  * Typed client for the DoseHearth household server.
  *
- * Every call goes through `request`, which attaches the bearer token and turns
- * a non-2xx response into an ApiError carrying the server's own message. The
- * server's detail strings are written for people, so they are shown as-is.
+ * Every call goes through `request`, which sends the HttpOnly browser session
+ * cookie and a synchronizer token for state-changing requests. A non-2xx
+ * response becomes an ApiError carrying the server's own human-readable detail.
  */
 
 const TOKEN_KEY = "dosehearth.session";
@@ -25,9 +25,11 @@ export type Session = {
   expires_at: string;
   account_id: string;
   household_id: string;
+  household_slug: string;
   role: string;
   display_name: string;
   password_reset_required: boolean;
+  browser_session: boolean;
 };
 
 export type Principal = {
@@ -35,6 +37,7 @@ export type Principal = {
   login_name: string;
   display_name: string;
   household_id: string;
+  household_slug: string;
   role: string;
   password_reset_required: boolean;
 };
@@ -59,6 +62,25 @@ export type ProfileAccess = {
   role: Role;
   self_profile_id: string | null;
   granted_profile_ids: string[];
+  grants: ProfileGrant[];
+};
+
+export type ProfileGrant = {
+  id: string;
+  profile_id: string;
+  actions: string[];
+  record_categories: string[];
+  valid_from: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+};
+
+export type ProfileGrantInput = {
+  profile_id: string;
+  actions: string[];
+  record_categories: string[];
+  valid_from?: string | null;
+  expires_at?: string | null;
 };
 
 export type AuthSessionSummary = {
@@ -523,12 +545,207 @@ export type NotificationDelivery = {
   last_error: string | null;
 };
 
+export type CaregiverAlert = {
+  id: string;
+  occurrence_id: string;
+  regimen_id: string;
+  profile_id: string;
+  profile_name: string;
+  medication_wording: string;
+  scheduled_at: string;
+  status: "open" | "acknowledged" | "resolved";
+  reason: string;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type BackupSettings = {
+  enabled: boolean;
+  interval_hours: number;
+  retention_count: number;
+  local_directory: string;
+  passphrase_configured: boolean;
+  webdav_enabled: boolean;
+  webdav_url: string | null;
+  webdav_username: string | null;
+  webdav_password_configured: boolean;
+  s3_enabled: boolean;
+  s3_endpoint: string | null;
+  s3_bucket: string | null;
+  s3_prefix: string;
+  s3_region: string;
+  s3_credentials_configured: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  deployment_supported: boolean;
+};
+
+export type BackupSettingsUpdate = Partial<{
+  enabled: boolean;
+  interval_hours: number;
+  retention_count: number;
+  local_directory: string | null;
+  encryption_passphrase: string;
+  clear_encryption_passphrase: boolean;
+  webdav_enabled: boolean;
+  webdav_url: string | null;
+  webdav_username: string | null;
+  webdav_password: string;
+  clear_webdav_password: boolean;
+  s3_enabled: boolean;
+  s3_endpoint: string | null;
+  s3_bucket: string | null;
+  s3_prefix: string;
+  s3_region: string;
+  s3_access_key: string;
+  s3_secret_key: string;
+  clear_s3_credentials: boolean;
+}>;
+
+export type BackupRun = {
+  id: string;
+  kind: string;
+  status: string;
+  backup_name: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  schema_revision: string | null;
+  destinations: Record<string, string>;
+  restore_verified_at: string | null;
+  error_code: string | null;
+  error_detail: string | null;
+  started_at: string;
+  completed_at: string | null;
+};
+
+export type OperationalAlert = {
+  id: string;
+  category: string;
+  status: "open" | "acknowledged" | "resolved";
+  summary: string;
+  source_type: string | null;
+  source_id: string | null;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DocumentRecord = {
+  id: string;
+  profile_id: string;
+  document_type: string;
+  status: string;
+  original_filename: string;
+  media_type: string;
+  locale: string | null;
+  sha256: string;
+  size_bytes: number;
+  created_at: string;
+};
+
+export type OcrRun = {
+  id: string;
+  document_id: string;
+  engine: string;
+  engine_version: string;
+  model_id: string | null;
+  locale: string | null;
+  status: string;
+  error_code: string | null;
+  error_detail: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+};
+
+export type ExtractedField = {
+  id: string;
+  document_id: string;
+  ocr_run_id: string;
+  field_key: string;
+  raw_text: string;
+  candidate: unknown;
+  page_number: number;
+  bounding_box: Record<string, unknown> | null;
+  confidence: string | null;
+  model_id: string | null;
+  model_version: string | null;
+  warnings: string[];
+  review_status: string;
+  reviewed_value: unknown | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+};
+
+export type PrescriptionVersion = {
+  id: string;
+  profile_id: string;
+  document_id: string;
+  version_number: number;
+  status: string;
+  source_sha256: string;
+  reviewed_fields: Record<string, unknown>;
+  approved_by: string | null;
+  approved_at: string | null;
+  activated_at: string | null;
+  created_at: string;
+};
+
+export type ShareCreated = {
+  id: string;
+  token: string;
+  relative_url: string;
+  expires_at: string;
+  categories: string[];
+};
+
+export type ShareSummary = {
+  id: string;
+  profile_id: string;
+  status: string;
+  categories: string[];
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+  last_accessed_at: string | null;
+};
+
+export type FhirVersion = "R4" | "R5";
+
+export type FhirImport = {
+  id: string;
+  profile_id: string;
+  adapter: string;
+  status: string;
+  proposed_fields: {
+    fhir_version?: string;
+    requests?: Array<Record<string, unknown>>;
+    reviewed?: Record<string, unknown>;
+    warnings?: string[];
+    [key: string]: unknown;
+  };
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+};
+
 export function storedToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  const value = localStorage.getItem(TOKEN_KEY);
+  // Pre-cookie development builds stored a bearer token here. Never reuse or
+  // expose it: clear it and require one fresh browser sign-in.
+  if (value && value !== "cookie") {
+    localStorage.removeItem(TOKEN_KEY);
+    return null;
+  }
+  return value;
 }
 
-export function storeToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
+export function storeToken(_token: string): void {
+  localStorage.setItem(TOKEN_KEY, "cookie");
 }
 
 export function clearToken(): void {
@@ -578,11 +795,21 @@ function nextSequence(): number {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  headers.set("Content-Type", "application/json");
-  const token = storedToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (init.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  headers.set("X-DoseHearth-Client", "web");
+  const method = (init.method ?? "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS", "TRACE"].includes(method)) {
+    const csrf = document.cookie
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("dosehearth_csrf="))
+      ?.slice("dosehearth_csrf=".length);
+    if (csrf) headers.set("X-CSRF-Token", decodeURIComponent(csrf));
+  }
 
-  const response = await fetch(path, { ...init, headers });
+  const response = await fetch(path, { ...init, headers, credentials: "same-origin" });
 
   if (response.status === 204) return undefined as T;
 
@@ -621,22 +848,35 @@ function detailOf(body: unknown): string | null {
 }
 
 export const api = {
-  setupStatus: () => request<{ configured: boolean }>("/api/v1/setup/status"),
+  setupStatus: () =>
+    request<{ configured: boolean; deployment_mode: "single_household" | "multi_household" }>(
+      "/api/v1/setup/status",
+    ),
 
   runSetup: (payload: {
     household_name: string;
+    household_slug?: string | null;
     default_timezone: string;
     manager_login_name: string;
     manager_display_name: string;
     manager_password: string;
-  }) => request<Session>("/api/v1/setup", { method: "POST", body: JSON.stringify(payload) }),
+  }) => request<Session>("/api/v1/setup", {
+    method: "POST",
+    body: JSON.stringify({ ...payload, client_kind: "web" }),
+  }),
 
-  login: (login_name: string, password: string) =>
+  login: (login_name: string, password: string, household_slug?: string | null) =>
     request<Session>("/api/v1/auth/login", {
       method: "POST",
       // The label appears in the session list so a person can tell which
       // device to sign out.
-      body: JSON.stringify({ login_name, password, client_label: describeClient() }),
+      body: JSON.stringify({
+        login_name,
+        password,
+        household_slug: household_slug || null,
+        client_label: describeClient(),
+        client_kind: "web",
+      }),
     }),
 
   changePassword: (current_password: string, new_password: string) =>
@@ -708,10 +948,10 @@ export const api = {
   clearProfileLink: (accountId: string) =>
     request<void>(`/api/v1/members/${accountId}/profile-link`, { method: "DELETE" }),
 
-  grantProfile: (accountId: string, profileId: string) =>
+  grantProfile: (accountId: string, payload: ProfileGrantInput) =>
     request<ProfileAccess>(`/api/v1/members/${accountId}/profile-grants`, {
       method: "POST",
-      body: JSON.stringify({ profile_id: profileId }),
+      body: JSON.stringify(payload),
     }),
 
   revokeProfileGrant: (accountId: string, profileId: string) =>
@@ -893,11 +1133,170 @@ export const api = {
   notificationDeliveries: (limit = 100) =>
     request<NotificationDelivery[]>(`/api/v1/reminders/deliveries?limit=${limit}`),
 
+  caregiverInbox: (includeResolved = false, limit = 100) =>
+    request<CaregiverAlert[]>(
+      `/api/v1/reminders/inbox?include_resolved=${includeResolved ? "true" : "false"}&limit=${limit}`,
+    ),
+
+  acknowledgeCaregiverAlert: (alertId: string) =>
+    request<CaregiverAlert>(`/api/v1/reminders/inbox/${alertId}/acknowledge`, {
+      method: "POST",
+    }),
+
   retryNotificationDelivery: (deliveryId: string) =>
     request<NotificationDelivery>(
       `/api/v1/reminders/deliveries/${deliveryId}/retry`,
       { method: "POST" },
     ),
+
+  backupSettings: () => request<BackupSettings>("/api/v1/backups/settings"),
+
+  saveBackupSettings: (payload: BackupSettingsUpdate) =>
+    request<BackupSettings>("/api/v1/backups/settings", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  runBackup: () =>
+    request<BackupRun>("/api/v1/backups/run", { method: "POST" }),
+
+  backupRuns: () => request<BackupRun[]>("/api/v1/backups/runs"),
+
+  backupDownloadUrl: (runId: string) => `/api/v1/backups/runs/${runId}/download`,
+
+  operationalAlerts: (includeResolved = false) =>
+    request<OperationalAlert[]>(
+      `/api/v1/backups/alerts?include_resolved=${includeResolved ? "true" : "false"}`,
+    ),
+
+  acknowledgeOperationalAlert: (alertId: string) =>
+    request<OperationalAlert>(`/api/v1/backups/alerts/${alertId}/acknowledge`, {
+      method: "POST",
+    }),
+
+  documents: (profileId?: string) =>
+    request<DocumentRecord[]>(
+      `/api/v1/documents${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
+    ),
+
+  uploadDocument: (
+    profileId: string,
+    documentType: string,
+    locale: string | null,
+    file: File,
+  ) => {
+    const query = new URLSearchParams({ profile_id: profileId, document_type: documentType });
+    if (locale) query.set("locale", locale);
+    return request<DocumentRecord>(`/api/v1/documents?${query.toString()}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "application/octet-stream",
+        "X-DoseHearth-Filename": file.name,
+      },
+      body: file,
+    });
+  },
+
+  documentContentUrl: (documentId: string) => `/api/v1/documents/${documentId}/content`,
+
+  extractDocument: (documentId: string, useStructuredModel = true, locale?: string | null) =>
+    request<OcrRun>(`/api/v1/documents/${documentId}/extract`, {
+      method: "POST",
+      body: JSON.stringify({ use_structured_model: useStructuredModel, locale: locale || null }),
+    }),
+
+  documentFields: (documentId: string) =>
+    request<ExtractedField[]>(`/api/v1/documents/${documentId}/fields`),
+
+  addDocumentField: (
+    documentId: string,
+    payload: { field_key: string; raw_text: string; candidate: unknown },
+  ) => request<ExtractedField>(`/api/v1/documents/${documentId}/fields`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }),
+
+  reviewDocumentField: (
+    documentId: string,
+    fieldId: string,
+    decision: "confirmed" | "corrected" | "rejected",
+    reviewedValue?: unknown,
+  ) => request<ExtractedField>(`/api/v1/documents/${documentId}/fields/${fieldId}/review`, {
+    method: "POST",
+    body: JSON.stringify({
+      decision,
+      ...(decision === "corrected" ? { reviewed_value: reviewedValue } : {}),
+    }),
+  }),
+
+  createPrescriptionDraft: (documentId: string) =>
+    request<PrescriptionVersion>(`/api/v1/documents/${documentId}/prescription-draft`, {
+      method: "POST",
+    }),
+
+  prescriptions: (profileId?: string) =>
+    request<PrescriptionVersion[]>(
+      `/api/v1/prescriptions${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
+    ),
+
+  approvePrescription: (prescriptionId: string) =>
+    request<PrescriptionVersion>(`/api/v1/prescriptions/${prescriptionId}/approve`, {
+      method: "POST",
+    }),
+
+  activatePrescription: (prescriptionId: string, regimen: RegimenCreatePayload) =>
+    request<Regimen>(`/api/v1/prescriptions/${prescriptionId}/activate`, {
+      method: "POST",
+      body: JSON.stringify({ regimen }),
+    }),
+
+  emergencyCard: (profileId: string) =>
+    request<Record<string, unknown>>(`/api/v1/emergency-card/${profileId}`),
+
+  shares: () => request<ShareSummary[]>("/api/v1/shares"),
+
+  createShare: (payload: {
+    profile_id: string;
+    categories: string[];
+    expires_in_hours: number;
+  }) => request<ShareCreated>("/api/v1/shares", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }),
+
+  revokeShare: (shareId: string) =>
+    request<void>(`/api/v1/shares/${shareId}`, { method: "DELETE" }),
+
+  fhirExportUrl: (version: FhirVersion, profileId: string, includeDoseHistory = true) =>
+    `/api/v1/interoperability/fhir/${version}/profiles/${profileId}/export?include_dose_history=${includeDoseHistory ? "true" : "false"}`,
+
+  importFhir: (version: FhirVersion, profileId: string, bundle: Record<string, unknown>) =>
+    request<FhirImport>(`/api/v1/interoperability/fhir/${version}/profiles/${profileId}/imports`, {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    }),
+
+  fhirImports: () => request<FhirImport[]>("/api/v1/interoperability/fhir/imports"),
+
+  reviewFhirImport: (importId: string, payload: {
+    request_index: number;
+    medication_exact_wording: string;
+    instructions_as_written?: string | null;
+    dose_quantity?: string | null;
+    dose_unit?: string | null;
+  }) => request<FhirImport>(`/api/v1/interoperability/fhir/imports/${importId}/review`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }),
+
+  activateFhirImport: (importId: string, regimen: RegimenCreatePayload) =>
+    request<Regimen>(`/api/v1/interoperability/fhir/imports/${importId}/activate`, {
+      method: "POST",
+      body: JSON.stringify({ regimen }),
+    }),
+
+  rejectFhirImport: (importId: string) =>
+    request<void>(`/api/v1/interoperability/fhir/imports/${importId}`, { method: "DELETE" }),
 
   aiSettings: () => request<AiSettings>("/api/v1/settings/ai"),
 

@@ -87,6 +87,25 @@ case "$command_name" in
         ;;
     esac
     ;;
+  backup)
+    require_runtime
+    exec "$server" backup "$@" --data-dir "$data_dir"
+    ;;
+  restore)
+    require_runtime
+    service stop
+    if "$server" restore "$@" --data-dir "$data_dir"; then
+      service start
+    else
+      result=$?
+      service start || true
+      exit "$result"
+    fi
+    ;;
+  tenant)
+    require_runtime
+    exec "$server" tenant "$@"
+    ;;
   start|stop|restart|status|logs)
     service "$command_name"
     ;;
@@ -111,8 +130,10 @@ case "$command_name" in
     ;;
   help|-h|--help)
     printf '%s\n' \
-      'Usage: dosehearth {doctor|serve|network|start|stop|restart|status|logs|open|version}' \
+      'Usage: dosehearth {doctor|serve|network|backup|restore|tenant|start|stop|restart|status|logs|open|version}' \
       'Network: dosehearth network {show|url|set} [options]' \
+      'Backups: dosehearth backup {create|verify} [options]; dosehearth restore FILE --confirm-replace RESTORE' \
+      'Tenants: dosehearth tenant create [options] (multi-household PostgreSQL operators only)' \
       'The native installer includes its runtime; Docker is not required.'
     ;;
   *)

@@ -7,6 +7,7 @@ abstract interface class DoseHearthAuthApi {
   Future<AuthSession> login({
     required String loginName,
     required String password,
+    String? householdSlug,
   });
 
   Future<PrincipalSnapshot> me(String accessToken);
@@ -84,6 +85,7 @@ class IoDoseHearthAuthApi implements DoseHearthAuthApi {
   Future<AuthSession> login({
     required String loginName,
     required String password,
+    String? householdSlug,
   }) async {
     final Map<String, Object?> body = await _requestJson(
       method: 'POST',
@@ -91,6 +93,8 @@ class IoDoseHearthAuthApi implements DoseHearthAuthApi {
       body: <String, Object?>{
         'login_name': loginName,
         'password': password,
+        if (householdSlug != null && householdSlug.trim().isNotEmpty)
+          'household_slug': householdSlug.trim().toLowerCase(),
         'client_label': 'DoseHearth mobile',
       },
     );

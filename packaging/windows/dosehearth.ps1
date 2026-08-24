@@ -107,6 +107,17 @@ function New-RandomHex {
     return -join ($Bytes | ForEach-Object { $_.ToString("x2") })
 }
 
+function New-RandomBase64 {
+    $Bytes = New-Object byte[] 32
+    $Generator = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $Generator.GetBytes($Bytes)
+    } finally {
+        $Generator.Dispose()
+    }
+    return [Convert]::ToBase64String($Bytes).Replace('+', '-').Replace('/', '_')
+}
+
 function Initialize-Environment {
     $EnvironmentPath = Join-Path $HomePath ".env"
     if (Test-Path $EnvironmentPath) {
@@ -116,14 +127,28 @@ function Initialize-Environment {
     if (-not (Test-Path $Template)) {
         Fail ".env.example is missing from $HomePath"
     }
-    $Password = New-RandomHex
+    $AdminPassword = New-RandomHex
+    $RuntimePassword = New-RandomHex
+    $MigrationPassword = New-RandomHex
+    $BackupDatabasePassword = New-RandomHex
+    $RestorePassword = New-RandomHex
+    $MasterKey = New-RandomBase64
+    $BackupPassphrase = New-RandomHex
+    $RelayMasterKey = New-RandomBase64
+    $RelayClientToken = New-RandomHex
     $Content = Get-Content -LiteralPath $Template -Raw
     $Content = $Content -replace '(?m)^DOSEHEARTH_ENV=.*$', 'DOSEHEARTH_ENV=production'
-    $Content = $Content -replace '(?m)^DOSEHEARTH_POSTGRES_PASSWORD=.*$', "DOSEHEARTH_POSTGRES_PASSWORD=$Password"
-    $DatabaseUrl = "DOSEHEARTH_DATABASE_URL=postgresql+psycopg://dosehearth:$Password@postgres:5432/dosehearth"
-    $Content = $Content -replace '(?m)^DOSEHEARTH_DATABASE_URL=.*$', $DatabaseUrl
+    $Content = $Content -replace '(?m)^DOSEHEARTH_POSTGRES_ADMIN_PASSWORD=.*$', "DOSEHEARTH_POSTGRES_ADMIN_PASSWORD=$AdminPassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=.*$', "DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=$RuntimePassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_MIGRATION_DATABASE_PASSWORD=.*$', "DOSEHEARTH_MIGRATION_DATABASE_PASSWORD=$MigrationPassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_BACKUP_DATABASE_PASSWORD=.*$', "DOSEHEARTH_BACKUP_DATABASE_PASSWORD=$BackupDatabasePassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RESTORE_DATABASE_PASSWORD=.*$', "DOSEHEARTH_RESTORE_DATABASE_PASSWORD=$RestorePassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_MASTER_KEY=.*$', "DOSEHEARTH_MASTER_KEY=$MasterKey"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_BACKUP_PASSPHRASE=.*$', "DOSEHEARTH_BACKUP_PASSPHRASE=$BackupPassphrase"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RELAY_MASTER_KEY=.*$', "DOSEHEARTH_RELAY_MASTER_KEY=$RelayMasterKey"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RELAY_CLIENT_TOKENS=.*$', "DOSEHEARTH_RELAY_CLIENT_TOKENS=$RelayClientToken"
     [IO.File]::WriteAllText($EnvironmentPath, $Content, [Text.UTF8Encoding]::new($false))
-    Write-Host "Created $EnvironmentPath with a random database password."
+    Write-Host "Created $EnvironmentPath with independent random database credentials and recovery secrets."
 }
 
 function Invoke-Doctor {

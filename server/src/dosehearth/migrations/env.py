@@ -10,7 +10,7 @@ from __future__ import annotations
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from dosehearth import models  # noqa: F401  (registers every mapper)
+from dosehearth import access_models, models  # noqa: F401  (registers every mapper)
 from dosehearth.db import Base, database_url
 
 config = context.config

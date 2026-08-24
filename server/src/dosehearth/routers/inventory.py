@@ -78,10 +78,18 @@ def list_lots(
 ) -> list[StockLotResponse]:
     statement = select(StockLot).where(StockLot.household_id == principal.household_id)
     if medication_id is not None:
-        require_medication_access(session, principal, medication_id)
+        require_medication_access(
+            session,
+            principal,
+            medication_id,
+            action="view_inventory",
+            category="inventory",
+        )
         statement = statement.where(StockLot.medication_id == medication_id)
     else:
-        scope = accessible_medication_ids(session, principal)
+        scope = accessible_medication_ids(
+            session, principal, action="view_inventory", category="inventory"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -95,7 +103,13 @@ def create_lot(
     principal: RequireMember,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
-    medication = require_medication_access(session, principal, payload.medication_id)
+    medication = require_medication_access(
+        session,
+        principal,
+        payload.medication_id,
+        action="manage_inventory",
+        category="inventory",
+    )
     try:
         conversion_graph(medication).factor(
             payload.canonical_unit,
@@ -164,7 +178,13 @@ def adjust_lot(
     )
     if lot is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stock lot not found")
-    require_medication_access(session, principal, lot.medication_id)
+    require_medication_access(
+        session,
+        principal,
+        lot.medication_id,
+        action="manage_inventory",
+        category="inventory",
+    )
 
     previous_quantity = lot.quantity
     new_quantity = previous_quantity + payload.quantity_delta
@@ -215,7 +235,7 @@ def adjust_lot(
 
 @router.get("/transactions", response_model=list[InventoryTransactionResponse])
 def list_transactions(
-    principal: RequireMember,
+    principal: CurrentPrincipal,
     medication_id: UUID | None = None,
     stock_lot_id: UUID | None = None,
     limit: int = Query(default=100, ge=1, le=500),
@@ -238,13 +258,27 @@ def list_transactions(
         )
         if lot is None:
             raise HTTPException(status_code=404, detail="stock lot not found")
-        require_medication_access(session, principal, lot.medication_id)
+        require_medication_access(
+            session,
+            principal,
+            lot.medication_id,
+            action="view_inventory",
+            category="inventory",
+        )
         statement = statement.where(InventoryTransaction.stock_lot_id == stock_lot_id)
     elif medication_id is not None:
-        require_medication_access(session, principal, medication_id)
+        require_medication_access(
+            session,
+            principal,
+            medication_id,
+            action="view_inventory",
+            category="inventory",
+        )
         statement = statement.where(StockLot.medication_id == medication_id)
     else:
-        scope = accessible_medication_ids(session, principal)
+        scope = accessible_medication_ids(
+            session, principal, action="view_inventory", category="inventory"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -271,7 +305,13 @@ def forecast(
     estimated, so the number always traces back to their own data.
     """
 
-    medication = require_medication_access(session, principal, medication_id)
+    medication = require_medication_access(
+        session,
+        principal,
+        medication_id,
+        action="view_inventory",
+        category="inventory",
+    )
     try:
         result = forecast_medication(
             session,

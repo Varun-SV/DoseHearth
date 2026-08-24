@@ -1,0 +1,839 @@
+"""Encrypted document capture, local extraction, and mandatory human review."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal
+from urllib.parse import quote
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+)
+from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
+from dosehearth.db import get_db
+from dosehearth.document_extraction import (
+    ExtractionError,
+    run_local_ocr,
+    structured_field_proposals,
+)
+from dosehearth.document_store import (
+    DocumentStorageError,
+    delete_document,
+    maximum_document_bytes,
+    read_document,
+    store_document,
+    validate_upload,
+)
+from dosehearth.models import (
+    AiSettings,
+    Document,
+    ExtractedField,
+    Medication,
+    OcrRun,
+    PrescriptionVersion,
+)
+from dosehearth.routers.regimens import create_regimen_record
+from dosehearth.schemas import RegimenCreate, RegimenResponse
+from dosehearth.services import record_audit
+
+router = APIRouter(prefix="/api/v1", tags=["documents"])
+
+DocumentType = Literal[
+    "prescription",
+    "packaging_label",
+    "discharge_instruction",
+    "lab_report",
+    "general_record",
+    "other",
+]
+ReviewStatus = Literal["confirmed", "corrected", "rejected"]
+REQUIRED_PRESCRIPTION_FIELDS = frozenset(
+    {"subject", "medication_exact_wording", "dose_quantity", "dose_unit", "schedule"}
+)
+
+
+class DocumentResponse(BaseModel):
+    id: UUID
+    profile_id: UUID
+    document_type: str
+    status: str
+    original_filename: str
+    media_type: str
+    locale: str | None
+    sha256: str
+    size_bytes: int
+    created_at: datetime
+
+
+class OcrRunResponse(BaseModel):
+    id: UUID
+    document_id: UUID
+    engine: str
+    engine_version: str
+    model_id: str | None
+    locale: str | None
+    status: str
+    error_code: str | None
+    error_detail: str | None
+    started_at: datetime | None
+    completed_at: datetime | None
+
+
+class ExtractedFieldResponse(BaseModel):
+    id: UUID
+    document_id: UUID
+    ocr_run_id: UUID
+    field_key: str
+    raw_text: str
+    candidate: Any
+    page_number: int
+    bounding_box: dict[str, Any] | None
+    confidence: Decimal | None
+    model_id: str | None
+    model_version: str | None
+    warnings: list[str]
+    review_status: str
+    reviewed_value: Any | None
+    reviewed_by: UUID | None
+    reviewed_at: datetime | None
+
+
+class ManualFieldCreate(BaseModel):
+    field_key: str = Field(min_length=1, max_length=120)
+    raw_text: str = Field(min_length=1, max_length=20_000)
+    candidate: Any
+    page_number: int = Field(default=1, ge=1, le=10_000)
+    bounding_box: dict[str, Any] | None = None
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+
+
+class FieldReview(BaseModel):
+    decision: ReviewStatus
+    reviewed_value: Any | None = None
+
+
+class ExtractionRequest(BaseModel):
+    use_structured_model: bool = True
+    locale: str | None = Field(default=None, max_length=32)
+
+
+class PrescriptionVersionResponse(BaseModel):
+    id: UUID
+    profile_id: UUID
+    document_id: UUID
+    version_number: int
+    status: str
+    source_sha256: str
+    reviewed_fields: dict[str, Any]
+    approved_by: UUID | None
+    approved_at: datetime | None
+    activated_at: datetime | None
+    created_at: datetime
+
+
+class PrescriptionActivation(BaseModel):
+    regimen: RegimenCreate
+
+
+def _document_response(item: Document) -> DocumentResponse:
+    return DocumentResponse.model_validate(item, from_attributes=True)
+
+
+def _run_response(item: OcrRun) -> OcrRunResponse:
+    return OcrRunResponse.model_validate(item, from_attributes=True)
+
+
+def _field_response(item: ExtractedField) -> ExtractedFieldResponse:
+    return ExtractedFieldResponse.model_validate(item, from_attributes=True)
+
+
+def _prescription_response(item: PrescriptionVersion) -> PrescriptionVersionResponse:
+    return PrescriptionVersionResponse.model_validate(item, from_attributes=True)
+
+
+def _get_document(
+    session: Session,
+    principal: CurrentPrincipal,
+    document_id: UUID,
+) -> Document:
+    item = session.scalar(
+        select(Document).where(
+            Document.id == document_id,
+            Document.household_id == principal.household_id,
+        )
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="document not found")
+    require_profile_capability(
+        session,
+        principal,
+        item.profile_id,
+        action="view_documents",
+        category="documents",
+    )
+    return item
+
+
+@router.get("/documents", response_model=list[DocumentResponse])
+def list_documents(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    session: Session = Depends(get_db),
+) -> list[DocumentResponse]:
+    statement = select(Document).where(Document.household_id == principal.household_id)
+    if profile_id is not None:
+        require_profile_capability(
+            session,
+            principal,
+            profile_id,
+            action="view_documents",
+            category="documents",
+        )
+        statement = statement.where(Document.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_documents", category="documents"
+        )
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(Document.profile_id.in_(scope))
+    return [
+        _document_response(item)
+        for item in session.scalars(statement.order_by(Document.created_at.desc()))
+    ]
+
+
+@router.post(
+    "/documents",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_document(
+    request: Request,
+    principal: CurrentPrincipal,
+    profile_id: UUID = Query(...),
+    document_type: DocumentType = Query(...),
+    locale: str | None = Query(default=None, max_length=32),
+    session: Session = Depends(get_db),
+) -> DocumentResponse:
+    require_profile_capability(
+        session,
+        principal,
+        profile_id,
+        action="upload_documents",
+        category="documents",
+    )
+    media_type = request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    filename = request.headers.get("X-DoseHearth-Filename", "document").strip()
+    filename = filename.replace("\x00", "").replace("/", "_").replace("\\", "_")[:255]
+    if not filename:
+        filename = "document"
+    maximum_bytes = maximum_document_bytes()
+    declared_length = request.headers.get("Content-Length", "").strip()
+    if declared_length:
+        try:
+            parsed_length = int(declared_length)
+            if parsed_length < 0:
+                raise ValueError
+            if parsed_length > maximum_bytes:
+                raise HTTPException(status_code=413, detail="document exceeds the upload limit")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid Content-Length header") from exc
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > maximum_bytes:
+            raise HTTPException(status_code=413, detail="document exceeds the upload limit")
+        chunks.extend(chunk)
+    data = bytes(chunks)
+    try:
+        validate_upload(data, media_type)
+    except DocumentStorageError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    digest = hashlib.sha256(data).hexdigest()
+    existing = session.scalar(
+        select(Document.id).where(
+            Document.household_id == principal.household_id,
+            Document.sha256 == digest,
+        )
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="this exact document is already stored")
+
+    document_id = uuid4()
+    relative_key = ""
+    try:
+        relative_key = store_document(principal.household_id, document_id, data, digest=digest)
+        item = Document(
+            id=document_id,
+            household_id=principal.household_id,
+            profile_id=profile_id,
+            document_type=document_type,
+            original_filename=filename,
+            media_type=media_type,
+            locale=locale,
+            sha256=digest,
+            storage_key=relative_key,
+            size_bytes=len(data),
+            created_by=principal.account_id,
+        )
+        session.add(item)
+        session.flush()
+    except IntegrityError as exc:
+        if relative_key:
+            delete_document(relative_key)
+        raise HTTPException(
+            status_code=409, detail="this exact document is already stored"
+        ) from exc
+    except Exception:
+        if relative_key:
+            delete_document(relative_key)
+        raise
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "document.uploaded",
+        "document",
+        item.id,
+        {
+            "profile_id": str(profile_id),
+            "document_type": document_type,
+            "media_type": media_type,
+            "sha256": digest,
+            "size_bytes": len(data),
+        },
+    )
+    return _document_response(item)
+
+
+@router.get("/documents/{document_id}/content")
+def download_document(
+    document_id: UUID,
+    principal: CurrentPrincipal,
+    session: Session = Depends(get_db),
+) -> Response:
+    item = _get_document(session, principal, document_id)
+    try:
+        data = read_document(
+            principal.household_id,
+            item.id,
+            digest=item.sha256,
+            relative_key=item.storage_key,
+        )
+    except DocumentStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    encoded = quote(item.original_filename, safe="")
+    return Response(
+        content=data,
+        media_type=item.media_type,
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{encoded}",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "private, no-store",
+            "Content-Digest": (
+                "sha-256=:"
+                + base64.b64encode(bytes.fromhex(item.sha256)).decode("ascii")
+                + ":"
+            ),
+        },
+    )
+
+
+@router.post("/documents/{document_id}/extract", response_model=OcrRunResponse)
+def extract_document(
+    document_id: UUID,
+    payload: ExtractionRequest,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> OcrRunResponse:
+    item = _get_document(session, principal, document_id)
+    now = datetime.now(UTC)
+    run = OcrRun(
+        household_id=principal.household_id,
+        document_id=item.id,
+        engine="local_pending",
+        engine_version="pending",
+        locale=payload.locale or item.locale,
+        status="running",
+        started_at=now,
+    )
+    session.add(run)
+    item.status = "processing"
+    session.flush()
+    try:
+        data = read_document(
+            principal.household_id,
+            item.id,
+            digest=item.sha256,
+            relative_key=item.storage_key,
+        )
+        ocr = run_local_ocr(data, item.media_type, run.locale)
+        run.engine = ocr.engine
+        run.engine_version = ocr.engine_version
+        run.raw_text = ocr.text
+        run.provenance = {
+            "source_sha256": item.sha256,
+            "regions": [
+                {
+                    "page_number": region.page_number,
+                    "text": region.text,
+                    "bounding_box": region.bounding_box,
+                    "confidence": region.confidence,
+                }
+                for region in ocr.regions
+            ],
+        }
+        proposals: list[dict[str, Any]] = []
+        settings = session.get(AiSettings, principal.household_id)
+        model_id = None
+        if payload.use_structured_model and settings and settings.base_url:
+            model_id = settings.text_model or settings.vision_model
+            if model_id:
+                proposals = structured_field_proposals(
+                    base_url=settings.base_url,
+                    api_key=settings.api_key,
+                    model_id=model_id,
+                    source_text=ocr.text,
+                    timeout_seconds=settings.request_timeout_seconds,
+                )
+        run.model_id = model_id
+        if not proposals:
+            proposals = [
+                {
+                    "field_key": "document_text",
+                    "raw_text": ocr.text[:20_000] or "No text detected",
+                    "candidate": ocr.text[:200_000],
+                    "page_number": 1,
+                    "confidence": None,
+                    "warnings": [
+                        "No structured local model was used; create and review "
+                        "required fields manually."
+                    ],
+                }
+            ]
+        for proposal in proposals:
+            confidence = _confidence(proposal.get("confidence"))
+            session.add(
+                ExtractedField(
+                    household_id=principal.household_id,
+                    document_id=item.id,
+                    ocr_run_id=run.id,
+                    field_key=proposal["field_key"],
+                    raw_text=proposal["raw_text"],
+                    candidate=proposal.get("candidate"),
+                    page_number=proposal.get("page_number", 1),
+                    bounding_box=proposal.get("bounding_box"),
+                    confidence=confidence,
+                    model_id=model_id,
+                    model_version=None,
+                    warnings=proposal.get("warnings", []),
+                )
+            )
+        run.status = "succeeded"
+        run.completed_at = datetime.now(UTC)
+        item.status = "needs_review"
+    except (DocumentStorageError, ExtractionError) as exc:
+        run.status = "failed"
+        run.error_code = getattr(exc, "code", "storage_error")
+        run.error_detail = str(exc)[:1000]
+        run.completed_at = datetime.now(UTC)
+        item.status = "failed"
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "document.extraction_completed",
+        "document",
+        item.id,
+        {
+            "ocr_run_id": str(run.id),
+            "status": run.status,
+            "engine": run.engine,
+            "model_id": run.model_id,
+            "error_code": run.error_code,
+        },
+    )
+    return _run_response(run)
+
+
+def _confidence(value: Any) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        candidate = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return candidate if Decimal(0) <= candidate <= Decimal(1) else None
+
+
+@router.get("/documents/{document_id}/fields", response_model=list[ExtractedFieldResponse])
+def list_document_fields(
+    document_id: UUID,
+    principal: CurrentPrincipal,
+    session: Session = Depends(get_db),
+) -> list[ExtractedFieldResponse]:
+    item = _get_document(session, principal, document_id)
+    fields = session.scalars(
+        select(ExtractedField)
+        .where(
+            ExtractedField.household_id == principal.household_id,
+            ExtractedField.document_id == item.id,
+        )
+        .order_by(ExtractedField.created_at, ExtractedField.id)
+    )
+    return [_field_response(field) for field in fields]
+
+
+@router.post(
+    "/documents/{document_id}/fields",
+    response_model=ExtractedFieldResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_manual_field(
+    document_id: UUID,
+    payload: ManualFieldCreate,
+    principal: RequireCaregiver,
+    session: Session = Depends(get_db),
+) -> ExtractedFieldResponse:
+    item = _get_document(session, principal, document_id)
+    require_profile_capability(
+        session,
+        principal,
+        item.profile_id,
+        action="upload_documents",
+        category="documents",
+    )
+    run = session.scalar(
+        select(OcrRun)
+        .where(
+            OcrRun.household_id == principal.household_id,
+            OcrRun.document_id == item.id,
+        )
+        .order_by(OcrRun.created_at.desc())
+    )
+    if run is None:
+        run = OcrRun(
+            household_id=principal.household_id,
+            document_id=item.id,
+            engine="manual",
+            engine_version="1",
+            locale=item.locale,
+            status="succeeded",
+            started_at=datetime.now(UTC),
+            completed_at=datetime.now(UTC),
+            provenance={"source_sha256": item.sha256},
+        )
+        session.add(run)
+        session.flush()
+    field = ExtractedField(
+        household_id=principal.household_id,
+        document_id=item.id,
+        ocr_run_id=run.id,
+        field_key=payload.field_key.strip(),
+        raw_text=payload.raw_text,
+        candidate=payload.candidate,
+        page_number=payload.page_number,
+        bounding_box=payload.bounding_box,
+        confidence=None,
+        model_id=None,
+        model_version=None,
+        warnings=[item[:500] for item in payload.warnings],
+    )
+    session.add(field)
+    item.status = "needs_review"
+    session.flush()
+    return _field_response(field)
+
+
+@router.post(
+    "/documents/{document_id}/fields/{field_id}/review", response_model=ExtractedFieldResponse
+)
+def review_field(
+    document_id: UUID,
+    field_id: UUID,
+    payload: FieldReview,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> ExtractedFieldResponse:
+    item = _get_document(session, principal, document_id)
+    field = session.scalar(
+        select(ExtractedField).where(
+            ExtractedField.id == field_id,
+            ExtractedField.household_id == principal.household_id,
+            ExtractedField.document_id == item.id,
+        )
+    )
+    if field is None:
+        raise HTTPException(status_code=404, detail="extracted field not found")
+    if payload.decision == "corrected" and payload.reviewed_value is None:
+        raise HTTPException(status_code=422, detail="a corrected field requires a reviewed value")
+    field.review_status = payload.decision
+    field.reviewed_value = (
+        payload.reviewed_value
+        if payload.decision == "corrected"
+        else field.candidate
+        if payload.decision == "confirmed"
+        else None
+    )
+    field.reviewed_by = principal.account_id
+    field.reviewed_at = datetime.now(UTC)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "document.field_reviewed",
+        "extracted_field",
+        field.id,
+        {"document_id": str(item.id), "field_key": field.field_key, "decision": payload.decision},
+    )
+    return _field_response(field)
+
+
+def _reviewed_field_projection(session: Session, document: Document) -> dict[str, Any]:
+    rows = list(
+        session.scalars(
+            select(ExtractedField)
+            .where(
+                ExtractedField.household_id == document.household_id,
+                ExtractedField.document_id == document.id,
+                ExtractedField.review_status.in_(("confirmed", "corrected")),
+            )
+            .order_by(ExtractedField.reviewed_at, ExtractedField.created_at)
+        )
+    )
+    projection: dict[str, Any] = {}
+    for field in rows:
+        projection[field.field_key] = field.reviewed_value
+    return projection
+
+
+@router.post(
+    "/documents/{document_id}/prescription-draft",
+    response_model=PrescriptionVersionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_prescription_draft(
+    document_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> PrescriptionVersionResponse:
+    document = _get_document(session, principal, document_id)
+    if document.document_type != "prescription":
+        raise HTTPException(
+            status_code=422, detail="only a prescription document can create this draft"
+        )
+    projection = _reviewed_field_projection(session, document)
+    missing = sorted(REQUIRED_PRESCRIPTION_FIELDS - projection.keys())
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "review every required prescription field before creating a version",
+                "missing_fields": missing,
+            },
+        )
+    next_version = (
+        session.scalar(
+            select(func.max(PrescriptionVersion.version_number)).where(
+                PrescriptionVersion.household_id == principal.household_id,
+                PrescriptionVersion.profile_id == document.profile_id,
+            )
+        )
+        or 0
+    ) + 1
+    version = PrescriptionVersion(
+        household_id=principal.household_id,
+        profile_id=document.profile_id,
+        document_id=document.id,
+        version_number=next_version,
+        status="draft",
+        source_sha256=document.sha256,
+        reviewed_fields=projection,
+    )
+    session.add(version)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "prescription.draft_created",
+        "prescription_version",
+        version.id,
+        {"document_id": str(document.id), "version_number": next_version},
+    )
+    return _prescription_response(version)
+
+
+def _get_prescription(
+    session: Session, household_id: UUID, prescription_id: UUID
+) -> PrescriptionVersion:
+    version = session.scalar(
+        select(PrescriptionVersion).where(
+            PrescriptionVersion.id == prescription_id,
+            PrescriptionVersion.household_id == household_id,
+        )
+    )
+    if version is None:
+        raise HTTPException(status_code=404, detail="prescription version not found")
+    return version
+
+
+@router.get("/prescriptions", response_model=list[PrescriptionVersionResponse])
+def list_prescriptions(
+    principal: CurrentPrincipal,
+    profile_id: UUID | None = None,
+    session: Session = Depends(get_db),
+) -> list[PrescriptionVersionResponse]:
+    statement = select(PrescriptionVersion).where(
+        PrescriptionVersion.household_id == principal.household_id
+    )
+    if profile_id is not None:
+        require_profile_capability(
+            session,
+            principal,
+            profile_id,
+            action="view_documents",
+            category="documents",
+        )
+        statement = statement.where(PrescriptionVersion.profile_id == profile_id)
+    else:
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_documents", category="documents"
+        )
+        if scope is not None:
+            if not scope:
+                return []
+            statement = statement.where(PrescriptionVersion.profile_id.in_(scope))
+    return [
+        _prescription_response(item)
+        for item in session.scalars(statement.order_by(PrescriptionVersion.created_at.desc()))
+    ]
+
+
+@router.post("/prescriptions/{prescription_id}/approve", response_model=PrescriptionVersionResponse)
+def approve_prescription(
+    prescription_id: UUID,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> PrescriptionVersionResponse:
+    version = _get_prescription(session, principal.household_id, prescription_id)
+    if version.status != "draft":
+        raise HTTPException(status_code=409, detail="only a draft prescription can be approved")
+    document = session.get(Document, version.document_id)
+    assert document is not None
+    if document.sha256 != version.source_sha256:
+        raise HTTPException(status_code=409, detail="prescription source integrity check failed")
+    version.status = "approved"
+    version.approved_by = principal.account_id
+    version.approved_at = datetime.now(UTC)
+    document.status = "reviewed"
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "prescription.approved",
+        "prescription_version",
+        version.id,
+        {"document_id": str(document.id)},
+    )
+    return _prescription_response(version)
+
+
+@router.post(
+    "/prescriptions/{prescription_id}/activate",
+    response_model=RegimenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def activate_prescription(
+    prescription_id: UUID,
+    payload: PrescriptionActivation,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> RegimenResponse:
+    version = _get_prescription(session, principal.household_id, prescription_id)
+    if version.status != "approved":
+        raise HTTPException(
+            status_code=409,
+            detail="a prescription must be explicitly approved before activation",
+        )
+    if payload.regimen.profile_id != version.profile_id:
+        raise HTTPException(
+            status_code=422, detail="regimen profile does not match the prescription"
+        )
+    medication = session.scalar(
+        select(Medication).where(
+            Medication.id == payload.regimen.medication_id,
+            Medication.household_id == principal.household_id,
+        )
+    )
+    if medication is None:
+        raise HTTPException(status_code=404, detail="medication not found")
+    approved_wording = version.reviewed_fields.get("medication_exact_wording")
+    if (
+        not isinstance(approved_wording, str)
+        or medication.exact_wording.strip() != approved_wording.strip()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="selected medication wording does not match the approved source wording",
+        )
+    assert payload.regimen.schedule is not None
+    approved_quantity = version.reviewed_fields.get("dose_quantity")
+    approved_unit = version.reviewed_fields.get("dose_unit")
+    prescribed_variant = payload.regimen.schedule.dose_variants[0]
+    try:
+        approved_decimal = Decimal(str(approved_quantity))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409, detail="approved prescription dose quantity is invalid"
+        ) from exc
+    if approved_decimal != prescribed_variant.prescribed_quantity or (
+        not isinstance(approved_unit, str)
+        or approved_unit.strip() != prescribed_variant.prescribed_unit.strip()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="regimen prescribed dose does not match the approved prescription",
+        )
+    approved_instructions = version.reviewed_fields.get("instructions_as_written")
+    if isinstance(approved_instructions, str) and (
+        payload.regimen.instructions_as_written or ""
+    ).strip() != approved_instructions.strip():
+        raise HTTPException(
+            status_code=409,
+            detail="regimen instructions do not match the approved prescription",
+        )
+    response = create_regimen_record(
+        payload.regimen,
+        principal,
+        session,
+        prescription_version_id=version.id,
+    )
+    version.status = "activated"
+    version.activated_at = datetime.now(UTC)
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "prescription.activated",
+        "prescription_version",
+        version.id,
+        {"regimen_id": str(response.id)},
+    )
+    return response

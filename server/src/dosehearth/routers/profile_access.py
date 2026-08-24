@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from dosehearth.access import PROFILE_GRANT_ACTIONS, PROFILE_RECORD_CATEGORIES
 from dosehearth.access_models import AccountProfileLink, ProfileAccessGrant
 from dosehearth.auth import RequireManager
 from dosehearth.db import get_db
@@ -24,6 +26,32 @@ class ProfileLinkRequest(BaseModel):
 
 class ProfileGrantRequest(BaseModel):
     profile_id: UUID
+    actions: list[str] | None = None
+    record_categories: list[str] | None = None
+    valid_from: AwareDatetime | None = None
+    expires_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _valid_grant(self) -> ProfileGrantRequest:
+        unknown_actions = set(self.actions or ()) - PROFILE_GRANT_ACTIONS
+        unknown_categories = set(self.record_categories or ()) - PROFILE_RECORD_CATEGORIES
+        if unknown_actions:
+            raise ValueError(f"unknown grant actions: {', '.join(sorted(unknown_actions))}")
+        if unknown_categories:
+            raise ValueError(f"unknown record categories: {', '.join(sorted(unknown_categories))}")
+        if self.valid_from and self.expires_at and self.expires_at <= self.valid_from:
+            raise ValueError("expires_at must be after valid_from")
+        return self
+
+
+class ProfileGrantResponse(BaseModel):
+    id: UUID
+    profile_id: UUID
+    actions: list[str]
+    record_categories: list[str]
+    valid_from: datetime
+    expires_at: datetime | None
+    revoked_at: datetime | None
 
 
 class ProfileAccessResponse(BaseModel):
@@ -33,6 +61,7 @@ class ProfileAccessResponse(BaseModel):
     role: str
     self_profile_id: UUID | None
     granted_profile_ids: list[UUID]
+    grants: list[ProfileGrantResponse] = Field(default_factory=list)
 
 
 def _membership(
@@ -67,23 +96,36 @@ def _response(session: Session, account: Account, membership: Membership) -> Pro
             AccountProfileLink.account_id == account.id,
         )
     )
-    grants = list(
+    grant_rows = list(
         session.scalars(
-            select(ProfileAccessGrant.profile_id)
+            select(ProfileAccessGrant)
             .where(
                 ProfileAccessGrant.household_id == membership.household_id,
                 ProfileAccessGrant.account_id == account.id,
             )
-            .order_by(ProfileAccessGrant.profile_id)
+            .order_by(ProfileAccessGrant.profile_id, ProfileAccessGrant.created_at)
         )
     )
+    grants = [item for item in grant_rows if item.is_current()]
     return ProfileAccessResponse(
         account_id=account.id,
         login_name=account.login_name,
         display_name=account.display_name,
         role=membership.role,
         self_profile_id=self_profile_id,
-        granted_profile_ids=grants,
+        granted_profile_ids=[item.profile_id for item in grants],
+        grants=[
+            ProfileGrantResponse(
+                id=item.id,
+                profile_id=item.profile_id,
+                actions=item.actions,
+                record_categories=item.record_categories,
+                valid_from=item.valid_from,
+                expires_at=item.expires_at,
+                revoked_at=item.revoked_at,
+            )
+            for item in grant_rows
+        ],
     )
 
 
@@ -217,12 +259,26 @@ def grant_profile(
             ProfileAccessGrant.profile_id == profile.id,
         )
     )
+    default_actions = (
+        ["view_schedule", "log_dose", "view_inventory", "view_documents"]
+        if membership.role == "caregiver"
+        else ["view_schedule", "view_inventory", "view_documents"]
+    )
+    default_categories = ["medications", "doses", "inventory", "documents"]
+    valid_from = payload.valid_from or datetime.now(UTC)
+    if payload.expires_at is not None and payload.expires_at <= datetime.now(UTC):
+        raise HTTPException(status_code=422, detail="expires_at must be in the future")
     if existing is None:
         session.add(
             ProfileAccessGrant(
                 household_id=principal.household_id,
                 account_id=account.id,
                 profile_id=profile.id,
+                actions=sorted(set(payload.actions or default_actions)),
+                record_categories=sorted(set(payload.record_categories or default_categories)),
+                valid_from=valid_from,
+                expires_at=payload.expires_at,
+                created_by=principal.account_id,
             )
         )
         session.flush()
@@ -236,6 +292,30 @@ def grant_profile(
             {"profile_id": str(profile.id)},
             security_mandatory=True,
         )
+    else:
+        existing.actions = sorted(set(payload.actions or default_actions))
+        existing.record_categories = sorted(set(payload.record_categories or default_categories))
+        existing.valid_from = valid_from
+        existing.expires_at = payload.expires_at
+        existing.created_by = principal.account_id
+        existing.revoked_at = None
+        record_audit(
+            session,
+            principal.household_id,
+            principal.account_id,
+            "profile_access.updated",
+            "account",
+            account.id,
+            {
+                "profile_id": str(profile.id),
+                "actions": existing.actions,
+                "record_categories": existing.record_categories,
+                "valid_from": valid_from.isoformat(),
+                "expires_at": payload.expires_at.isoformat() if payload.expires_at else None,
+            },
+            security_mandatory=True,
+        )
+    session.flush()
     return _response(session, account, membership)
 
 
@@ -258,7 +338,7 @@ def revoke_profile_grant(
         )
     )
     if grant is not None:
-        session.delete(grant)
+        grant.revoked_at = datetime.now(UTC)
         record_audit(
             session,
             principal.household_id,

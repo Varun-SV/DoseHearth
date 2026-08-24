@@ -26,6 +26,7 @@ def _regimen(
     *,
     channels: list[str] | None = None,
     anchor: datetime | None = None,
+    acknowledge_concurrent: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     variant_id = uuid4()
     rule_id = uuid4()
@@ -61,6 +62,7 @@ def _regimen(
             "home_timezone": "UTC",
             "timezone_behavior": "elapsed",
             "start_at": (scheduled_at - timedelta(minutes=1)).isoformat(),
+            "acknowledge_concurrent": acknowledge_concurrent,
             "reminder_policy": {
                 "due_grace_minutes": 5,
                 "re_alert_interval_minutes": 10,
@@ -676,9 +678,10 @@ def test_manager_can_retry_only_a_failed_real_delivery(
     assert retried.json()["last_error"] is None
 
 
-def test_caregiver_cannot_read_or_acknowledge_manager_attention_inbox(
+def test_caregiver_attention_inbox_is_profile_capability_scoped(
     client: TestClient,
     household: dict[str, Any],
+    monkeypatch: Any,
 ) -> None:
     invited = client.post(
         "/api/v1/members",
@@ -723,13 +726,70 @@ def test_caregiver_cannot_read_or_acknowledge_manager_attention_inbox(
         "/api/v1/reminders/inbox", headers=household["headers"]
     ).json()[0]
 
-    assert client.get("/api/v1/reminders/inbox", headers=caregiver).status_code == 403
-    assert client.get(
+    assert client.get("/api/v1/reminders/inbox", headers=caregiver).json() == []
+    registration_status = client.get(
         "/api/v1/reminders/push-registration",
         headers=caregiver,
         params={"device_id": str(uuid4())},
-    ).status_code == 403
+    )
+    assert registration_status.status_code == 200
+    assert registration_status.json()["enabled"] is False
     assert client.post(
         f"/api/v1/reminders/inbox/{alert['id']}/acknowledge",
         headers=caregiver,
-    ).status_code == 403
+    ).status_code == 404
+
+    granted = client.post(
+        f"/api/v1/members/{invited.json()['account_id']}/profile-grants",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "actions": ["view_attention", "acknowledge_attention"],
+            "record_categories": ["doses"],
+        },
+    )
+    assert granted.status_code == 200, granted.text
+    scoped = client.get("/api/v1/reminders/inbox", headers=caregiver)
+    assert scoped.status_code == 200, scoped.text
+    assert [item["id"] for item in scoped.json()] == [alert["id"]]
+    acknowledged = client.post(
+        f"/api/v1/reminders/inbox/{alert['id']}/acknowledge",
+        headers=caregiver,
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    assert acknowledged.json()["status"] == "acknowledged"
+
+    configured = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "self_hosted",
+            "relay_url": "https://relay.example.test/v1/relay",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    caregiver_handle = "opaque-caregiver-subscription-handle"
+    _register_subscription(
+        client,
+        {"headers": caregiver},
+        monkeypatch,
+        platform="android",
+        handle=caregiver_handle,
+    )
+    _regimen(
+        client,
+        household,
+        channels=["push"],
+        acknowledge_concurrent=True,
+    )
+    advanced = client.post(
+        "/api/v1/reminders/advance", headers=household["headers"]
+    )
+    assert advanced.status_code == 200, advanced.text
+    deliveries = client.get(
+        "/api/v1/reminders/deliveries", headers=household["headers"]
+    ).json()
+    assert any(
+        item["channel"] == "push" and item["status"] == "pending"
+        for item in deliveries
+    )

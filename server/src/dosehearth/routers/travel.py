@@ -9,7 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+)
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, TravelContext
@@ -69,10 +72,14 @@ def list_travel_contexts(
         TravelContext.household_id == principal.household_id
     )
     if profile_id is not None:
-        require_profile_access(session, principal, profile_id)
+        require_profile_capability(
+            session, principal, profile_id, action="view_schedule", category="medications"
+        )
         statement = statement.where(TravelContext.profile_id == profile_id)
     else:
-        scope = accessible_profile_ids(session, principal)
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_schedule", category="medications"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -150,6 +157,13 @@ def preview_travel_context(
         payload.effective_until or (window_start + timedelta(days=30)),
         window_start + timedelta(days=30),
     )
+    # Generate a margin on both sides so the same nominal local slot can be
+    # paired even when changing zones moves its UTC instant across a preview
+    # boundary. The response itself is still limited to reminders whose new
+    # instant falls inside the proposed context; those are the reminders the
+    # context can actually govern.
+    generation_start = window_start - timedelta(days=2)
+    generation_end = window_end + timedelta(days=2)
     regimens = session.scalars(
         select(Regimen).where(
             Regimen.household_id == principal.household_id,
@@ -167,8 +181,8 @@ def preview_travel_context(
             for item in occurrences_for_regimen(
                 session,
                 regimen,
-                window_start,
-                window_end,
+                generation_start,
+                generation_end,
             )
         }
         after = {
@@ -176,12 +190,17 @@ def preview_travel_context(
             for item in occurrences_for_regimen(
                 session,
                 regimen,
-                window_start,
-                window_end,
+                generation_start,
+                generation_end,
                 travel_timezone=payload.timezone,
             )
         }
-        for occurrence_id in sorted(set(before) | set(after), key=str):
+        governed_occurrence_ids = {
+            occurrence_id
+            for occurrence_id, occurrence in after.items()
+            if window_start <= occurrence.scheduled_at < window_end
+        }
+        for occurrence_id in sorted(governed_occurrence_ids, key=str):
             old = before.get(occurrence_id)
             new = after.get(occurrence_id)
             if (

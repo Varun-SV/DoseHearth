@@ -7,6 +7,10 @@ intelligence remains a separate, human-reviewed pipeline.
 
 from __future__ import annotations
 
+import ipaddress
+import socket
+from urllib.parse import urlsplit
+
 import httpx
 
 from dosehearth.url_validation import normalize_http_url
@@ -26,6 +30,41 @@ def normalize_base_url(value: str) -> str:
     )
 
 
+def ensure_local_base_url(value: str) -> str:
+    """Require every resolved address to stay on the household-controlled network."""
+
+    normalized = normalize_base_url(value)
+    hostname = urlsplit(normalized).hostname
+    if not hostname:
+        raise ValueError("base URL must include a host")
+    try:
+        addresses = {ipaddress.ip_address(hostname)}
+    except ValueError:
+        try:
+            addresses = {
+                ipaddress.ip_address(item[4][0])
+                for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+            }
+        except OSError as exc:
+            raise ValueError("base URL host could not be resolved") from exc
+    if not addresses:
+        raise ValueError("base URL host did not resolve to an address")
+    unsafe = [
+        address
+        for address in addresses
+        if not (address.is_loopback or address.is_private)
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+    ]
+    if unsafe:
+        raise ValueError(
+            "AI endpoints must resolve only to loopback or private-network addresses; "
+            "hosted AI services are outside DoseHearth's data boundary"
+        )
+    return normalized
+
+
 def discover_models(
     base_url: str,
     api_key: str | None,
@@ -40,7 +79,7 @@ def discover_models(
     with its canonical base URL.
     """
 
-    url = f"{normalize_base_url(base_url)}/models"
+    url = f"{ensure_local_base_url(base_url)}/models"
     headers: dict[str, str] = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
+from dosehearth.access_models import ProfileAccessGrant
 from dosehearth.domain.inventory import (
     ConversionError,
     ConversionGraph,
@@ -1121,6 +1122,7 @@ def record_reminder_interaction(
 def _subscription_can_receive(
     session: Session,
     subscription: PushSubscription,
+    alert: CaregiverAlert,
     moment: datetime,
 ) -> bool:
     membership = session.scalar(
@@ -1130,12 +1132,34 @@ def _subscription_can_receive(
         )
     )
     account = session.get(Account, subscription.account_id)
-    return not (
+    if (
         membership is None
         or not membership.is_current(moment)
-        or membership.role != "manager"
         or account is None
         or not account.is_active
+    ):
+        return False
+    if membership.role == "manager":
+        return True
+    if membership.role not in {"caregiver"}:
+        return False
+    grant = session.scalar(
+        select(ProfileAccessGrant).where(
+            ProfileAccessGrant.household_id == subscription.household_id,
+            ProfileAccessGrant.account_id == subscription.account_id,
+            ProfileAccessGrant.profile_id == alert.profile_id,
+            ProfileAccessGrant.revoked_at.is_(None),
+            ProfileAccessGrant.valid_from <= moment,
+            (
+                ProfileAccessGrant.expires_at.is_(None)
+                | (ProfileAccessGrant.expires_at > moment)
+            ),
+        )
+    )
+    return bool(
+        grant
+        and "view_attention" in grant.actions
+        and "doses" in grant.record_categories
     )
 
 
@@ -1224,7 +1248,7 @@ def _queue_alert_deliveries(
                     PushSubscription.enabled.is_(True),
                 )
             )
-            if _subscription_can_receive(session, item, moment)
+            if _subscription_can_receive(session, item, alert, moment)
         ]
         if push_ready and subscriptions:
             _cancel_configuration_placeholder(session, alert, "push")

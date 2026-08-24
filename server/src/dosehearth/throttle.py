@@ -17,6 +17,8 @@ the response cannot be used to tell which names are real.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +27,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from dosehearth.models import LoginAttempt
+from dosehearth.secrets import master_key
 
 
 def _positive_int(name: str, default: int) -> int:
@@ -74,6 +77,20 @@ def normalise(login_name: str) -> str:
     return login_name
 
 
+def _identity_key(kind: str, value: str, scope_key: str = "single-household") -> str:
+    """Return a deterministic, non-reversible throttle identity.
+
+    Login attempts deliberately sit outside tenant RLS because they must be
+    consulted before authentication establishes a database tenant. Storing
+    keyed digests instead of submitted names and addresses keeps that routing
+    table free of readable account and network identifiers.
+    """
+
+    scope = scope_key if kind == "login" else "installation"
+    payload = f"DoseHearth throttle v1\0{kind}\0{scope}\0{value}".encode()
+    return hmac.new(master_key(), payload, hashlib.sha256).hexdigest()
+
+
 def _failures_since(
     session: Session, column, value: str, since: datetime
 ) -> tuple[int, datetime | None]:
@@ -87,10 +104,10 @@ def _failures_since(
     return int(row[0] or 0), row[1]
 
 
-def _last_success(session: Session, login_name: str) -> datetime | None:
+def _last_success(session: Session, login_key: str) -> datetime | None:
     moment = session.scalar(
         select(func.max(LoginAttempt.occurred_at)).where(
-            LoginAttempt.login_name == login_name,
+            LoginAttempt.login_name == login_key,
             LoginAttempt.successful.is_(True),
         )
     )
@@ -104,6 +121,7 @@ def check(
     login_name: str,
     client_ip: str | None,
     *,
+    scope_key: str = "single-household",
     now: datetime | None = None,
 ) -> ThrottleState:
     """Report whether this sign-in should be refused without checking a password."""
@@ -111,7 +129,7 @@ def check(
     moment = now or datetime.now(UTC)
     span = window()
     since = moment - span
-    name = normalise(login_name)
+    name = _identity_key("login", normalise(login_name), scope_key)
 
     # Failures before the most recent success do not count against the name, so
     # someone who mistypes and then signs in starts clean. Nothing is deleted:
@@ -129,7 +147,10 @@ def check(
 
     if client_ip:
         address_failures, oldest_address = _failures_since(
-            session, LoginAttempt.client_ip, client_ip, since
+            session,
+            LoginAttempt.client_ip,
+            _identity_key("address", client_ip),
+            since,
         )
         if address_failures >= max_attempts_per_address():
             return ThrottleState(True, _retry_after(oldest_address, span, moment), "address")
@@ -137,9 +158,7 @@ def check(
     return ThrottleState(False, None, None)
 
 
-def _retry_after(
-    oldest: datetime | None, span: timedelta, moment: datetime
-) -> timedelta | None:
+def _retry_after(oldest: datetime | None, span: timedelta, moment: datetime) -> timedelta | None:
     """How long until the oldest counted failure falls out of the window."""
 
     if oldest is None:
@@ -156,19 +175,26 @@ def record(
     client_ip: str | None,
     *,
     successful: bool,
+    scope_key: str = "single-household",
     now: datetime | None = None,
 ) -> None:
     session.add(
         LoginAttempt(
-            login_name=normalise(login_name),
-            client_ip=client_ip,
+            login_name=_identity_key("login", normalise(login_name), scope_key),
+            client_ip=_identity_key("address", client_ip) if client_ip else None,
             successful=successful,
             occurred_at=now or datetime.now(UTC),
         )
     )
 
 
-def mark_recovered(session: Session, login_name: str, *, now: datetime | None = None) -> None:
+def mark_recovered(
+    session: Session,
+    login_name: str,
+    *,
+    scope_key: str = "single-household",
+    now: datetime | None = None,
+) -> None:
     """Advance the per-name failure window as if this login just succeeded.
 
     Used when a manager resets a locked-out member's password. Without this,
@@ -181,7 +207,14 @@ def mark_recovered(session: Session, login_name: str, *, now: datetime | None = 
     to reset an attacker's address budget.
     """
 
-    record(session, login_name, None, successful=True, now=now)
+    record(
+        session,
+        login_name,
+        None,
+        successful=True,
+        scope_key=scope_key,
+        now=now,
+    )
 
 
 def prune(session: Session, *, now: datetime | None = None) -> None:

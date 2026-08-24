@@ -115,6 +115,7 @@ def test_unlinked_member_fails_closed(client: TestClient, manager: dict[str, str
     assert client.get("/api/v1/auth/me", headers=member).json()["profile_scope"] == {
         "mode": "none",
         "profile_ids": [],
+        "capabilities": [],
     }
 
 
@@ -130,7 +131,11 @@ def test_member_sees_only_its_linked_profile(client: TestClient, manager: dict[s
     member = _activate(client, "amma-user")
 
     profile_scope = client.get("/api/v1/auth/me", headers=member).json()["profile_scope"]
-    assert profile_scope == {"mode": "self", "profile_ids": [amma["id"]]}
+    assert profile_scope["mode"] == "self"
+    assert profile_scope["profile_ids"] == [amma["id"]]
+    assert profile_scope["capabilities"][0]["profile_id"] == amma["id"]
+    assert "log_dose" in profile_scope["capabilities"][0]["actions"]
+    assert "view_records" in profile_scope["capabilities"][0]["actions"]
 
     profiles = client.get("/api/v1/profiles", headers=member).json()
     assert [item["id"] for item in profiles] == [amma["id"]]
@@ -187,10 +192,16 @@ def test_caregiver_sees_only_explicit_grants(client: TestClient, manager: dict[s
     )
     assert granted.status_code == 200, granted.text
     caregiver = _activate(client, "care")
-    assert client.get("/api/v1/auth/me", headers=caregiver).json()["profile_scope"] == {
-        "mode": "delegated",
-        "profile_ids": [amma["id"]],
-    }
+    profile_scope = client.get("/api/v1/auth/me", headers=caregiver).json()["profile_scope"]
+    assert profile_scope["mode"] == "delegated"
+    assert profile_scope["profile_ids"] == [amma["id"]]
+    assert profile_scope["capabilities"][0]["profile_id"] == amma["id"]
+    assert profile_scope["capabilities"][0]["actions"] == [
+        "log_dose",
+        "view_documents",
+        "view_inventory",
+        "view_schedule",
+    ]
     assert {item["id"] for item in client.get("/api/v1/profiles", headers=caregiver).json()} == {
         amma["id"]
     }
@@ -213,6 +224,7 @@ def test_caregiver_sees_only_explicit_grants(client: TestClient, manager: dict[s
     assert client.get("/api/v1/auth/me", headers=caregiver).json()["profile_scope"] == {
         "mode": "none",
         "profile_ids": [],
+        "capabilities": [],
     }
 
 
@@ -263,4 +275,5 @@ def test_manager_can_review_all_profile_access_assignments(
     assert client.get("/api/v1/auth/me", headers=manager).json()["profile_scope"] == {
         "mode": "household",
         "profile_ids": [],
+        "capabilities": [],
     }

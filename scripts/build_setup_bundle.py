@@ -40,7 +40,7 @@ ROOT_PAYLOAD_FILES = {
     "LICENSE.md",
     "README.md",
 }
-PAYLOAD_PREFIXES = ("db/", "deploy/", "server/", "web/")
+PAYLOAD_PREFIXES = ("db/", "deploy/", "relay/", "server/", "web/")
 FORBIDDEN_PARTS = {
     ".git",
     ".pytest_cache",

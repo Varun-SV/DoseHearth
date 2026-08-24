@@ -4,7 +4,12 @@
 
 DoseHearth is pre-alpha. The server, web admin, and mobile clients can manage the medication loop: versioned calendar/elapsed/PRN/phased schedules, deterministic occurrences, encrypted offline dose/reminder actions, revision conflicts and corrections, exact inventory effects, native reminders, and caregiver escalation.
 
-It does **not** yet provide real-device-qualified notification delivery, encrypted document/OCR review, multi-household RLS, verified backup restoration, integrations/emergency sharing, or release-qualified packages on every target platform. It has had no independent security assessment. Use synthetic data only.
+It also includes encrypted document/OCR review, expiring emergency sharing, reviewed FHIR
+R4/R5 exchange, verified backup creation, and PostgreSQL forced-RLS tenant provisioning. It does
+**not** yet provide real-device-qualified mobile delivery, PostgreSQL operator replacement restore,
+HealthKit/Health Connect or the remaining calendar/widget/home integrations, human-qualified
+translations/accessibility, or production-signed packages on every target platform. It has had no
+independent security assessment. Use synthetic data only.
 
 !!! info "No end-user installer has been released"
     Official DoseHearth releases will include Docker-free native installers. The Docker commands below are only the current developer and evaluation route.
@@ -23,7 +28,9 @@ docker compose up --build
 Open `https://localhost`. The local development certificate may require browser approval. The first visit shows a setup wizard that creates the household and its first manager account; the server refuses a second setup, so the household cannot be claimed twice. The API health endpoint is available at `https://localhost/healthz`.
 
 !!! warning "No production health data"
-    Authentication and household authorization are implemented, but backup, upgrade, retention, security-assessment, and recovery gates are not. Treat every deployment as disposable development infrastructure.
+    Authentication, scoped authorization, automatic pre-upgrade backups, and restore verification
+    are implemented, but not every recovery/platform/integration and independent-review gate is
+    complete. Treat every deployment as disposable development infrastructure.
 
 ## Current evaluation artifacts
 

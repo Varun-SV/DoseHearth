@@ -5,6 +5,7 @@ import {
   clearToken,
   storedToken,
   type Forecast,
+  type CaregiverAlert,
   type DoseInventoryAttention,
   type Medication,
   type Profile,
@@ -30,6 +31,7 @@ import { AddMedicationDialog, AddProfileDialog } from "./forms";
 import { AddRegimenDialog } from "./RegimenForm";
 import { ChangePasswordForm, Household } from "./Household";
 import { Inventory } from "./Inventory";
+import { Records } from "./Records";
 import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
 
@@ -40,7 +42,7 @@ type Boot =
   | "must-change-password"
   | "ready"
   | "unreachable";
-type View = "overview" | "inventory" | "household" | "settings";
+type View = "overview" | "inventory" | "records" | "household" | "settings";
 type DialogName = "profile" | "medication" | "regimen" | null;
 
 type HouseholdData = {
@@ -51,6 +53,7 @@ type HouseholdData = {
   forecasts: Record<string, Forecast>;
   anchors: RoutineAnchor[];
   inventoryAttention: DoseInventoryAttention[];
+  caregiverAlerts: CaregiverAlert[];
 };
 
 const EMPTY: HouseholdData = {
@@ -61,6 +64,7 @@ const EMPTY: HouseholdData = {
   forecasts: {},
   anchors: [],
   inventoryAttention: [],
+  caregiverAlerts: [],
 };
 
 function Icon({ children }: { children: ReactNode }) {
@@ -116,16 +120,20 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [view, setView] = useState<View>("overview");
   const [accountId, setAccountId] = useState<string>("");
+  const [deploymentMode, setDeploymentMode] = useState<
+    "single_household" | "multi_household"
+  >("single_household");
 
   const load = useCallback(async () => {
     try {
-      const [profiles, medications, schedule, lots, anchors, inventoryAttention] = await Promise.all([
+      const [profiles, medications, schedule, lots, anchors, inventoryAttention, caregiverAlerts] = await Promise.all([
         api.profiles(),
         api.medications(),
         api.today(),
         api.lots(),
         api.routineAnchors(),
         api.doseInventoryAttention().catch(() => []),
+        api.caregiverInbox().catch(() => []),
       ]);
       // Forecasts are per medication; a failure on one must not blank the page.
       const entries = await Promise.all(
@@ -140,7 +148,7 @@ export function App() {
       const forecasts: Record<string, Forecast> = {};
       for (const entry of entries) if (entry) forecasts[entry[0]] = entry[1];
 
-      setData({ profiles, medications, schedule, lots, forecasts, anchors, inventoryAttention });
+      setData({ profiles, medications, schedule, lots, forecasts, anchors, inventoryAttention, caregiverAlerts });
       setLoadError(null);
     } catch (caught) {
       // 401: the token itself is invalid. 403 here specifically means the
@@ -163,6 +171,7 @@ export function App() {
       try {
         const status = await api.setupStatus();
         if (cancelled) return;
+        setDeploymentMode(status.deployment_mode);
         if (!status.configured) {
           setBoot("unconfigured");
           return;
@@ -257,6 +266,15 @@ export function App() {
     }
   }
 
+  async function acknowledgeCaregiverAlert(alertId: string) {
+    try {
+      await api.acknowledgeCaregiverAlert(alertId);
+      await load();
+    } catch (caught) {
+      setNotice(caught instanceof ApiError ? caught.message : "Could not acknowledge the alert.");
+    }
+  }
+
   const visibleSchedule = useMemo(
     () =>
       selectedProfile === "everyone"
@@ -294,7 +312,13 @@ export function App() {
   }
 
   if (boot === "unconfigured" || boot === "signed-out") {
-    return <Welcome configured={boot === "signed-out"} onAuthenticated={onAuthenticated} />;
+    return (
+      <Welcome
+        configured={boot === "signed-out"}
+        deploymentMode={deploymentMode}
+        onAuthenticated={onAuthenticated}
+      />
+    );
   }
 
   if (boot === "must-change-password") {
@@ -371,6 +395,14 @@ export function App() {
             active={view === "inventory"}
             onClick={() => setView("inventory")}
           />
+          {canManage && (
+            <NavItem
+              icon="▤"
+              label="Records & sharing"
+              active={view === "records"}
+              onClick={() => setView("records")}
+            />
+          )}
           <p className="nav-heading">Administration</p>
           <NavItem
             icon="⚙"
@@ -411,6 +443,8 @@ export function App() {
                 ? "People and security"
                 : view === "inventory"
                   ? "Inventory"
+                  : view === "records"
+                    ? "Records & sharing"
                   : view === "settings"
                     ? "Settings"
                     : "Household overview"}
@@ -435,6 +469,13 @@ export function App() {
             medications={data.medications}
             lots={data.lots}
             canManage={role === "manager" || role === "member"}
+            onChanged={load}
+          />
+        ) : view === "records" && canManage ? (
+          <Records
+            profiles={data.profiles}
+            medications={data.medications}
+            anchors={data.anchors}
             onChanged={load}
           />
         ) : view === "settings" && canManage ? (
@@ -521,10 +562,10 @@ export function App() {
               <div className="metric-icon orange">!</div>
               <div>
                 <span>Needs attention</span>
-                <strong>{attention.length + data.inventoryAttention.length}</strong>
+                <strong>{attention.length + data.inventoryAttention.length + data.caregiverAlerts.length}</strong>
                 <small>
                   {pluralize(
-                    attention.length + data.inventoryAttention.length,
+                    attention.length + data.inventoryAttention.length + data.caregiverAlerts.length,
                     "item requiring review",
                   )}
                 </small>
@@ -656,14 +697,14 @@ export function App() {
                   <p className="eyebrow">Action required</p>
                   <h2>Attention</h2>
                 </div>
-                {attention.length + data.inventoryAttention.length > 0 && (
+                {attention.length + data.inventoryAttention.length + data.caregiverAlerts.length > 0 && (
                   <span className="attention-count">
-                    {attention.length + data.inventoryAttention.length}
+                    {attention.length + data.inventoryAttention.length + data.caregiverAlerts.length}
                   </span>
                 )}
               </div>
 
-              {attention.length === 0 && data.inventoryAttention.length === 0 ? (
+              {attention.length === 0 && data.inventoryAttention.length === 0 && data.caregiverAlerts.length === 0 ? (
                 <p className="empty-state">Nothing is waiting on a decision.</p>
               ) : (
                 <>
@@ -694,6 +735,19 @@ export function App() {
                       <small>Dose resolution revision {item.revision} remains recorded.</small>
                     </div>
                     <button type="button" onClick={() => setView("inventory")}>Review stock</button>
+                  </article>
+                ))}
+                {data.caregiverAlerts.map((alert) => (
+                  <article key={alert.id} className="attention-card urgent">
+                    <div className="attention-symbol">↗</div>
+                    <div>
+                      <strong>Caregiver escalation</strong>
+                      <p>{alert.profile_name} · {alert.medication_wording}</p>
+                      <small>{alert.reason.replaceAll("_", " ")} · scheduled {formatTime(alert.scheduled_at)}</small>
+                    </div>
+                    {alert.status === "open" ? (
+                      <button type="button" onClick={() => void acknowledgeCaregiverAlert(alert.id)}>Acknowledge</button>
+                    ) : <span className="row-state">Acknowledged</span>}
                   </article>
                 ))}
                 </>

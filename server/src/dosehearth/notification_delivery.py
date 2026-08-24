@@ -10,6 +10,7 @@ import ssl
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from uuid import UUID
 
 import httpx
 from sqlalchemy import select
@@ -85,6 +86,36 @@ def register_push_provider_token(
             client.close()
 
 
+def unregister_push_subscription(
+    settings: NotificationSettings,
+    *,
+    opaque_handle: str,
+    http_client: httpx.Client | None = None,
+) -> None:
+    """Best-effort provider-token deletion without exposing it to the server."""
+
+    if settings.relay_mode == "disabled" or not settings.relay_url:
+        return
+    headers = {"Content-Type": "application/json"}
+    if settings.relay_token:
+        headers["Authorization"] = f"Bearer {settings.relay_token}"
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=15, follow_redirects=False)
+    try:
+        response = client.post(
+            settings.relay_url,
+            headers=headers,
+            json={
+                "operation": "unregister",
+                "subscription_handle": opaque_handle,
+            },
+        )
+        response.raise_for_status()
+    finally:
+        if owns_client:
+            client.close()
+
+
 def _opaque_payload(alert: CaregiverAlert) -> dict[str, str]:
     return {
         "event_id": str(alert.id),
@@ -125,14 +156,10 @@ def _deliver_webhook(
 ) -> None:
     if not settings.webhook_enabled or not settings.webhook_url:
         raise RuntimeError("webhook is not configured")
-    body = json.dumps(
-        _opaque_payload(alert), separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
+    body = json.dumps(_opaque_payload(alert), separators=(",", ":"), sort_keys=True).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if settings.webhook_secret:
-        digest = hmac.new(
-            settings.webhook_secret.encode("utf-8"), body, hashlib.sha256
-        ).hexdigest()
+        digest = hmac.new(settings.webhook_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
         headers["X-DoseHearth-Signature-256"] = f"sha256={digest}"
     response = client.post(settings.webhook_url, headers=headers, content=body)
     response.raise_for_status()
@@ -185,19 +212,21 @@ def _error_text(error: Exception) -> str:
 def process_notification_deliveries(
     session: Session,
     *,
+    household_id: UUID | None = None,
     now: datetime | None = None,
     limit: int = 100,
     http_client: httpx.Client | None = None,
 ) -> DeliveryRunResult:
     moment = now or datetime.now(UTC)
+    statement = select(NotificationDelivery).where(
+        NotificationDelivery.status == "pending",
+        NotificationDelivery.next_attempt_at <= moment,
+    )
+    if household_id is not None:
+        statement = statement.where(NotificationDelivery.household_id == household_id)
     deliveries = list(
         session.scalars(
-            select(NotificationDelivery)
-            .where(
-                NotificationDelivery.status == "pending",
-                NotificationDelivery.next_attempt_at <= moment,
-            )
-            .order_by(NotificationDelivery.next_attempt_at, NotificationDelivery.id)
+            statement.order_by(NotificationDelivery.next_attempt_at, NotificationDelivery.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
         )

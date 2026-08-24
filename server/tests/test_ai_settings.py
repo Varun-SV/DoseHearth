@@ -95,7 +95,7 @@ def test_changing_endpoint_clears_stored_api_key_before_future_probes(
         "/api/v1/settings/ai",
         headers=manager,
         json={
-            "base_url": "https://provider-a.example/v1",
+            "base_url": "http://127.0.0.1:8001/v1",
             "api_key": "provider-a-secret",
         },
     )
@@ -131,7 +131,7 @@ def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
         "/api/v1/settings/ai",
         headers=manager,
         json={
-            "base_url": "https://provider-a.example/v1",
+            "base_url": "http://127.0.0.1:8001/v1",
             "api_key": "provider-a-secret",
         },
     )
@@ -141,7 +141,7 @@ def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
         "/api/v1/settings/ai",
         headers=manager,
         json={
-            "base_url": "https://provider-b.example/v1",
+            "base_url": "http://127.0.0.2:8001/v1",
             "api_key": "provider-b-secret",
         },
     )
@@ -157,7 +157,7 @@ def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
     monkeypatch.setattr(ai_router, "discover_models", fake_discover)
     response = client.post("/api/v1/settings/ai/models", headers=manager)
     assert response.status_code == 200, response.text
-    assert captured["base_url"] == "https://provider-b.example/v1"
+    assert captured["base_url"] == "http://127.0.0.2:8001/v1"
     assert captured["api_key"] == "provider-b-secret"
     assert "provider-b-secret" not in response.text
 

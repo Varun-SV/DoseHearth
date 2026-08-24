@@ -71,6 +71,7 @@ class ScriptedAuthApi implements DoseHearthAuthApi {
   Future<AuthSession> login({
     required String loginName,
     required String password,
+    String? householdSlug,
   }) async {
     loginCalls += 1;
     if (loginError case final Object error) {
@@ -161,6 +162,7 @@ AuthSession sessionFor({
   String role = 'member',
   ProfileScopeMode mode = ProfileScopeMode.self,
   List<String> profileIds = const <String>['profile-1'],
+  List<ProfileCapability> capabilities = const <ProfileCapability>[],
   bool passwordResetRequired = false,
 }) {
   return AuthSession(
@@ -173,6 +175,10 @@ AuthSession sessionFor({
     displayName: 'Member',
     role: role,
     passwordResetRequired: passwordResetRequired,
-    profileScope: ProfileScope(mode: mode, profileIds: profileIds),
+    profileScope: ProfileScope(
+      mode: mode,
+      profileIds: profileIds,
+      capabilities: capabilities,
+    ),
   );
 }

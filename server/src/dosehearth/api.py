@@ -13,21 +13,29 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi import Request as FastAPIRequest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from dosehearth import __version__
-from dosehearth.db import session_scope
-from dosehearth.migrate import ensure_current, verify_current
-from dosehearth.models import Household
+from dosehearth.backup import backup_filename, create_verified_backup
+from dosehearth.backup_service import process_due_backups
+from dosehearth.db import get_engine, get_migration_engine, session_scope
+from dosehearth.migrate import current_revision, ensure_current, head_revision, verify_current
+from dosehearth.models import TenantDirectory
 from dosehearth.notification_delivery import process_notification_deliveries
 from dosehearth.routers import (
     ai_settings,
     auth,
+    backups,
+    documents,
     doses,
+    fhir,
     household,
     inventory,
     members,
@@ -37,10 +45,13 @@ from dosehearth.routers import (
     routines,
     schedule,
     sessions,
+    sharing,
     system,
     travel,
 )
+from dosehearth.secrets import MasterKeyError, decrypt_secret
 from dosehearth.services import advance_reminders
+from dosehearth.tenancy import verify_runtime_tenant_isolation
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +82,12 @@ def _web_root() -> str | None:
 
 def _notification_tick() -> None:
     with session_scope() as session:
-        for household_id in session.scalars(select(Household.id)):
+        household_ids = list(session.scalars(select(TenantDirectory.household_id)))
+    for household_id in household_ids:
+        with session_scope(household_id) as session:
             advance_reminders(session, household_id)
-        process_notification_deliveries(session)
+            process_notification_deliveries(session, household_id=household_id)
+            process_due_backups(session, get_engine(), household_id=household_id)
 
 
 async def _notification_worker() -> None:
@@ -88,6 +102,59 @@ async def _notification_worker() -> None:
             logger.exception("reminder delivery worker tick failed")
 
 
+def _verified_pre_upgrade_backup() -> None:
+    """Refuse a data-bearing automatic migration without a verified snapshot."""
+
+    migration_engine = get_migration_engine()
+    before = current_revision(migration_engine)
+    after = head_revision()
+    if before is None or before == after:
+        return
+    passphrase = os.getenv("DOSEHEARTH_BACKUP_PASSPHRASE", "")
+    single_household = (
+        os.getenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household")
+        == "single_household"
+    )
+    if not passphrase and single_household:
+        # Native services do not need a clear recovery secret in a service
+        # definition. Once a manager has configured backups, reuse the
+        # master-key-encrypted setting from the pre-migration schema. Raw SQL
+        # keeps this check tolerant of a very old database that predates the
+        # table; such an installation still fails closed below.
+        try:
+            with migration_engine.connect() as connection:
+                stored = connection.execute(
+                    text(
+                        "SELECT encryption_passphrase FROM backup_settings "
+                        "WHERE encryption_passphrase IS NOT NULL LIMIT 1"
+                    )
+                ).scalar()
+            if isinstance(stored, str):
+                passphrase = decrypt_secret(stored)
+        except (SQLAlchemyError, MasterKeyError):
+            passphrase = ""
+    if not passphrase:
+        raise RuntimeError(
+            "database migration requires DOSEHEARTH_BACKUP_PASSPHRASE so DoseHearth "
+            "can create and test a pre-upgrade recovery snapshot"
+        )
+    state = os.getenv("DOSEHEARTH_STATE_DIR") or os.getenv("DOSEHEARTH_DATA_DIR")
+    directory = (
+        Path(state).expanduser() / "backups" / "pre-upgrade"
+        if state
+        else Path.home() / ".local/share/dosehearth/backups/pre-upgrade"
+    )
+    target = directory / backup_filename()
+    artifact = create_verified_backup(get_engine(), target, passphrase)
+    logger.warning(
+        "created verified pre-upgrade backup %s (%s -> %s, sha256=%s)",
+        artifact.path,
+        before,
+        after,
+        artifact.sha256,
+    )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # A household server has no database administrator, so it migrates itself
@@ -96,9 +163,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # that disables the upgrade, not the check: the server still refuses to
     # start against a stale or unversioned database either way.
     if os.getenv("DOSEHEARTH_AUTO_MIGRATE", "true").lower() != "false":
-        ensure_current()
+        _verified_pre_upgrade_backup()
+        ensure_current(get_migration_engine())
+        verify_current(get_engine())
     else:
         verify_current()
+    verify_runtime_tenant_isolation(get_engine(), get_migration_engine())
     worker: asyncio.Task[None] | None = None
     if os.getenv("DOSEHEARTH_REMINDER_WORKER", "true").lower() != "false":
         worker = asyncio.create_task(_notification_worker())
@@ -124,12 +194,52 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins(),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Idempotency-Key",
+        "X-CSRF-Token",
+        "X-DoseHearth-Client",
+        "X-DoseHearth-Filename",
+        "X-DoseHearth-Document-Type",
+    ],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: FastAPIRequest, call_next):
+    """Apply the same browser boundary to native and reverse-proxy serving."""
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    )
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+        "font-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'",
+    )
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    forwarded = request.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip()
+    if request.url.scheme == "https" or forwarded.lower() == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
+
 
 app.include_router(auth.router)
 app.include_router(ai_settings.router)
+app.include_router(documents.router)
+app.include_router(backups.router)
+app.include_router(fhir.router)
 app.include_router(members.router)
 app.include_router(profile_access.router)
 app.include_router(sessions.router)
@@ -141,6 +251,7 @@ app.include_router(schedule.router)
 app.include_router(doses.router)
 app.include_router(reminders.router)
 app.include_router(inventory.router)
+app.include_router(sharing.router)
 app.include_router(system.router)
 
 
@@ -175,12 +286,26 @@ def capabilities() -> dict[str, object]:
             "smtp_and_signed_webhook_escalation",
             "operator_approved_mobile_http_transport",
             "manager_ai_provider_configuration",
+            "encrypted_documents_and_local_ocr_review",
+            "mobile_document_capture_and_on_device_ocr",
+            "human_approved_prescription_activation",
+            "encrypted_verified_backup_and_pre_upgrade_snapshot",
+            "sqlite_offline_restore_with_recovery_copy",
+            "postgresql_disposable_restore_verification",
+            "expiring_selective_emergency_sharing",
+            "review_gated_fhir_r4_r5_exchange",
+            "postgresql_forced_row_level_tenant_isolation",
+            "multi_household_operator_tenant_provisioning",
+            "self_hostable_or_hosted_opaque_push_relay_service",
         ],
         "not_implemented": [
-            "verified_backup_restore_and_upgrade_rollback",
-            "document_capture_and_ocr_extraction",
-            "multi_household_postgresql_rls",
-            "fhir_integrations_and_emergency_sharing",
+            "production_mobile_signing_and_real_device_qualification",
+            "postgresql_operator_replacement_restore",
+            "healthkit_and_health_connect",
+            "calendar_widget_wearable_home_assistant_and_mqtt_integrations",
+            "barcode_and_document_language_pack_qualification",
+            "structured_lab_and_general_record_workflows",
+            "human_reviewed_translations_and_accessibility_qualification",
         ],
     }
 

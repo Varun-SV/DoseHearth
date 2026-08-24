@@ -142,7 +142,10 @@ class MobileDataController extends ChangeNotifier {
       Set<String>.unmodifiable(_queuedOccurrenceIds);
   bool? get notificationsAuthorized => _notificationsAuthorized;
   bool? get exactSchedulingAvailable => _exactSchedulingAvailable;
-  bool get canResolveDoses => session.role != 'guest';
+  bool canResolveDoseFor(String profileId) =>
+      session.role != 'guest' &&
+      (session.profileScope.householdWide ||
+          session.profileScope.allows(profileId, 'log_dose', 'doses'));
   List<MobileDoseSyncConflict> get doseConflicts =>
       List<MobileDoseSyncConflict>.unmodifiable(_doseConflicts.values);
   List<MobileReminderSyncConflict> get reminderConflicts =>
@@ -292,7 +295,7 @@ class MobileDataController extends ChangeNotifier {
     final List<MobileScheduledDose> today =
         await _requestForSync<List<MobileScheduledDose>>(api.today(token));
     final List<MobileCaregiverAlert> caregiverInbox =
-        api is DoseHearthWriteApi && session.role == 'manager'
+        api is DoseHearthWriteApi && session.role != 'guest'
             ? await _requestForSync<List<MobileCaregiverAlert>>(
                 api.caregiverInbox(token),
               )
@@ -678,7 +681,7 @@ class MobileDataController extends ChangeNotifier {
     DoseHearthWriteApi api,
     String accessToken,
   ) async {
-    if (session.role != 'manager') return;
+    if (!session.profileScope.allowsAny('view_attention', 'doses')) return;
     try {
       final PushTokenGateway? gateway = _pushTokenGateway;
       final DeviceIdentityStore? identity = _deviceIdentity;
@@ -732,7 +735,7 @@ class MobileDataController extends ChangeNotifier {
     String? sourceActionId,
     bool synchronize = true,
   }) async {
-    if (!canResolveDoses || !_valid) return false;
+    if (!canResolveDoseFor(dose.profileId) || !_valid) return false;
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
     if (outbox == null || identity == null) {
@@ -788,7 +791,7 @@ class MobileDataController extends ChangeNotifier {
   }
 
   Future<bool> recordPrnDose(MobileRegimen regimen) async {
-    if (!canResolveDoses || !_valid) return false;
+    if (!canResolveDoseFor(regimen.profileId) || !_valid) return false;
     final Map<String, Object?>? rule = regimen.firstPrnRule;
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
@@ -865,7 +868,7 @@ class MobileDataController extends ChangeNotifier {
     String? sourceActionId,
     bool synchronize = true,
   }) async {
-    if (!canResolveDoses || !_valid) return false;
+    if (!canResolveDoseFor(dose.profileId) || !_valid) return false;
     final EncryptedReminderOutbox? outbox = _reminderOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
     if (outbox == null || identity == null) {
@@ -1061,19 +1064,15 @@ class MobileDataController extends ChangeNotifier {
         await gateway.replaceSchedule(const <ReminderOccurrence>[]);
         return;
       }
-      // Guest is the read-only role. Do not install native actions that the
-      // server will reject or retain unprocessable native action records on a
-      // shared device.
-      if (!canResolveDoses) {
-        await gateway.replaceSchedule(const <ReminderOccurrence>[]);
-        return;
-      }
       final DateTime earliest = DateTime.now().toUtc().subtract(
             const Duration(hours: 12),
           );
       final List<ReminderOccurrence> pending = <ReminderOccurrence>[];
       for (final MobileScheduledDose item in snapshot.today) {
-        if (!item.pending ||
+        // Do not install native actions for a profile whose current grant is
+        // read-only; the server would reject the retained platform action.
+        if (!canResolveDoseFor(item.profileId) ||
+            !item.pending ||
             !item.reminderPolicy.enabled ||
             !item.scheduledAt.isAfter(earliest) ||
             _queuedOccurrenceIds.contains(item.occurrenceId)) {

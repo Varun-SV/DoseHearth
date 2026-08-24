@@ -17,6 +17,7 @@ import '../reminders/reminder_gateway.dart';
 import '../sync/device_identity.dart';
 import '../sync/encrypted_offline_outbox.dart';
 import '../sync/encrypted_reminder_outbox.dart';
+import 'document_capture_dialog.dart';
 import 'ui.dart';
 
 class ServerDrivenHome extends StatefulWidget {
@@ -182,6 +183,40 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
     }
   }
 
+  bool _canUploadDocumentsFor(String profileId) =>
+      widget.session.profileScope.householdWide ||
+      widget.session.profileScope.allows(
+        profileId,
+        'upload_documents',
+        'documents',
+      );
+
+  Future<void> _showDocumentCapture(List<MobileProfile> profiles) async {
+    if (widget.authorizationOffline) return;
+    final DoseHearthDataApi candidate =
+        widget.dataApiFactory(widget.session.serverUrl);
+    if (candidate is! DoseHearthDocumentApi) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('This server client cannot upload documents.')),
+        );
+      }
+      return;
+    }
+    final String? result = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (BuildContext context) => MobileDocumentCaptureDialog(
+        api: candidate,
+        accessToken: widget.session.accessToken,
+        profiles: profiles,
+      ),
+    );
+    if (mounted && result != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result)));
+    }
+  }
+
   void _scheduleAutomaticRefresh() {
     _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(widget.autoRefreshInterval, (Timer timer) {
@@ -264,6 +299,13 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                 in data?.today ?? const <MobileScheduledDose>[])
               dose.occurrenceId: dose,
           };
+          final List<MobileProfile> documentProfiles =
+              (data?.profiles ?? const <MobileProfile>[])
+                  .where(
+                    (MobileProfile profile) =>
+                        _canUploadDocumentsFor(profile.id),
+                  )
+                  .toList(growable: false);
 
           return Scaffold(
             appBar: AppBar(
@@ -418,6 +460,43 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                             _AuthorizedProfileTile(profile: profile),
                         ],
                       ),
+                      if (documentProfiles.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 20),
+                        SoftCard(
+                          child: Row(
+                            children: <Widget>[
+                              const Icon(
+                                Icons.document_scanner_outlined,
+                                color: AppPalette.violet,
+                              ),
+                              const SizedBox(width: 12),
+                              const Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      'Capture a document',
+                                      style: TextStyle(fontWeight: FontWeight.w900),
+                                    ),
+                                    SizedBox(height: 3),
+                                    Text(
+                                      'Run OCR on this device, review the text, then upload an encrypted original.',
+                                      style: TextStyle(color: AppPalette.muted),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              FilledButton.tonal(
+                                key: const Key('open-document-capture'),
+                                onPressed: offline
+                                    ? null
+                                    : () => _showDocumentCapture(documentProfiles),
+                                child: const Text('Capture'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 20),
                       _RecordSection(
                         title: 'Today',
@@ -427,7 +506,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                           for (final MobileScheduledDose dose in visibleToday)
                             _ScheduledDoseTile(
                               dose: dose,
-                              canWrite: _controller.canResolveDoses,
+                              canWrite: _controller.canResolveDoseFor(dose.profileId),
                               queued: _controller.queuedOccurrenceIds
                                   .contains(dose.occurrenceId),
                               onResolve: (DoseResolution resolution) async {
@@ -477,7 +556,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                             _RegimenTile(
                               regimen: regimen,
                               profile: profilesById[regimen.profileId],
-                              onRecordPrn: _controller.canResolveDoses &&
+                              onRecordPrn: _controller.canResolveDoseFor(regimen.profileId) &&
                                       regimen.firstPrnRule != null
                                   ? () async {
                                       await _controller.recordPrnDose(regimen);

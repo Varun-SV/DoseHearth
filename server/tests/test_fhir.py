@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+
+from dosehearth import db
+
+
+def _resources(bundle: dict) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = {}
+    for entry in bundle["entry"]:
+        resource = entry["resource"]
+        grouped.setdefault(resource["resourceType"], []).append(resource)
+    return grouped
+
+
+def _record_taken(client: TestClient, household: dict, regimen_id: str) -> None:
+    schedule = client.get(
+        "/api/v1/schedule/today", headers=household["headers"]
+    ).json()
+    target = next(item for item in schedule if item["regimen_id"] == regimen_id)
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "action": "taken",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 201, response.text
+
+
+@pytest.mark.parametrize("version", ["R4", "R5"])
+def test_fhir_export_uses_version_correct_medication_and_occurrence_fields(
+    version: str,
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    _record_taken(client, household, fixed_regimen["id"])
+    response = client.get(
+        f"/api/v1/interoperability/fhir/{version}/profiles/"
+        f"{household['profile']['id']}/export",
+        headers=household["headers"],
+    )
+    assert response.status_code == 200, response.text
+    bundle = response.json()
+    assert bundle["resourceType"] == "Bundle"
+    assert bundle["type"] == "collection"
+    resources = _resources(bundle)
+    assert set(resources) == {
+        "Patient",
+        "Medication",
+        "MedicationRequest",
+        "MedicationAdministration",
+    }
+
+    request = resources["MedicationRequest"][0]
+    administration = resources["MedicationAdministration"][0]
+    expected_reference = f"urn:uuid:{household['medication']['id']}"
+    if version == "R4":
+        assert request["medicationReference"]["reference"] == expected_reference
+        assert administration["medicationReference"]["reference"] == expected_reference
+        assert "effectiveDateTime" in administration
+        assert "occurenceDateTime" not in administration
+        assert "medication" not in request
+    else:
+        assert request["medication"]["reference"]["reference"] == expected_reference
+        assert administration["medication"]["reference"]["reference"] == expected_reference
+        assert "occurenceDateTime" in administration
+        assert "effectiveDateTime" not in administration
+        assert "effectiveDosePeriod" in request
+        assert "medicationReference" not in request
+    assert request["subject"]["reference"] == f"urn:uuid:{household['profile']['id']}"
+    assert request["extension"][0]["url"].endswith("/schedule-v2")
+    assert administration["request"]["reference"] == f"urn:uuid:{fixed_regimen['id']}"
+
+
+def test_fhir_r5_not_done_reason_is_a_codeable_concept(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    schedule = client.get(
+        "/api/v1/schedule/today", headers=household["headers"]
+    ).json()
+    target = next(item for item in schedule if item["regimen_id"] == fixed_regimen["id"])
+    skipped = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "action": "skipped",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert skipped.status_code == 201, skipped.text
+
+    bundle = client.get(
+        f"/api/v1/interoperability/fhir/R5/profiles/"
+        f"{household['profile']['id']}/export",
+        headers=household["headers"],
+    ).json()
+    administration = _resources(bundle)["MedicationAdministration"][0]
+    assert administration["status"] == "not-done"
+    assert administration["statusReason"] == [
+        {"text": "DoseHearth resolution: skipped"}
+    ]
+
+
+def _r4_import_bundle(medication_wording: str) -> dict:
+    return {
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "fullUrl": "urn:uuid:medication-source",
+                "resource": {
+                    "resourceType": "Medication",
+                    "id": "medication-source",
+                    "code": {"text": medication_wording},
+                },
+            },
+            {
+                "resource": {
+                    "resourceType": "MedicationRequest",
+                    "id": "request-source",
+                    "status": "active",
+                    "intent": "order",
+                    "medicationReference": {"reference": "urn:uuid:medication-source"},
+                    "dosageInstruction": [
+                        {
+                            "text": "Take one tablet at 08:00",
+                            "doseAndRate": [
+                                {"doseQuantity": {"value": 1, "unit": "tablet"}}
+                            ],
+                        }
+                    ],
+                }
+            },
+        ],
+    }
+
+
+def test_fhir_import_is_encrypted_review_only_and_cannot_change_the_reviewed_dose(
+    client: TestClient,
+    household: dict,
+) -> None:
+    imported = client.post(
+        f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/imports",
+        headers=household["headers"],
+        json=_r4_import_bundle(household["medication"]["exact_wording"]),
+    )
+    assert imported.status_code == 201, imported.text
+    item = imported.json()
+    assert item["status"] == "needs_review"
+    assert item["proposed_fields"]["requests"][0]["dose_quantity"] == "1"
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
+
+    with db.session_scope() as session:
+        raw = session.execute(
+            text("SELECT source_payload FROM interop_imports WHERE id = :id"),
+            {"id": item["id"].replace("-", "")},
+        ).scalar_one()
+    assert raw.startswith("dh1:")
+    assert household["medication"]["exact_wording"] not in raw
+
+    reviewed = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/review",
+        headers=household["headers"],
+        json={
+            "request_index": 0,
+            "medication_exact_wording": household["medication"]["exact_wording"],
+            "instructions_as_written": "Take one tablet at 08:00",
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+        },
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["status"] == "reviewed"
+
+    regimen = {
+        "profile_id": household["profile"]["id"],
+        "medication_id": household["medication"]["id"],
+        "instructions_as_written": "Take one tablet at 08:00",
+        "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+        "home_timezone": "Asia/Kolkata",
+        "dose_quantity": "2",
+        "dose_unit": "tablet",
+        "start_at": datetime.now(UTC).isoformat(),
+    }
+    mismatch = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/activate",
+        headers=household["headers"],
+        json={"regimen": regimen},
+    )
+    assert mismatch.status_code == 409
+    assert "prescribed quantity" in mismatch.json()["detail"]
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
+
+    activated = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/activate",
+        headers=household["headers"],
+        json={"regimen": {**regimen, "dose_quantity": "1"}},
+    )
+    assert activated.status_code == 201, activated.text
+    imports = client.get(
+        "/api/v1/interoperability/fhir/imports", headers=household["headers"]
+    ).json()
+    assert imports[0]["status"] == "activated"
+    replay = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/activate",
+        headers=household["headers"],
+        json={"regimen": {**regimen, "dose_quantity": "1"}},
+    )
+    assert replay.status_code == 409
+
+
+def test_fhir_import_rejects_unbounded_or_non_medication_bundles(
+    client: TestClient,
+    household: dict,
+) -> None:
+    response = client.post(
+        f"/api/v1/interoperability/fhir/R5/profiles/{household['profile']['id']}/imports",
+        headers=household["headers"],
+        json={
+            "resourceType": "Bundle",
+            "entry": [{"resource": {"resourceType": "Observation", "id": "one"}}],
+        },
+    )
+    assert response.status_code == 422
+    assert "no MedicationRequest" in response.json()["detail"]

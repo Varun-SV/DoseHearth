@@ -26,6 +26,28 @@ class _FailingScopePruner implements ProfileCachePruner {
 }
 
 void main() {
+  test('profile capability contract round-trips and fails closed', () {
+    final ProfileScope scope = ProfileScope.fromJson(<String, Object?>{
+      'mode': 'delegated',
+      'profile_ids': <Object?>['profile-1'],
+      'capabilities': <Object?>[
+        <String, Object?>{
+          'profile_id': 'profile-1',
+          'actions': <Object?>['view_schedule', 'log_dose'],
+          'record_categories': <Object?>['medications', 'doses'],
+          'expires_at': DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+        },
+      ],
+    });
+
+    expect(scope.allows('profile-1', 'log_dose', 'doses'), isTrue);
+    expect(scope.allowsAny('log_dose', 'doses'), isTrue);
+    expect(scope.allows('profile-1', 'view_documents', 'documents'), isFalse);
+    expect(scope.allowsAny('view_attention', 'doses'), isFalse);
+    expect(ProfileScope.fromJson(scope.toJson()).capabilityFingerprint,
+        scope.capabilityFingerprint);
+  });
+
   test('revoked persisted session fails closed and clears scoped cache', () async {
     final FakeSecureStore store = FakeSecureStore();
     final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
@@ -161,6 +183,60 @@ void main() {
     expect(store.values.containsKey('native-reminder-action/action-2'), isFalse);
     expect(store.values.containsKey('delivered-reminder/request-2'), isFalse);
     expect(controller.session?.profileScope.profileIds, <String>['profile-1']);
+  });
+
+  test('capability-only revocation clears all cached medical data', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
+    const ProfileCapability broad = ProfileCapability(
+      profileId: 'profile-1',
+      actions: <String>['view_schedule', 'log_dose'],
+      recordCategories: <String>['medications', 'doses'],
+    );
+    const ProfileCapability reduced = ProfileCapability(
+      profileId: 'profile-1',
+      actions: <String>['view_schedule'],
+      recordCategories: <String>['medications'],
+    );
+    final AuthSession stored = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      capabilities: const <ProfileCapability>[broad],
+    );
+    await persistence.saveServerUrl(stored.serverUrl);
+    await persistence.saveSession(stored);
+    store.values['cache.profile:profile-1:today'] = 'sensitive-cache';
+    store.values['outbox/device-1:1'] = 'pending-dose';
+
+    final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
+      ..principal = const PrincipalSnapshot(
+        accountId: 'account-1',
+        householdId: 'household-1',
+        loginName: 'caregiver',
+        displayName: 'Caregiver',
+        role: 'caregiver',
+        passwordResetRequired: false,
+        profileScope: ProfileScope(
+          mode: ProfileScopeMode.delegated,
+          profileIds: <String>['profile-1'],
+          capabilities: <ProfileCapability>[reduced],
+        ),
+      );
+    final AuthController controller = AuthController(
+      persistence: persistence,
+      cachePruner: SecureProfileCachePruner(store),
+      apiFactory: (_) => api,
+    );
+
+    await controller.initialize();
+
+    expect(controller.phase, AuthPhase.signedIn);
+    expect(store.values.containsKey('cache.profile:profile-1:today'), isFalse);
+    expect(store.values.containsKey('outbox/device-1:1'), isFalse);
+    expect(
+      controller.session!.profileScope.allows('profile-1', 'log_dose', 'doses'),
+      isFalse,
+    );
   });
 
   test('scope-pruning failure signs out instead of restoring broader access', () async {

@@ -22,8 +22,9 @@ from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy import DateTime, Engine, Numeric, String, create_engine, event
+from sqlalchemy import DateTime, Engine, Numeric, String, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.types import TypeDecorator
 
@@ -103,6 +104,10 @@ def database_url() -> str:
     return f"sqlite+pysqlite:///{DEFAULT_SQLITE_PATH}"
 
 
+def migration_database_url() -> str:
+    return os.getenv("DOSEHEARTH_MIGRATION_DATABASE_URL", "").strip() or database_url()
+
+
 def create_db_engine(url: str | None = None) -> Engine:
     # Keep ``Base.metadata`` complete even in one-shot tools and isolated
     # migration tests that do not import the FastAPI router graph first.
@@ -134,6 +139,7 @@ def _configure_sqlite(engine: Engine) -> None:
 
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
+_migration_engine: Engine | None = None
 
 
 def get_engine() -> Engine:
@@ -150,19 +156,43 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+def get_migration_engine() -> Engine:
+    global _migration_engine
+    resolved = migration_database_url()
+    if resolved == database_url():
+        return get_engine()
+    if _migration_engine is None:
+        _migration_engine = create_db_engine(resolved)
+    return _migration_engine
+
+
 def configure(engine: Engine) -> None:
     """Bind the process to a specific engine. Used by the tests and by the
     native launcher, which resolves its own storage path."""
 
-    global _engine, _session_factory
+    global _engine, _migration_engine, _session_factory
     _engine = engine
+    _migration_engine = engine
     _session_factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
 
 
+def set_household_context(session: Session, household_id: UUID) -> None:
+    """Set the transaction-local PostgreSQL RLS tenant before sensitive queries."""
+
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        session.execute(
+            text("SELECT set_config('app.household_id', :household_id, true)"),
+            {"household_id": str(household_id)},
+        )
+    session.info["dosehearth_household_id"] = household_id
+
+
 @contextmanager
-def session_scope() -> Iterator[Session]:
+def session_scope(household_id: UUID | None = None) -> Iterator[Session]:
     session = get_session_factory()()
     try:
+        if household_id is not None:
+            set_household_context(session, household_id)
         yield session
         session.commit()
     except Exception:

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.ai_provider import AIProviderError, discover_models, normalize_base_url
+from dosehearth.ai_provider import AIProviderError, discover_models, ensure_local_base_url
 from dosehearth.auth import RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import AiSettings
@@ -156,7 +156,7 @@ def update_ai_settings(
         raw = (payload.base_url or "").strip()
         if raw:
             try:
-                normalized_base_url = normalize_base_url(raw)
+                normalized_base_url = ensure_local_base_url(raw)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             endpoint_changed = normalized_base_url != previous_base_url

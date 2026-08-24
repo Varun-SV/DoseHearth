@@ -14,7 +14,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+)
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, RoutineAnchor
@@ -36,6 +39,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         id=regimen.id,
         profile_id=regimen.profile_id,
         medication_id=regimen.medication_id,
+        prescription_version_id=regimen.prescription_version_id,
         medication_wording=regimen.medication.exact_wording,
         status=regimen.status,
         schedule=schedule,
@@ -61,10 +65,18 @@ def list_regimens(
 ) -> list[RegimenResponse]:
     statement = select(Regimen).where(Regimen.household_id == principal.household_id)
     if profile_id is not None:
-        require_profile_access(session, principal, profile_id)
+        require_profile_capability(
+            session,
+            principal,
+            profile_id,
+            action="view_schedule",
+            category="medications",
+        )
         statement = statement.where(Regimen.profile_id == profile_id)
     else:
-        scope = accessible_profile_ids(session, principal)
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_schedule", category="medications"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -80,6 +92,18 @@ def create_regimen(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RegimenResponse:
+    return create_regimen_record(payload, principal, session)
+
+
+def create_regimen_record(
+    payload: RegimenCreate,
+    principal: RequireManager,
+    session: Session,
+    *,
+    prescription_version_id: UUID | None = None,
+) -> RegimenResponse:
+    """Shared activation path for manual and reviewed-document regimens."""
+
     profile = _get_profile(session, principal.household_id, payload.profile_id)
     medication = get_medication(session, principal.household_id, payload.medication_id)
     if profile.archived_at is not None:
@@ -144,6 +168,7 @@ def create_regimen(
         household_id=principal.household_id,
         profile_id=profile.id,
         medication_id=medication.id,
+        prescription_version_id=prescription_version_id,
         schedule_rule=payload.schedule.model_dump(mode="json"),
         dose_quantity=payload.dose_quantity,
         dose_unit=payload.dose_unit,
@@ -176,7 +201,13 @@ def create_regimen(
         "regimen.created",
         "regimen",
         regimen.id,
-        {"profile_id": str(profile.id), "medication_id": str(medication.id)},
+        {
+            "profile_id": str(profile.id),
+            "medication_id": str(medication.id),
+            "prescription_version_id": (
+                str(prescription_version_id) if prescription_version_id else None
+            ),
+        },
     )
     return _to_response(regimen)
 

@@ -23,6 +23,6 @@ Windows PowerShell:
 .\dosehearth.ps1 setup
 ```
 
-Run `doctor` first if setup reports a prerequisite problem. The command creates a random database password in `.env`, validates the Compose model, and starts the local stack. Review the generated configuration before enabling remote access.
+Run `doctor` first if setup reports a prerequisite problem. The command creates independent random PostgreSQL credentials for the administrator, runtime, migration, backup, and restore roles; creates separate encryption and backup secrets in `.env`; validates the Compose model; and starts the local stack. Copy the backup passphrase to a separate password manager before relying on backups, and review the generated configuration before enabling remote access.
 
 The management command never deletes Docker volumes. Read the public installation and operations documentation before proceeding.

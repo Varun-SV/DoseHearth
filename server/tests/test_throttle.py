@@ -195,7 +195,10 @@ def test_forwarded_header_identifies_the_client(
     )
     with db.session_scope() as session:
         recorded = session.scalars(select(LoginAttempt)).all()
-    assert [item.client_ip for item in recorded] == ["203.0.113.5"]
+    assert len(recorded) == 1
+    assert recorded[0].client_ip != "203.0.113.5"
+    assert recorded[0].client_ip is not None
+    assert len(recorded[0].client_ip) == 64
 
 
 def test_a_failed_login_prunes_old_attempts_too(
@@ -226,8 +229,10 @@ def test_old_attempts_are_pruned(client: TestClient) -> None:
         throttle.prune(session, now=now)
 
     with db.session_scope() as session:
-        remaining = {item.login_name for item in session.scalars(select(LoginAttempt))}
-    assert remaining == {"recent"}
+        remaining = list(session.scalars(select(LoginAttempt)))
+    assert len(remaining) == 1
+    assert remaining[0].occurred_at == now
+    assert remaining[0].login_name != "recent"
 
 
 def test_invalid_configuration_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

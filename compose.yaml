@@ -6,15 +6,21 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${DOSEHEARTH_POSTGRES_DB:-dosehearth}
-      POSTGRES_USER: ${DOSEHEARTH_POSTGRES_USER:-dosehearth}
-      POSTGRES_PASSWORD: ${DOSEHEARTH_POSTGRES_PASSWORD:?set DOSEHEARTH_POSTGRES_PASSWORD in .env}
+      POSTGRES_USER: ${DOSEHEARTH_POSTGRES_ADMIN_USER:-dosehearth_admin}
+      POSTGRES_PASSWORD: ${DOSEHEARTH_POSTGRES_ADMIN_PASSWORD:?set the PostgreSQL admin password in .env}
+      DOSEHEARTH_RUNTIME_DATABASE_USER: ${DOSEHEARTH_RUNTIME_DATABASE_USER:-dosehearth_runtime}
+      DOSEHEARTH_RUNTIME_DATABASE_PASSWORD: ${DOSEHEARTH_RUNTIME_DATABASE_PASSWORD:?set the runtime database password in .env}
+      DOSEHEARTH_MIGRATION_DATABASE_USER: ${DOSEHEARTH_MIGRATION_DATABASE_USER:-dosehearth_migrator}
+      DOSEHEARTH_MIGRATION_DATABASE_PASSWORD: ${DOSEHEARTH_MIGRATION_DATABASE_PASSWORD:?set the migration database password in .env}
+      DOSEHEARTH_BACKUP_DATABASE_USER: ${DOSEHEARTH_BACKUP_DATABASE_USER:-dosehearth_backup}
+      DOSEHEARTH_BACKUP_DATABASE_PASSWORD: ${DOSEHEARTH_BACKUP_DATABASE_PASSWORD:?set the backup database password in .env}
+      DOSEHEARTH_RESTORE_DATABASE_USER: ${DOSEHEARTH_RESTORE_DATABASE_USER:-dosehearth_restore}
+      DOSEHEARTH_RESTORE_DATABASE_PASSWORD: ${DOSEHEARTH_RESTORE_DATABASE_PASSWORD:?set the restore database password in .env}
     volumes:
-      # The server creates and owns its schema on first boot, so there is no
-      # init-time DDL mount. A second, hand-maintained copy of the schema would
-      # drift from the models and silently half-apply.
       - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/10-dosehearth-roles.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DOSEHEARTH_POSTGRES_USER:-dosehearth} -d ${DOSEHEARTH_POSTGRES_DB:-dosehearth}"]
+      test: ["CMD-SHELL", "pg_isready -U ${DOSEHEARTH_POSTGRES_ADMIN_USER:-dosehearth_admin} -d ${DOSEHEARTH_POSTGRES_DB:-dosehearth}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -26,7 +32,15 @@ services:
     environment:
       DOSEHEARTH_ENV: ${DOSEHEARTH_ENV:-production}
       DOSEHEARTH_DEPLOYMENT_MODE: ${DOSEHEARTH_DEPLOYMENT_MODE:-single_household}
-      DOSEHEARTH_DATABASE_URL: ${DOSEHEARTH_DATABASE_URL}
+      DOSEHEARTH_DATABASE_URL: postgresql+psycopg://${DOSEHEARTH_RUNTIME_DATABASE_USER:-dosehearth_runtime}:${DOSEHEARTH_RUNTIME_DATABASE_PASSWORD}@postgres:5432/${DOSEHEARTH_POSTGRES_DB:-dosehearth}
+      DOSEHEARTH_MIGRATION_DATABASE_URL: postgresql+psycopg://${DOSEHEARTH_MIGRATION_DATABASE_USER:-dosehearth_migrator}:${DOSEHEARTH_MIGRATION_DATABASE_PASSWORD}@postgres:5432/${DOSEHEARTH_POSTGRES_DB:-dosehearth}
+      DOSEHEARTH_RUNTIME_DATABASE_ROLE: ${DOSEHEARTH_RUNTIME_DATABASE_USER:-dosehearth_runtime}
+      DOSEHEARTH_BACKUP_DATABASE_ROLE: ${DOSEHEARTH_BACKUP_DATABASE_USER:-dosehearth_backup}
+      DOSEHEARTH_BACKUP_DATABASE_URL: postgresql+psycopg://${DOSEHEARTH_BACKUP_DATABASE_USER:-dosehearth_backup}:${DOSEHEARTH_BACKUP_DATABASE_PASSWORD}@postgres:5432/${DOSEHEARTH_POSTGRES_DB:-dosehearth}
+      DOSEHEARTH_BACKUP_ADMIN_DATABASE_URL: postgresql+psycopg://${DOSEHEARTH_RESTORE_DATABASE_USER:-dosehearth_restore}:${DOSEHEARTH_RESTORE_DATABASE_PASSWORD}@postgres:5432/${DOSEHEARTH_POSTGRES_DB:-dosehearth}
+      DOSEHEARTH_MASTER_KEY: ${DOSEHEARTH_MASTER_KEY:?set DOSEHEARTH_MASTER_KEY in .env}
+      DOSEHEARTH_BACKUP_PASSPHRASE: ${DOSEHEARTH_BACKUP_PASSPHRASE:?set DOSEHEARTH_BACKUP_PASSPHRASE in .env}
+      DOSEHEARTH_STATE_DIR: /var/lib/dosehearth
       DOSEHEARTH_ALLOWED_ORIGINS: ${DOSEHEARTH_ALLOWED_ORIGINS:-https://localhost}
       DOSEHEARTH_SESSION_HOURS: ${DOSEHEARTH_SESSION_HOURS:-12}
       DOSEHEARTH_PUSH_RELAY_ENABLED: ${DOSEHEARTH_PUSH_RELAY_ENABLED:-false}
@@ -34,11 +48,36 @@ services:
       DOSEHEARTH_LOGIN_MAX_ATTEMPTS: ${DOSEHEARTH_LOGIN_MAX_ATTEMPTS:-10}
       DOSEHEARTH_LOGIN_MAX_ATTEMPTS_PER_IP: ${DOSEHEARTH_LOGIN_MAX_ATTEMPTS_PER_IP:-50}
       DOSEHEARTH_LOGIN_WINDOW_MINUTES: ${DOSEHEARTH_LOGIN_WINDOW_MINUTES:-15}
+    volumes:
+      - server-data:/var/lib/dosehearth
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  relay:
+    profiles: ["relay"]
+    build:
+      context: ./relay
+    restart: unless-stopped
+    environment:
+      DOSEHEARTH_RELAY_MASTER_KEY: ${DOSEHEARTH_RELAY_MASTER_KEY:-}
+      DOSEHEARTH_RELAY_CLIENT_TOKENS: ${DOSEHEARTH_RELAY_CLIENT_TOKENS:-}
+      DOSEHEARTH_RELAY_FIREBASE_SERVICE_ACCOUNT_FILE: /run/secrets/firebase-service-account.json
+      DOSEHEARTH_RELAY_DATABASE: /var/lib/dosehearth-relay/relay.sqlite3
+      DOSEHEARTH_RELAY_REQUESTS_PER_MINUTE: ${DOSEHEARTH_RELAY_REQUESTS_PER_MINUTE:-120}
+      DOSEHEARTH_RELAY_SUBSCRIPTION_RETENTION_DAYS: ${DOSEHEARTH_RELAY_SUBSCRIPTION_RETENTION_DAYS:-180}
+    volumes:
+      - relay-data:/var/lib/dosehearth-relay
+    secrets:
+      - source: relay_firebase_service_account
+        target: firebase-service-account.json
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -72,3 +111,9 @@ volumes:
   postgres-data:
   caddy-data:
   caddy-config:
+  server-data:
+  relay-data:
+
+secrets:
+  relay_firebase_service_account:
+    file: ${DOSEHEARTH_RELAY_FIREBASE_SERVICE_ACCOUNT_FILE:-./secrets/firebase-service-account.json}

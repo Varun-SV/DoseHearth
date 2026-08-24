@@ -99,11 +99,17 @@ def manifest_versions(root: Path = REPO_ROOT) -> dict[str, str]:
     lock = json.loads((root / "web/package-lock.json").read_text(encoding="utf-8"))
     pyproject = (root / "server/pyproject.toml").read_text(encoding="utf-8")
     package = (root / "server/src/dosehearth/__init__.py").read_text(encoding="utf-8")
+    relay_project = (root / "relay/pyproject.toml").read_text(encoding="utf-8")
+    relay_package = (
+        root / "relay/src/dosehearth_relay/__init__.py"
+    ).read_text(encoding="utf-8")
     mobile = (root / "mobile/pubspec.yaml").read_text(encoding="utf-8")
 
     patterns = {
         "server/pyproject.toml": (pyproject, r'^version = "([^"]+)"$'),
         "server package": (package, r'^__version__ = "([^"]+)"$'),
+        "relay/pyproject.toml": (relay_project, r'^version = "([^"]+)"$'),
+        "relay package": (relay_package, r'^__version__ = "([^"]+)"$'),
         "mobile/pubspec.yaml": (mobile, r"^version: ([^+\s]+)(?:\+\d+)?$"),
     }
     versions: dict[str, str] = {
@@ -140,6 +146,16 @@ def apply(version: VersionInfo, build_number: int, root: Path = REPO_ROOT) -> No
     _replace_once(root / "server/pyproject.toml", r'^version = "[^"]+"$', f'version = "{version.value}"')
     _replace_once(
         root / "server/src/dosehearth/__init__.py",
+        r'^__version__ = "[^"]+"$',
+        f'__version__ = "{version.value}"',
+    )
+    _replace_once(
+        root / "relay/pyproject.toml",
+        r'^version = "[^"]+"$',
+        f'version = "{version.value}"',
+    )
+    _replace_once(
+        root / "relay/src/dosehearth_relay/__init__.py",
         r'^__version__ = "[^"]+"$',
         f'__version__ = "{version.value}"',
     )

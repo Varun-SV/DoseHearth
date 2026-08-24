@@ -9,7 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+)
 from dosehearth.auth import CurrentPrincipal
 from dosehearth.db import get_db
 from dosehearth.domain.scheduling import (
@@ -145,10 +148,18 @@ def get_schedule(
         raise HTTPException(status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days")
     try:
         if profile_id is not None:
-            require_profile_access(session, principal, profile_id)
+            require_profile_capability(
+                session,
+                principal,
+                profile_id,
+                action="view_schedule",
+                category="medications",
+            )
             scope = None
         else:
-            scope = accessible_profile_ids(session, principal)
+            scope = accessible_profile_ids_for_capability(
+                session, principal, action="view_schedule", category="medications"
+            )
         scheduled = _stored_schedule(
             session,
             principal,
@@ -204,7 +215,13 @@ def preview(
             if relative_rules and payload.profile_id is None:
                 raise ValueError("profile_id is required to preview relative rules")
             if payload.profile_id is not None:
-                require_profile_access(session, principal, payload.profile_id)
+                require_profile_capability(
+                    session,
+                    principal,
+                    payload.profile_id,
+                    action="view_schedule",
+                    category="medications",
+                )
 
             occurrences = []
             for rule in payload.schedule.rules:
@@ -318,10 +335,18 @@ def get_today(
     now = datetime.now(UTC)
     try:
         if profile_id is not None:
-            require_profile_access(session, principal, profile_id)
+            require_profile_capability(
+                session,
+                principal,
+                profile_id,
+                action="view_schedule",
+                category="medications",
+            )
             scope = None
         else:
-            scope = accessible_profile_ids(session, principal)
+            scope = accessible_profile_ids_for_capability(
+                session, principal, action="view_schedule", category="medications"
+            )
         scheduled = _stored_schedule(
             session,
             principal,

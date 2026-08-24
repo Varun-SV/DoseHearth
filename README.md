@@ -2,18 +2,20 @@
 
 DoseHearth is a self-hosted household medication and health-record platform in active development. Its target is a household-controlled server coordinating offline-capable Android and iOS clients, reviewed prescriptions, flexible inventory, reminders, escalation, and local document extraction.
 
-> **Project status:** pre-alpha. The server, web admin, and mobile clients implement the medication loop, including Schedule Model V2, validated occurrences, cross-device dose revisions, compensating inventory corrections, encrypted offline actions, native reminders, explicit travel contexts, and caregiver escalation. Verified backup/restore, document/OCR review, multi-household RLS, integrations/sharing, production mobile signing, and release qualification are not complete. Use synthetic data only.
+> **Project status:** pre-alpha. The executable product now includes the hardened medication loop, encrypted offline mobile actions/reminders, caregiver escalation, encrypted document/OCR review with explicit prescription activation, verified backup creation, emergency sharing, reviewed FHIR exchange, and PostgreSQL tenant isolation/provisioning. It is **not a dependable public release yet**: PostgreSQL replacement restore, HealthKit/Health Connect and the remaining product integrations, production mobile signing/real-device qualification, translations/accessibility, and independent security/safety/legal review remain open. Use synthetic data only.
 
 ## What makes DoseHearth different
 
-- A household-controlled, currently single-household server. Multi-household PostgreSQL/RLS is a release-blocking planned mode, not an advertised deployment mode yet.
+- A household-controlled server: embedded SQLite for one household, or supervised PostgreSQL with forced RLS, separated database roles, tenant-aware login, and operator provisioning for multiple households.
 - Independent adults, children, dependent adults, pets, and time-limited caregivers in one permission model.
 - Flexible inventory for tablets, strips, blister packs, bottles, liquids, puffs, patches, sachets, ampoules, and custom units.
 - Stock forecasts derived from active prescriptions; physical stock changes only after a confirmed dose or explicit inventory transaction.
 - Deterministic calendar, elapsed, PRN, cycle, alternating, taper, and routine-relative schedule rules with stable logical occurrence identity.
 - Append-only dose revisions with cross-device conflicts and compensating inventory corrections.
 - Offline native reminders and writes, re-alert/escalation, an in-app caregiver inbox, SMTP, and signed generic webhooks.
-- Planned for the dependable release: verified backups and reviewed multilingual OCR/document extraction.
+- Encrypted immutable documents, phone/server OCR proposals, mandatory field review, prescription versions, schedule preview, and explicit activation.
+- Encrypted backups with automatic disposable restore verification, scheduled local/WebDAV/S3 delivery, backup-health Attention, and a guarded offline SQLite restore path.
+- Expiring selective emergency summaries and human-reviewed FHIR R4/R5 import/export.
 - No cloud AI dependency and no medical advice, diagnosis, interaction checking, or automated dosage changes.
 
 ## Repository layout
@@ -31,7 +33,7 @@ Public project documentation is built from `docs/` and is intended for `https://
 
 ## Quick start
 
-Docker Compose is the currently implemented developer integration path; no end-user installer has been released. The server creates its own schema on first boot, so there is no migration step to run. Qualified releases will provide Docker-free native services: embedded SQLite for a single household, and bundled managed PostgreSQL by default or external PostgreSQL for multi-household and care-organization installations. Docker remains optional in that target architecture.
+Docker Compose is the currently implemented evaluation path. The release workflows also build and lifecycle-test Docker-free native services for Windows, macOS, and Linux, but those artifacts remain pre-alpha and may be unsigned. Native packages use embedded SQLite for a single household; the Compose/operator profile provides PostgreSQL multi-household isolation. Schema migration is automatic and refuses an upgrade unless a verified pre-upgrade backup can be created.
 
 ```bash
 cp .env.example .env

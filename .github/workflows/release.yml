@@ -29,6 +29,7 @@ jobs:
       apple_version: ${{ steps.version.outputs.apple_version }}
       windows_signing: ${{ steps.credentials.outputs.windows_signing }}
       mac_signing: ${{ steps.credentials.outputs.mac_signing }}
+      firebase_configured: ${{ steps.credentials.outputs.firebase_configured }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -53,6 +54,11 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_PRIVATE_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import os
@@ -84,6 +90,23 @@ jobs:
                       f"Incomplete {group} credential group; missing: {', '.join(missing)}"
                   )
               print(f"{group}={str(all(present)).lower()}")
+
+          firebase_names = (
+              "DOSEHEARTH_FIREBASE_API_KEY",
+              "DOSEHEARTH_FIREBASE_PROJECT_ID",
+              "DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID",
+              "DOSEHEARTH_FIREBASE_ANDROID_APP_ID",
+              "DOSEHEARTH_FIREBASE_IOS_APP_ID",
+          )
+          firebase_present = [bool(os.getenv(name)) for name in firebase_names]
+          if any(firebase_present) and not all(firebase_present):
+              missing = [
+                  name for name, exists in zip(firebase_names, firebase_present) if not exists
+              ]
+              raise SystemExit(
+                  "Incomplete Firebase mobile configuration; missing: " + ", ".join(missing)
+              )
+          print(f"firebase_configured={str(all(firebase_present)).lower()}")
           PY
       - name: Create or reuse a private draft release
         if: steps.version.outputs.release_enabled == 'true'
@@ -422,9 +445,33 @@ jobs:
       - name: Resolve Flutter dependencies
         run: flutter pub get
       - name: Build release-mode APK
-        run: flutter build apk --release
+        env:
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
+        run: >-
+          flutter build apk --release
+          --dart-define=DOSEHEARTH_FIREBASE_API_KEY=$DOSEHEARTH_FIREBASE_API_KEY
+          --dart-define=DOSEHEARTH_FIREBASE_PROJECT_ID=$DOSEHEARTH_FIREBASE_PROJECT_ID
+          --dart-define=DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID=$DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID
+          --dart-define=DOSEHEARTH_FIREBASE_ANDROID_APP_ID=$DOSEHEARTH_FIREBASE_ANDROID_APP_ID
+          --dart-define=DOSEHEARTH_FIREBASE_IOS_APP_ID=$DOSEHEARTH_FIREBASE_IOS_APP_ID
       - name: Build release-mode AAB
-        run: flutter build appbundle --release
+        env:
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
+        run: >-
+          flutter build appbundle --release
+          --dart-define=DOSEHEARTH_FIREBASE_API_KEY=$DOSEHEARTH_FIREBASE_API_KEY
+          --dart-define=DOSEHEARTH_FIREBASE_PROJECT_ID=$DOSEHEARTH_FIREBASE_PROJECT_ID
+          --dart-define=DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID=$DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID
+          --dart-define=DOSEHEARTH_FIREBASE_ANDROID_APP_ID=$DOSEHEARTH_FIREBASE_ANDROID_APP_ID
+          --dart-define=DOSEHEARTH_FIREBASE_IOS_APP_ID=$DOSEHEARTH_FIREBASE_IOS_APP_ID
       - name: Verify and stage Android release assets
         shell: bash
         run: |
@@ -454,6 +501,64 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ios-mobile:
+    name: iOS unsigned qualification asset
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Apply coordinated product version
+        run: >-
+          python ../scripts/release/versioning.py apply
+          --version "${{ needs.prepare.outputs.version }}"
+          --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Build standard-notification iOS application without signing
+        env:
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
+        run: >-
+          flutter build ios --release --no-codesign
+          --dart-define=DOSEHEARTH_FIREBASE_API_KEY=$DOSEHEARTH_FIREBASE_API_KEY
+          --dart-define=DOSEHEARTH_FIREBASE_PROJECT_ID=$DOSEHEARTH_FIREBASE_PROJECT_ID
+          --dart-define=DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID=$DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID
+          --dart-define=DOSEHEARTH_FIREBASE_ANDROID_APP_ID=$DOSEHEARTH_FIREBASE_ANDROID_APP_ID
+          --dart-define=DOSEHEARTH_FIREBASE_IOS_APP_ID=$DOSEHEARTH_FIREBASE_IOS_APP_ID
+      - name: Stage the explicitly unsigned qualification artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/ios/iphoneos/Runner.app
+          test -d "$app"
+          mkdir -p dist/ios
+          target="dist/ios/DoseHearth-Mobile-${{ needs.prepare.outputs.version }}-ios-UNSIGNED-QUALIFICATION.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$target"
+          test -s "$target"
+      - name: Upload iOS qualification asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-ios
+          path: mobile/dist/ios/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: needs.prepare.outputs.release_enabled == 'true'
     needs:
@@ -461,6 +566,7 @@ jobs:
       - native-server
       - docker-bundles
       - android-mobile
+      - ios-mobile
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

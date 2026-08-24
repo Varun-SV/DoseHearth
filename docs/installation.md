@@ -2,7 +2,9 @@
 
 ## Release availability
 
-DoseHearth currently publishes early pre-alpha release assets for Windows, macOS, Linux, Docker, and Android. These builds are for evaluation and must not be used with production health data.
+DoseHearth's coordinated pipeline can publish early pre-alpha assets for Windows, macOS, Linux,
+Docker, Android, and an explicitly unsigned iOS qualification archive. These builds are for
+evaluation and must not be used with production health data.
 
 !!! success "Official installers are Docker-free"
     A published DoseHearth installer contains the server executable, the local web administration interface, and background-service integration. Installing Docker is **not** a prerequisite.
@@ -14,6 +16,10 @@ DoseHearth currently publishes early pre-alpha release assets for Windows, macOS
 | macOS PKG or portable ZIP | Intel, Apple silicon | No |
 | Linux DEB, RPM, pacman `.pkg.tar.zst`, or TAR.GZ | x64, ARM64 | No |
 | Docker Compose | x64, ARM64 | Yes; optional operator route |
+
+Android release-mode APK/AAB assets are development-signed unless the permanent update key is
+configured. The iOS `UNSIGNED-QUALIFICATION` archive is a build gate, not an installable iPhone
+distribution; TestFlight/device installation requires Apple signing and provisioning.
 
 The [Downloads](downloads.md) page lists the assets from the most recent published release, grouped by platform, and is regenerated whenever a release is published. Only assets attached to a published, versioned [GitHub Release](https://github.com/Varun-SV/DoseHearth/releases) are official downloads. Expiring Actions artifacts and developer bundles are not installers.
 
@@ -43,7 +49,28 @@ To inspect or rebuild the package, extract the matching `DoseHearth-Server-<vers
 - Displays a clear early-release warning when the platform publisher certificate is not yet configured.
 - On Windows MSI installs, adds a per-user notification-area controller that starts at sign-in.
 
-The native package uses the embedded SQLite profile and creates the database on first start. The first-run wizard then creates the household and its first manager account. Selecting managed or external PostgreSQL for multi-household and care-organization installations is still configured by hand through `DOSEHEARTH_DATABASE_URL`.
+The native package uses the embedded SQLite single-household profile and creates the database on first start. The first-run wizard then creates the household and its first manager account.
+
+PostgreSQL multi-household deployments use separate runtime, migration, backup, and restore roles
+and URLs. The Compose bootstrap creates those roles; migrations force RLS; startup verifies the
+runtime role cannot bypass or own protected tables. A supervised operator provisions each tenant
+with the migration connection while the application is stopped or under an operator change window:
+
+```bash
+export DOSEHEARTH_DEPLOYMENT_MODE=multi_household
+export DOSEHEARTH_MIGRATION_DATABASE_URL='postgresql+psycopg://...'
+dosehearth-server tenant create \
+  --name 'Example household' \
+  --slug example-home \
+  --timezone Europe/London \
+  --manager-login manager \
+  --manager-name 'Household manager' \
+  --password-file /protected/initial-password
+```
+
+The initial manager must replace that handover password. Mobile/web login on a shared server also
+requires the household slug. Multi-household live replacement restore is not implemented, so this
+mode remains pre-alpha despite its enforced isolation and provisioning path.
 
 ## Current source evaluation
 

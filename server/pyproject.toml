@@ -9,6 +9,7 @@ description = "Self-hosted DoseHearth API and deterministic medication domain en
 requires-python = ">=3.12"
 dependencies = [
   "alembic==1.19.0",
+  "cryptography==50.0.0",
   "fastapi==0.141.1",
   "httpx==0.28.1",
   "pydantic==2.13.4",

@@ -9,7 +9,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+    require_regimen_access,
+)
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import (
@@ -20,7 +24,10 @@ from dosehearth.models import (
     PushSubscription,
     ReminderState,
 )
-from dosehearth.notification_delivery import register_push_provider_token
+from dosehearth.notification_delivery import (
+    register_push_provider_token,
+    unregister_push_subscription,
+)
 from dosehearth.schemas import (
     CaregiverAlertResponse,
     NotificationDeliveryResponse,
@@ -55,6 +62,13 @@ def log_interaction(
     session: Session = Depends(get_db),
 ) -> ReminderInteractionResponse:
     regimen = require_regimen_access(session, principal, payload.regimen_id)
+    require_profile_capability(
+        session,
+        principal,
+        regimen.profile_id,
+        action="log_dose",
+        category="doses",
+    )
     try:
         recorded = record_reminder_interaction(
             session,
@@ -114,7 +128,7 @@ def _alert_response(alert: CaregiverAlert) -> CaregiverAlertResponse:
 
 @router.get("/inbox", response_model=list[CaregiverAlertResponse])
 def caregiver_inbox(
-    principal: RequireManager,
+    principal: RequireCaregiver,
     include_resolved: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     session: Session = Depends(get_db),
@@ -122,7 +136,12 @@ def caregiver_inbox(
     statement = select(CaregiverAlert).where(
         CaregiverAlert.household_id == principal.household_id
     )
-    scope = accessible_profile_ids(session, principal)
+    scope = accessible_profile_ids_for_capability(
+        session,
+        principal,
+        action="view_attention",
+        category="doses",
+    )
     if scope is not None:
         if not scope:
             return []
@@ -141,7 +160,7 @@ def caregiver_inbox(
 )
 def acknowledge_alert(
     alert_id: UUID,
-    principal: RequireManager,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> CaregiverAlertResponse:
     alert = session.scalar(
@@ -154,7 +173,13 @@ def acknowledge_alert(
     )
     if alert is None:
         raise HTTPException(status_code=404, detail="caregiver alert not found")
-    require_profile_access(session, principal, alert.profile_id)
+    require_profile_capability(
+        session,
+        principal,
+        alert.profile_id,
+        action="acknowledge_attention",
+        category="doses",
+    )
     if alert.status == "resolved":
         raise HTTPException(status_code=409, detail="caregiver alert is already resolved")
     moment = datetime.now(UTC)
@@ -204,7 +229,7 @@ def advance(
 
 @router.get("/push-registration", response_model=PushRegistrationStatus)
 def push_registration_status(
-    principal: RequireManager,
+    principal: RequireCaregiver,
     device_id: UUID = Query(...),
     session: Session = Depends(get_db),
 ) -> PushRegistrationStatus:
@@ -232,7 +257,7 @@ def push_registration_status(
 )
 def register_push_subscription(
     payload: PushSubscriptionRegister,
-    principal: RequireManager,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> PushSubscription:
     settings = session.get(NotificationSettings, principal.household_id)
@@ -298,6 +323,25 @@ def disable_push_subscription(
         )
     )
     if row is not None:
+        settings = session.get(NotificationSettings, principal.household_id)
+        if row.enabled and settings is not None:
+            try:
+                unregister_push_subscription(settings, opaque_handle=row.opaque_handle)
+            except Exception as error:
+                # The device loses local authority immediately even if the
+                # relay is offline. Reference relays also prune inactive
+                # handles; the audit trail records that prompt deletion was
+                # deferred without persisting provider-token material.
+                record_audit(
+                    session,
+                    principal.household_id,
+                    principal.account_id,
+                    "notification.push_subscription_cleanup_deferred",
+                    "push_subscription",
+                    row.id,
+                    {"error_type": type(error).__name__},
+                    security_mandatory=True,
+                )
         row.enabled = False
         row.updated_at = datetime.now(UTC)
         record_audit(

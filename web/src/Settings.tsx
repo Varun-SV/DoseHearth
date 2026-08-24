@@ -9,9 +9,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, api, type ServerStatus } from "./api";
 import { AiProviderSection } from "./SettingsAi";
+import { BackupsPanel } from "./SettingsBackups";
 import {
   AboutSection,
-  BackupsSection,
   GeneralSection,
   HouseholdSection,
   IntegrationsSection,
@@ -106,7 +106,7 @@ export function Settings({ onOpenPeople }: { onOpenPeople?: () => void } = {}) {
           ) : section === "security" ? (
             <SecuritySection status={status} onOpenPeople={openPeople} />
           ) : section === "backups" ? (
-            <BackupsSection status={status} />
+            <BackupsPanel status={status} />
           ) : section === "integrations" ? (
             <IntegrationsSection status={status} onOpenAi={openAi} />
           ) : (

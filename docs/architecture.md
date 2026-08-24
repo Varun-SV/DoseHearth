@@ -35,14 +35,14 @@ flowchart TB
 
 | Layer | Initial choice | Reason |
 | --- | --- | --- |
-| Mobile | Flutter plus narrow native Android/iOS bridges | One shared product surface while retaining exact-alarm, full-screen intent, notification action, HealthKit, and Health Connect integrations |
+| Mobile | Flutter plus narrow native Android/iOS bridges | One shared product surface with native alarms, notification actions, encrypted storage, push, and room for the still-pending HealthKit/Health Connect adapters |
 | Web | React + TypeScript + Vite | Mature administration UI ecosystem and static deployment |
 | API | FastAPI + Pydantic | Explicit contracts, strong Python local-AI ecosystem, and generated OpenAPI |
 | Server data | Embedded SQLite for single-household mode; PostgreSQL for multi-household and care-organization mode | Keeps a family installation self-contained while retaining database-enforced tenant isolation where multiple households share a server |
 | Mobile store | Encrypted SQLite | Offline schedules, actions, outbox, and emergency card |
 | Deployment | Native operating-system service as the default release target; Docker Compose remains optional | Supports nontechnical family installation without removing the container route used by home labs and NAS systems |
-| OCR | Adapter interface, PaddleOCR-family first | Offline multilingual baseline; all output passes through review |
-| Vision extraction | Small quantized VLM adapter | Optional second pass for difficult layouts on roughly 6 GB VRAM |
+| OCR | Native ML Kit plus server Tesseract/Poppler/ImageMagick | Offline phone/CPU baseline; all output remains an untrusted review proposal |
+| Structured extraction | Private-network OpenAI-compatible JSON-schema adapter | Optional local-model proposals with no activation authority; GPU profiles remain unqualified |
 
 Models are replaceable plugins, never business-rule authorities.
 

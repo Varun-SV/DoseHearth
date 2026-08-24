@@ -88,6 +88,7 @@ class AuthController extends ChangeNotifier {
     required String serverUrl,
     required String loginName,
     required String password,
+    String? householdSlug,
     bool allowInsecureHttp = false,
   }) async {
     if (_busy || _refreshing || _localTransitionInProgress) return;
@@ -105,6 +106,7 @@ class AuthController extends ChangeNotifier {
       final AuthSession next = await api.login(
         loginName: loginName.trim(),
         password: password,
+        householdSlug: householdSlug,
       );
 
       _beginAuthorizationTransition();
@@ -292,11 +294,16 @@ class AuthController extends ChangeNotifier {
   ) async {
     if (!_operationIsCurrent(current, operationGeneration)) return false;
     final AuthSession next = current.withPrincipal(principal);
+    final bool profileMembershipChanged =
+        current.profileScope.mode != next.profileScope.mode ||
+        !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
+    final bool capabilityChanged = current.profileScope.capabilityFingerprint !=
+        next.profileScope.capabilityFingerprint;
     final bool authorizationChanged =
         current.role != next.role ||
         current.passwordResetRequired != next.passwordResetRequired ||
-        current.profileScope.mode != next.profileScope.mode ||
-        !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
+        profileMembershipChanged ||
+        capabilityChanged;
 
     if (!authorizationChanged) {
       try {
@@ -340,7 +347,15 @@ class AuthController extends ChangeNotifier {
         }
       }
       await _persistence.clearSession();
-      await _pruneForScope(next.profileScope);
+      if (capabilityChanged) {
+        // Capability removal can make only one resource category inaccessible
+        // while the profile remains in scope. Existing cache keys are not yet
+        // category-aware, so discard them all instead of retaining data the
+        // refreshed grant no longer authorizes.
+        await _cachePruner.clearAll();
+      } else {
+        await _pruneForScope(next.profileScope);
+      }
     } on Object {
       await _failClosedAfterStorageFailure(
         message: 'Secure local authorization data could not be updated. Sign in again.',

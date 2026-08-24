@@ -8,6 +8,7 @@ closed.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -17,6 +18,30 @@ from sqlalchemy.orm import Session
 from dosehearth.access_models import AccountProfileLink, ProfileAccessGrant
 from dosehearth.auth import Principal
 from dosehearth.models import Medication, Profile, Regimen
+
+PROFILE_GRANT_ACTIONS = frozenset(
+    {
+        "view_schedule",
+        "log_dose",
+        "view_inventory",
+        "manage_inventory",
+        "view_documents",
+        "upload_documents",
+        "view_records",
+        "view_attention",
+        "acknowledge_attention",
+        "create_emergency_share",
+    }
+)
+PROFILE_RECORD_CATEGORIES = frozenset(
+    {"medications", "doses", "inventory", "documents", "records", "emergency"}
+)
+MEMBER_ACTIONS = PROFILE_GRANT_ACTIONS - {
+    "view_attention",
+    "acknowledge_attention",
+    "create_emergency_share",
+}
+MEMBER_CATEGORIES = PROFILE_RECORD_CATEGORIES
 
 
 def profile_scope_for_account(
@@ -44,17 +69,76 @@ def profile_scope_for_account(
         )
         return ("self", (profile_id,)) if profile_id is not None else ("none", ())
 
+    moment = datetime.now(UTC)
     profile_ids = tuple(
         session.scalars(
             select(ProfileAccessGrant.profile_id)
             .where(
                 ProfileAccessGrant.household_id == household_id,
                 ProfileAccessGrant.account_id == account_id,
+                ProfileAccessGrant.revoked_at.is_(None),
+                ProfileAccessGrant.valid_from <= moment,
+                (
+                    ProfileAccessGrant.expires_at.is_(None)
+                    | (ProfileAccessGrant.expires_at > moment)
+                ),
             )
             .order_by(ProfileAccessGrant.profile_id)
         )
     )
     return ("delegated", profile_ids) if profile_ids else ("none", ())
+
+
+def profile_capabilities_for_account(
+    session: Session,
+    household_id: UUID,
+    account_id: UUID,
+    role: str,
+) -> list[tuple[UUID, list[str], list[str], datetime | None]]:
+    """Return the exact current per-profile capability contract for clients."""
+
+    if role == "manager":
+        return []
+    if role == "member":
+        profile_id = session.scalar(
+            select(AccountProfileLink.profile_id).where(
+                AccountProfileLink.household_id == household_id,
+                AccountProfileLink.account_id == account_id,
+            )
+        )
+        return (
+            [
+                (
+                    profile_id,
+                    sorted(MEMBER_ACTIONS),
+                    sorted(MEMBER_CATEGORIES),
+                    None,
+                )
+            ]
+            if profile_id is not None
+            else []
+        )
+    moment = datetime.now(UTC)
+    grants = session.scalars(
+        select(ProfileAccessGrant)
+        .where(
+            ProfileAccessGrant.household_id == household_id,
+            ProfileAccessGrant.account_id == account_id,
+            ProfileAccessGrant.revoked_at.is_(None),
+            ProfileAccessGrant.valid_from <= moment,
+            (ProfileAccessGrant.expires_at.is_(None) | (ProfileAccessGrant.expires_at > moment)),
+        )
+        .order_by(ProfileAccessGrant.profile_id)
+    )
+    return [
+        (
+            grant.profile_id,
+            sorted(set(grant.actions)),
+            sorted(set(grant.record_categories)),
+            grant.expires_at,
+        )
+        for grant in grants
+    ]
 
 
 def accessible_profile_ids(session: Session, principal: Principal) -> set[UUID] | None:
@@ -69,6 +153,57 @@ def accessible_profile_ids(session: Session, principal: Principal) -> set[UUID] 
     if mode == "household":
         return None
     return set(profile_ids)
+
+
+def accessible_profile_ids_for_capability(
+    session: Session,
+    principal: Principal,
+    *,
+    action: str,
+    category: str,
+) -> set[UUID] | None:
+    """Return only profiles whose current grant carries both capabilities."""
+
+    if action not in PROFILE_GRANT_ACTIONS or category not in PROFILE_RECORD_CATEGORIES:
+        raise ValueError("unknown profile grant capability")
+    if principal.role == "manager":
+        return None
+    if principal.role == "member":
+        if action not in MEMBER_ACTIONS or category not in MEMBER_CATEGORIES:
+            return set()
+        return accessible_profile_ids(session, principal) or set()
+    moment = datetime.now(UTC)
+    grants = session.scalars(
+        select(ProfileAccessGrant).where(
+            ProfileAccessGrant.household_id == principal.household_id,
+            ProfileAccessGrant.account_id == principal.account_id,
+            ProfileAccessGrant.revoked_at.is_(None),
+            ProfileAccessGrant.valid_from <= moment,
+            (ProfileAccessGrant.expires_at.is_(None) | (ProfileAccessGrant.expires_at > moment)),
+        )
+    )
+    return {
+        grant.profile_id
+        for grant in grants
+        if action in grant.actions and category in grant.record_categories
+    }
+
+
+def require_profile_capability(
+    session: Session,
+    principal: Principal,
+    profile_id: UUID,
+    *,
+    action: str,
+    category: str,
+) -> Profile:
+    profile = require_profile_access(session, principal, profile_id)
+    allowed = accessible_profile_ids_for_capability(
+        session, principal, action=action, category=category
+    )
+    if allowed is not None and profile.id not in allowed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
+    return profile
 
 
 def require_profile_access(session: Session, principal: Principal, profile_id: UUID) -> Profile:
@@ -88,10 +223,18 @@ def require_profile_access(session: Session, principal: Principal, profile_id: U
     return profile
 
 
-def accessible_medication_ids(session: Session, principal: Principal) -> set[UUID] | None:
+def accessible_medication_ids(
+    session: Session,
+    principal: Principal,
+    *,
+    action: str = "view_schedule",
+    category: str = "medications",
+) -> set[UUID] | None:
     if principal.role == "manager":
         return None
-    profiles = accessible_profile_ids(session, principal)
+    profiles = accessible_profile_ids_for_capability(
+        session, principal, action=action, category=category
+    )
     if not profiles:
         return set()
     return set(
@@ -107,7 +250,12 @@ def accessible_medication_ids(session: Session, principal: Principal) -> set[UUI
 
 
 def require_medication_access(
-    session: Session, principal: Principal, medication_id: UUID
+    session: Session,
+    principal: Principal,
+    medication_id: UUID,
+    *,
+    action: str = "view_schedule",
+    category: str = "medications",
 ) -> Medication:
     medication = session.scalar(
         select(Medication).where(
@@ -117,7 +265,7 @@ def require_medication_access(
     )
     if medication is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="medication not found")
-    scope = accessible_medication_ids(session, principal)
+    scope = accessible_medication_ids(session, principal, action=action, category=category)
     if scope is not None and medication.id not in scope:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="medication not found")
     return medication
