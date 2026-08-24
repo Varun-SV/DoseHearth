@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from dosehearth import db
 from dosehearth.models import NotificationDelivery, NotificationSettings
@@ -297,6 +298,42 @@ def test_escalation_queues_every_selected_channel_and_inbox(
     assert current_snooze.status_code == 201, current_snooze.text
     assert current_snooze.json()["state_status"] == "acknowledged"
     assert current_snooze.json()["next_alert_at"] is None
+
+
+def test_advance_recovers_occurrences_missed_during_a_long_outage(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """advance_reminders looks back only 8 days by default. If the reminder
+    worker was down longer than that, an occurrence from early in the outage
+    must still be recovered on the next tick rather than silently skipped
+    forever because it fell outside every future 8-day window too."""
+
+    from dosehearth import db
+    from dosehearth.models import Household
+    from dosehearth.services import advance_reminders
+
+    now = datetime.now(UTC)
+    outage_start = now - timedelta(days=11)
+    missed_occurrence_at = now - timedelta(days=10)
+
+    with db.session_scope() as session:
+        household_row = session.scalars(select(Household)).one()
+        household_id = household_row.id
+        # Simulate a successful tick right before the outage began, so a
+        # watermark exists for the recovery tick to widen against.
+        advance_reminders(session, household_id, now=outage_start)
+        assert household_row.reminders_advanced_through == outage_start
+
+    _regimen(client, household, anchor=missed_occurrence_at)
+
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+    assert advanced.json()["alerts_created"] == 1
+
+    inbox = client.get("/api/v1/reminders/inbox", headers=household["headers"])
+    assert inbox.status_code == 200
+    assert len(inbox.json()) == 1
 
 
 def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(

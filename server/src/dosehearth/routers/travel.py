@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Regimen, TravelContext
+from dosehearth.models import Profile, Regimen, TravelContext
 from dosehearth.routers.household import _get_profile
 from dosehearth.schemas import (
     TravelContextCreate,
@@ -35,6 +35,22 @@ def _get_context(session: Session, household_id: UUID, context_id: UUID) -> Trav
     if context is None:
         raise HTTPException(status_code=404, detail="travel context not found")
     return context
+
+
+def _lock_profile_travel_contexts(session: Session, household_id: UUID, profile_id: UUID) -> None:
+    """Serialize travel-context writes for a profile.
+
+    The overlap check below is a plain SELECT: without a lock, two
+    concurrent transactions for the same profile can each see no
+    conflicting row and both proceed to write, leaving overlapping
+    contexts. Locking the profile row makes the check-then-write atomic
+    across transactions.
+    """
+    session.execute(
+        select(Profile.id)
+        .where(Profile.id == profile_id, Profile.household_id == household_id)
+        .with_for_update()
+    ).first()
 
 
 def _ensure_no_overlap(
@@ -100,6 +116,7 @@ def create_travel_context(
             status_code=409,
             detail="cannot add travel context to an archived profile",
         )
+    _lock_profile_travel_contexts(session, principal.household_id, payload.profile_id)
     _ensure_no_overlap(session, principal.household_id, payload)
 
     context = TravelContext(
@@ -221,6 +238,7 @@ def end_travel_context(
     context = _get_context(session, principal.household_id, context_id)
     if payload.effective_until <= context.effective_from:
         raise HTTPException(status_code=422, detail="end must be after effective_from")
+    _lock_profile_travel_contexts(session, principal.household_id, context.profile_id)
     following = session.scalar(
         select(TravelContext.effective_from)
         .where(
