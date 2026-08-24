@@ -10,9 +10,10 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import UTC
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, available_timezones
 
 import sqlalchemy as sa
 from alembic import op
@@ -25,13 +26,245 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _SCHEDULE_NAMESPACE = uuid.UUID("956d9a52-f891-5f89-9cb8-e4fbb3a35f3d")
+_MAX_LEGACY_INTERVAL_CANDIDATES = 2_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class _LegacyRegimen:
+    regimen_id: uuid.UUID
+    schedule_rule: dict[str, object]
+    start_at: datetime
+    home_timezone: str
+    timezone_behavior: str
+    rule_id: uuid.UUID
+    variant_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class _MigratedOccurrence:
+    occurrence_id: uuid.UUID
+    scheduled_at: datetime
+    nominal_slot: str
 
 
 def _derived_id(regimen_id: uuid.UUID | str, label: str) -> uuid.UUID:
     return uuid.uuid5(_SCHEDULE_NAMESPACE, f"{regimen_id}:{label}")
 
 
-def _upgrade_schedule_documents() -> None:
+def _uuid(value: uuid.UUID | str) -> uuid.UUID:
+    return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def _aware_datetime(value: datetime | str) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _timedelta_microseconds(value: timedelta) -> int:
+    return ((value.days * 86_400) + value.seconds) * 1_000_000 + value.microseconds
+
+
+def _valid_local_candidates(nominal: datetime, zone: ZoneInfo) -> list[datetime]:
+    candidates: dict[datetime, datetime] = {}
+    for fold in (0, 1):
+        aware = nominal.replace(tzinfo=zone, fold=fold)
+        utc_value = aware.astimezone(UTC)
+        round_trip = utc_value.astimezone(zone).replace(tzinfo=None)
+        if round_trip == nominal:
+            candidates[utc_value] = aware
+    return list(candidates.values())
+
+
+def _resolve_local_time(nominal: datetime, zone: ZoneInfo, policy: str) -> datetime:
+    candidates = _valid_local_candidates(nominal, zone)
+    if not candidates:
+        shifted = nominal
+        for _ in range(180):
+            shifted += timedelta(minutes=1)
+            candidates = _valid_local_candidates(shifted, zone)
+            if candidates:
+                break
+        else:
+            raise RuntimeError(f"could not resolve legacy local time {nominal!s} in {zone.key}")
+    ordered = sorted(candidates, key=lambda candidate: candidate.astimezone(UTC))
+    return ordered[0] if policy == "earlier" else ordered[-1]
+
+
+def _legacy_fixed_id(
+    regimen_id: uuid.UUID,
+    nominal: datetime,
+    zone_name: str,
+    scheduled_at: datetime,
+) -> uuid.UUID:
+    key = (
+        f"{regimen_id}:{regimen_id}:fixed:{nominal.isoformat()}:"
+        f"{zone_name}:{scheduled_at.isoformat()}:default"
+    )
+    return uuid.uuid5(_SCHEDULE_NAMESPACE, key)
+
+
+def _legacy_interval_id(
+    regimen_id: uuid.UUID,
+    index: int,
+    scheduled_at: datetime,
+) -> uuid.UUID:
+    key = (
+        f"{regimen_id}:{regimen_id}:interval:{index}:"
+        f"{scheduled_at.isoformat()}:default"
+    )
+    return uuid.uuid5(_SCHEDULE_NAMESPACE, key)
+
+
+def _v2_calendar_id(regimen: _LegacyRegimen, nominal_slot: str) -> uuid.UUID:
+    key = (
+        f"{regimen.regimen_id}:{regimen.rule_id}:calendar:"
+        f"{nominal_slot}:{regimen.variant_id}"
+    )
+    return uuid.uuid5(_SCHEDULE_NAMESPACE, key)
+
+
+def _v2_interval_id(regimen: _LegacyRegimen, index: int) -> uuid.UUID:
+    key = (
+        f"{regimen.regimen_id}:{regimen.rule_id}:interval:"
+        f"{index}:{regimen.variant_id}"
+    )
+    return uuid.uuid5(_SCHEDULE_NAMESPACE, key)
+
+
+def _map_legacy_fixed_occurrences(
+    regimen: _LegacyRegimen,
+    target_ids: set[uuid.UUID],
+    horizon: datetime,
+) -> dict[uuid.UUID, _MigratedOccurrence]:
+    raw = regimen.schedule_rule
+    local_times = tuple(time.fromisoformat(str(item)) for item in raw["local_times"])  # type: ignore[index]
+    weekdays = set(int(item) for item in raw.get("weekdays", range(7)))  # type: ignore[arg-type]
+    policy = str(raw.get("ambiguous_time_policy", "earlier"))
+    unresolved = set(target_ids)
+    mappings: dict[uuid.UUID, _MigratedOccurrence] = {}
+
+    zone_names = [regimen.home_timezone]
+    if regimen.timezone_behavior == "travel_local":
+        # V1 accepted a request-scoped travel timezone but did not persist it.
+        # Only legacy rows that need matching pay the cost of trying the other
+        # IANA zones, and we stop as soon as every historical ID is proven.
+        zone_names.extend(
+            name for name in sorted(available_timezones()) if name != regimen.home_timezone
+        )
+
+    start_utc = regimen.start_at.astimezone(UTC)
+    horizon_utc = horizon.astimezone(UTC)
+    for zone_name in zone_names:
+        if not unresolved:
+            break
+        zone = ZoneInfo(zone_name)
+        current = start_utc.astimezone(zone).date() - timedelta(days=1)
+        final = horizon_utc.astimezone(zone).date() + timedelta(days=1)
+        while current <= final and unresolved:
+            if current.weekday() in weekdays:
+                for local_time in local_times:
+                    nominal = datetime.combine(current, local_time)
+                    aware = _resolve_local_time(nominal, zone, policy)
+                    scheduled_at = aware.astimezone(UTC)
+                    if scheduled_at < start_utc or scheduled_at > horizon_utc:
+                        continue
+                    legacy_id = _legacy_fixed_id(
+                        regimen.regimen_id,
+                        nominal,
+                        zone_name,
+                        scheduled_at,
+                    )
+                    if legacy_id not in unresolved:
+                        continue
+                    nominal_slot = nominal.isoformat()
+                    mappings[legacy_id] = _MigratedOccurrence(
+                        occurrence_id=_v2_calendar_id(regimen, nominal_slot),
+                        scheduled_at=scheduled_at,
+                        nominal_slot=nominal_slot,
+                    )
+                    unresolved.remove(legacy_id)
+            current += timedelta(days=1)
+
+    if unresolved:
+        missing = ", ".join(sorted(str(item) for item in unresolved))
+        raise RuntimeError(
+            "cannot safely migrate legacy fixed occurrence IDs for regimen "
+            f"{regimen.regimen_id}: {missing}"
+        )
+    return mappings
+
+
+def _map_legacy_interval_occurrences(
+    regimen: _LegacyRegimen,
+    target_ids: set[uuid.UUID],
+    horizon: datetime,
+) -> dict[uuid.UUID, _MigratedOccurrence]:
+    raw = regimen.schedule_rule
+    anchor = _aware_datetime(raw["anchor_utc"]).astimezone(UTC)  # type: ignore[arg-type,index]
+    every = timedelta(hours=float(Decimal(str(raw["every_hours"]))))  # type: ignore[index]
+    interval_us = _timedelta_microseconds(every)
+    if interval_us <= 0:
+        raise RuntimeError(f"legacy regimen {regimen.regimen_id} has a non-positive interval")
+
+    offset_us = _timedelta_microseconds(regimen.start_at.astimezone(UTC) - anchor)
+    first_index = max(0, -(-offset_us // interval_us)) if offset_us > 0 else 0
+    horizon_utc = horizon.astimezone(UTC)
+    horizon_us = _timedelta_microseconds(horizon_utc - anchor)
+    last_index = horizon_us // interval_us if horizon_us >= 0 else -1
+    candidate_count = max(0, last_index - first_index + 1)
+    if candidate_count > _MAX_LEGACY_INTERVAL_CANDIDATES:
+        raise RuntimeError(
+            "cannot safely migrate legacy interval regimen "
+            f"{regimen.regimen_id}: {candidate_count} candidate occurrences exceed the "
+            f"migration safety limit of {_MAX_LEGACY_INTERVAL_CANDIDATES}"
+        )
+
+    unresolved = set(target_ids)
+    mappings: dict[uuid.UUID, _MigratedOccurrence] = {}
+    for index in range(first_index, last_index + 1):
+        if not unresolved:
+            break
+        scheduled_at = anchor + (every * index)
+        legacy_id = _legacy_interval_id(regimen.regimen_id, index, scheduled_at)
+        if legacy_id not in unresolved:
+            continue
+        mappings[legacy_id] = _MigratedOccurrence(
+            occurrence_id=_v2_interval_id(regimen, index),
+            scheduled_at=scheduled_at,
+            nominal_slot=f"interval:{index}",
+        )
+        unresolved.remove(legacy_id)
+
+    if unresolved:
+        missing = ", ".join(sorted(str(item) for item in unresolved))
+        raise RuntimeError(
+            "cannot safely migrate legacy interval occurrence IDs for regimen "
+            f"{regimen.regimen_id}: {missing}"
+        )
+    return mappings
+
+
+def _map_legacy_scheduled_occurrences(
+    regimen: _LegacyRegimen,
+    target_ids: set[uuid.UUID],
+    horizon: datetime,
+) -> dict[uuid.UUID, _MigratedOccurrence]:
+    kind = str(regimen.schedule_rule.get("kind"))
+    if kind == "fixed":
+        return _map_legacy_fixed_occurrences(regimen, target_ids, horizon)
+    if kind == "interval":
+        return _map_legacy_interval_occurrences(regimen, target_ids, horizon)
+    raise RuntimeError(
+        f"cannot map scheduled occurrence IDs for legacy schedule kind {kind!r}"
+    )
+
+
+def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
     connection = op.get_bind()
     regimens = sa.table(
         "regimens",
@@ -43,14 +276,25 @@ def _upgrade_schedule_documents() -> None:
         sa.column("timezone_behavior", sa.String()),
         sa.column("start_at", dosehearth.db.UtcDateTime()),
     )
+    legacy_regimens: dict[uuid.UUID, _LegacyRegimen] = {}
     rows = connection.execute(sa.select(regimens)).mappings()
     for row in rows:
         raw = row["schedule_rule"]
         if raw.get("version") == 2:
             continue
-        regimen_id = row["id"]
+        regimen_id = _uuid(row["id"])
         variant_id = _derived_id(regimen_id, "default-variant")
         rule_id = _derived_id(regimen_id, "default-rule")
+        start_at = _aware_datetime(row["start_at"])
+        legacy_regimens[regimen_id] = _LegacyRegimen(
+            regimen_id=regimen_id,
+            schedule_rule=dict(raw),
+            start_at=start_at,
+            home_timezone=row["home_timezone"],
+            timezone_behavior=row["timezone_behavior"],
+            rule_id=rule_id,
+            variant_id=variant_id,
+        )
         variant = {
             "variant_id": str(variant_id),
             "label": "Default dose",
@@ -61,9 +305,6 @@ def _upgrade_schedule_documents() -> None:
         }
         kind = raw.get("kind")
         if kind == "fixed":
-            start_at = row["start_at"]
-            if start_at.tzinfo is None:
-                start_at = start_at.replace(tzinfo=UTC)
             anchor_date = start_at.astimezone(ZoneInfo(row["home_timezone"])).date().isoformat()
             weekdays = list(raw.get("weekdays", range(7)))
             recurrence = (
@@ -114,12 +355,13 @@ def _upgrade_schedule_documents() -> None:
 
         connection.execute(
             regimens.update()
-            .where(regimens.c.id == regimen_id)
+            .where(regimens.c.id == row["id"])
             .values(schedule_rule={"version": 2, "dose_variants": [variant], "rules": [rule]})
         )
+    return legacy_regimens
 
 
-def _upgrade_dose_rows() -> None:
+def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None:
     connection = op.get_bind()
     dose_events = sa.table(
         "dose_events",
@@ -149,32 +391,90 @@ def _upgrade_dose_rows() -> None:
             )
         )
     )
-    rows = connection.execute(
-        sa.select(dose_events).order_by(
-            dose_events.c.household_id,
-            dose_events.c.occurrence_id,
-            dose_events.c.recorded_at,
-            dose_events.c.id,
-        )
-    ).mappings()
-    revisions: defaultdict[tuple[uuid.UUID, uuid.UUID], int] = defaultdict(int)
+    rows = list(connection.execute(sa.select(dose_events)).mappings())
+
+    targets_by_regimen: defaultdict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    horizon_by_regimen: dict[uuid.UUID, datetime] = {}
+    migration_now = datetime.now(UTC)
     for row in rows:
-        key = (row["household_id"], row["occurrence_id"])
+        regimen_id = _uuid(row["regimen_id"])
+        regimen = legacy_regimens.get(regimen_id)
+        if regimen is None:
+            raise RuntimeError(
+                f"cannot migrate dose event {row['id']}: regimen {regimen_id} was not a V1 schedule"
+            )
+        if regimen.schedule_rule.get("kind") == "prn":
+            continue
+        targets_by_regimen[regimen_id].add(_uuid(row["occurrence_id"]))
+        horizon = max(
+            migration_now,
+            _aware_datetime(row["occurred_at"]),
+            _aware_datetime(row["recorded_at"]),
+        ) + timedelta(days=2)
+        horizon_by_regimen[regimen_id] = max(
+            horizon_by_regimen.get(regimen_id, regimen.start_at),
+            horizon,
+        )
+
+    mappings_by_regimen: dict[
+        uuid.UUID, dict[uuid.UUID, _MigratedOccurrence]
+    ] = {}
+    for regimen_id, target_ids in targets_by_regimen.items():
+        mappings_by_regimen[regimen_id] = _map_legacy_scheduled_occurrences(
+            legacy_regimens[regimen_id],
+            target_ids,
+            horizon_by_regimen[regimen_id],
+        )
+
+    normalized: list[tuple[sa.RowMapping, str, uuid.UUID, datetime | None, str]] = []
+    for row in rows:
+        regimen_id = _uuid(row["regimen_id"])
+        regimen = legacy_regimens[regimen_id]
+        legacy_occurrence_id = _uuid(row["occurrence_id"])
+        if regimen.schedule_rule.get("kind") == "prn":
+            occurrence_kind = "prn"
+            occurrence_id = legacy_occurrence_id
+            scheduled_at = None
+            nominal_slot = f"prn:{legacy_occurrence_id}"
+        else:
+            occurrence_kind = "scheduled"
+            migrated = mappings_by_regimen[regimen_id][legacy_occurrence_id]
+            occurrence_id = migrated.occurrence_id
+            scheduled_at = migrated.scheduled_at
+            nominal_slot = migrated.nominal_slot
+        normalized.append(
+            (row, occurrence_kind, occurrence_id, scheduled_at, nominal_slot)
+        )
+
+    normalized.sort(
+        key=lambda item: (
+            _uuid(item[0]["household_id"]),
+            item[2],
+            _aware_datetime(item[0]["recorded_at"]),
+            _uuid(item[0]["id"]),
+        )
+    )
+    revisions: defaultdict[tuple[uuid.UUID, uuid.UUID], int] = defaultdict(int)
+    for row, occurrence_kind, occurrence_id, scheduled_at, nominal_slot in normalized:
+        household_id = _uuid(row["household_id"])
+        key = (household_id, occurrence_id)
         revisions[key] += 1
         inventory_status = "not_required"
         if row["action"] == "taken":
             inventory_status = (
                 "applied" if row["id"] in applied_ids else "needs_stock_reconciliation"
             )
+        regimen = legacy_regimens[_uuid(row["regimen_id"])]
         connection.execute(
             dose_events.update()
             .where(dose_events.c.id == row["id"])
             .values(
-                occurrence_kind="scheduled",
-                rule_id=_derived_id(row["regimen_id"], "default-rule"),
-                dose_variant_id=_derived_id(row["regimen_id"], "default-variant"),
-                scheduled_at=row["occurred_at"],
-                nominal_slot=f"legacy:{row['occurrence_id']}",
+                occurrence_id=occurrence_id,
+                occurrence_kind=occurrence_kind,
+                rule_id=regimen.rule_id,
+                dose_variant_id=regimen.variant_id,
+                scheduled_at=scheduled_at,
+                nominal_slot=nominal_slot,
                 revision=revisions[key],
                 inventory_status=inventory_status,
             )
@@ -231,7 +531,7 @@ def _create_occurrence_states() -> None:
 
 
 def upgrade() -> None:
-    _upgrade_schedule_documents()
+    legacy_regimens = _upgrade_schedule_documents()
 
     with op.batch_alter_table("stock_lots") as batch_op:
         batch_op.add_column(sa.Column("version", sa.Integer(), server_default="1", nullable=False))
@@ -348,7 +648,7 @@ def upgrade() -> None:
             )
         )
 
-    _upgrade_dose_rows()
+    _upgrade_dose_rows(legacy_regimens)
 
     with op.batch_alter_table("dose_events") as batch_op:
         batch_op.alter_column("occurrence_kind", nullable=False)
