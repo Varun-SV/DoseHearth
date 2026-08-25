@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
+
+import dosehearth.routers.travel as travel_router
+from dosehearth import db
+from dosehearth.models import Profile
 
 
 def _create_travel_local_regimen(
@@ -219,3 +223,44 @@ def test_travel_contexts_for_one_profile_cannot_overlap(
         },
     )
     assert overlap.status_code == 409
+
+
+def test_travel_context_creation_rechecks_archival_after_locking(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """If a profile is archived in the gap between _get_profile's read and
+    the profile-row lock, the request must still catch it: the archival
+    committed before the lock (and the archival-aware check that runs
+    after it) actually ran, so it must not be judged against the stale
+    in-memory value _get_profile already returned."""
+
+    real_get_profile = travel_router._get_profile
+
+    def get_profile_then_archive_concurrently(
+        session: Any, household_id: UUID, profile_id: UUID
+    ) -> Profile:
+        # Loads the real profile first (still unarchived), then simulates
+        # a concurrent manager's archival committing before this request's
+        # lock is acquired.
+        profile = real_get_profile(session, household_id, profile_id)
+        with db.session_scope() as other_session:
+            other_session.get(Profile, profile_id).archived_at = datetime.now(UTC)
+        return profile
+
+    monkeypatch.setattr(
+        travel_router, "_get_profile", get_profile_then_archive_concurrently
+    )
+
+    response = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Europe/London",
+            "effective_from": datetime.now(UTC).isoformat(),
+        },
+    )
+    assert response.status_code == 409
+    assert "archived profile" in response.json()["detail"]

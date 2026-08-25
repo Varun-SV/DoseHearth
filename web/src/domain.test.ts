@@ -83,6 +83,12 @@ describe("doseStatusLabel", () => {
     expect(doseStatusLabel("overdue")).toBe("Overdue");
     expect(doseStatusLabel("upcoming")).toBe("Upcoming");
   });
+
+  it("names the outcomes added alongside taken/skipped/refused", () => {
+    expect(doseStatusLabel("held")).toBe("Held");
+    expect(doseStatusLabel("vomited")).toBe("Vomited");
+    expect(doseStatusLabel("other")).toBe("Other outcome");
+  });
 });
 
 describe("isResolved", () => {
@@ -91,6 +97,16 @@ describe("isResolved", () => {
     expect(isResolved("skipped")).toBe(true);
     expect(isResolved("due")).toBe(false);
     expect(isResolved("overdue")).toBe(false);
+  });
+
+  it("treats the outcomes added alongside taken/skipped/refused as resolved too", () => {
+    // Recording one of these must hide the logging controls and count
+    // toward the resolved tally, exactly like "taken" or "skipped" --
+    // otherwise the row still looks unresolved and a user can submit a
+    // contradictory second resolution.
+    expect(isResolved("held")).toBe(true);
+    expect(isResolved("vomited")).toBe(true);
+    expect(isResolved("other")).toBe(true);
   });
 });
 
@@ -123,6 +139,18 @@ describe("countResolvedToday", () => {
   it("counts a dose taken ahead of its scheduled time", () => {
     const future = new Date(Date.now() + 3_600_000).toISOString();
     expect(countResolvedToday([dose({ status: "taken", scheduled_at: future })])).toEqual({
+      resolved: 1,
+      total: 1,
+    });
+  });
+
+  it("counts a vomited or held dose recorded ahead of its scheduled time", () => {
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    expect(countResolvedToday([dose({ status: "vomited", scheduled_at: future })])).toEqual({
+      resolved: 1,
+      total: 1,
+    });
+    expect(countResolvedToday([dose({ status: "held", scheduled_at: future })])).toEqual({
       resolved: 1,
       total: 1,
     });

@@ -25,7 +25,9 @@ from sqlalchemy import create_engine
 
 import dosehearth.db
 from dosehearth import migrate
+from dosehearth.domain.scheduling import _calendar_occurrence_id
 from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity import (
+    _derived_id,
     _legacy_fixed_id,
     _legacy_interval_id,
     _resolve_local_time,
@@ -302,6 +304,278 @@ def test_fixed_home_regimen_round_trips_through_upgrade_and_downgrade(
                 )
             ).scalar_one()
             assert restored_occurrence_id == legacy_occurrence_id
+    finally:
+        engine.dispose()
+
+
+def test_seconds_bearing_legacy_local_time_is_canonicalized_to_minutes(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """V1's time.fromisoformat validator accepted a seconds-bearing local
+    time such as "08:00:30". CalendarScheduleRuleV2 canonicalizes
+    local_times to minute precision on every read, so the live app always
+    projects this slot at "08:00", not "08:00:30" -- the migrated
+    occurrence_id must be derived from that same canonical instant, or a
+    migrated taken event never resolves to the occurrence the app
+    actually displays, and logging it again double-consumes inventory."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00:30"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+            # The legacy occurrence_id V1 actually assigned this dose,
+            # derived from the true seconds-bearing nominal instant.
+            legacy_nominal = datetime(2026, 1, 2, 8, 0, 30)
+            zone = ZoneInfo("Asia/Kolkata")
+            legacy_scheduled_at = _resolve_local_time(legacy_nominal, zone, "earlier").astimezone(
+                UTC
+            )
+            legacy_occurrence_id = _legacy_fixed_id(
+                regimen_id, legacy_nominal, "Asia/Kolkata", legacy_scheduled_at
+            )
+            dose_event_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=dose_event_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=legacy_occurrence_id,
+                    action="taken",
+                    occurred_at=legacy_scheduled_at,
+                    recorded_at=legacy_scheduled_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_regimens = sa.table(
+                "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+            )
+            migrated_rule = connection.execute(
+                sa.select(v2_regimens.c.schedule_rule).where(v2_regimens.c.id == regimen_id)
+            ).scalar_one()
+            assert migrated_rule["rules"][0]["local_times"] == ["08:00"]
+
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("nominal_slot", sa.String()),
+            )
+            migrated = connection.execute(
+                sa.select(
+                    v2_dose_events.c.occurrence_id, v2_dose_events.c.nominal_slot
+                ).where(v2_dose_events.c.id == dose_event_id)
+            ).one()
+            assert migrated.nominal_slot == "2026-01-02T08:00:00"
+
+            # The exact ID generate_calendar_occurrences() would compute
+            # live for this regimen's canonical 08:00 slot going forward.
+            rule_id = _derived_id(regimen_id, "default-rule")
+            variant_id = _derived_id(regimen_id, "default-variant")
+            expected_occurrence_id = _calendar_occurrence_id(
+                regimen_id, rule_id, "2026-01-02T08:00:00", str(variant_id)
+            )
+            assert migrated.occurrence_id == expected_occurrence_id
+    finally:
+        engine.dispose()
+
+
+def test_duplicate_legacy_weekdays_are_deduplicated_in_the_v2_recurrence(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A V1 fixed schedule's weekday list was interpreted through a
+    frozenset, so it could validly contain duplicates such as [0, 0, 2].
+    Copying that list unchanged into the V2 recurrence document leaves it
+    unparsable, since CalendarRecurrenceInput rejects duplicate weekdays."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 0, 2],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        with engine.begin() as connection:
+            v2_regimens = sa.table(
+                "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+            )
+            migrated_rule = connection.execute(
+                sa.select(v2_regimens.c.schedule_rule).where(v2_regimens.c.id == regimen_id)
+            ).scalar_one()
+            weekdays = migrated_rule["rules"][0]["recurrence"]["weekdays"]
+            assert weekdays == [0, 2]
+    finally:
+        engine.dispose()
+
+
+def test_unmappable_legacy_occurrence_id_is_quarantined_not_fatal(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A V1 dose event's occurrence_id was client-supplied and never
+    verified against the regimen's own schedule projection, so a row can
+    carry an ID this migration's search never derives. That single
+    unmappable row must not abort the upgrade for the whole household --
+    it is quarantined under its own original ID and flagged for
+    reconciliation instead."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+            stock_lot_id = uuid.uuid4()
+            connection.execute(
+                tables["stock_lots"].insert().values(
+                    id=stock_lot_id,
+                    household_id=household_id,
+                    medication_id=medication_id,
+                    canonical_unit="tablet",
+                    quantity=Decimal("30"),
+                    created_at=start_at,
+                )
+            )
+
+            # A random UUID never produced by the V1 schedule projection --
+            # the V1 dose API accepted any client-supplied UUID, so this is
+            # a real (if unusual) shape a pre-upgrade database can have.
+            unmappable_occurrence_id = uuid.uuid4()
+            occurred_at = datetime(2026, 1, 2, 2, 30, tzinfo=UTC)
+            dose_event_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=dose_event_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=unmappable_occurrence_id,
+                    action="taken",
+                    occurred_at=occurred_at,
+                    recorded_at=occurred_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+            connection.execute(
+                tables["inventory_transactions"].insert().values(
+                    id=uuid.uuid4(),
+                    household_id=household_id,
+                    stock_lot_id=stock_lot_id,
+                    dose_event_id=dose_event_id,
+                    transaction_type="consume",
+                    quantity_delta=Decimal("-1"),
+                    canonical_unit="tablet",
+                    occurred_at=occurred_at,
+                    created_at=occurred_at,
+                )
+            )
+
+        # Must not raise: one unmappable row cannot abort the migration.
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("occurrence_kind", sa.String()),
+                sa.column("scheduled_at", dosehearth.db.UtcDateTime()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            migrated = connection.execute(
+                sa.select(
+                    v2_dose_events.c.occurrence_id,
+                    v2_dose_events.c.occurrence_kind,
+                    v2_dose_events.c.scheduled_at,
+                    v2_dose_events.c.nominal_slot,
+                    v2_dose_events.c.inventory_status,
+                ).where(v2_dose_events.c.id == dose_event_id)
+            ).one()
+            assert migrated.occurrence_id == unmappable_occurrence_id
+            assert migrated.occurrence_kind == "scheduled"
+            assert migrated.scheduled_at is None
+            assert migrated.nominal_slot == f"legacy_unmapped:{unmappable_occurrence_id}"
+            # Quarantined even though a matching inventory_transaction
+            # exists: the occurrence identity itself is unverified, so the
+            # existing "applied" transaction cannot be trusted either.
+            assert migrated.inventory_status == "needs_stock_reconciliation"
     finally:
         engine.dispose()
 
@@ -767,6 +1041,99 @@ def test_downgrading_a_travel_local_fixed_dose_event_refuses_to_guess(
 
         command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
         with pytest.raises(RuntimeError, match="travel timezone"):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+    finally:
+        engine.dispose()
+
+
+def test_downgrading_a_v2_only_dose_action_refuses_to_silently_violate_the_v1_constraint(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """"held", "vomited", and "other" are V2-only dose actions with no V1
+    equivalent. A dose recorded with one of these after the upgrade would
+    otherwise hit downgrade()'s unmodified recreation of the old
+    ('taken', 'skipped', 'refused', 'missed') check constraint and fail
+    with an opaque, low-level constraint-violation error; this must instead
+    raise a clear, actionable RuntimeError naming the offending action."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        # Recorded live through the V2 API after the upgrade -- V1 never
+        # had this action, so there is no legacy row to model this on.
+        v2_dose_events = sa.table(
+            "dose_events",
+            sa.column("id", sa.Uuid()),
+            sa.column("household_id", sa.Uuid()),
+            sa.column("profile_id", sa.Uuid()),
+            sa.column("regimen_id", sa.Uuid()),
+            sa.column("occurrence_id", sa.Uuid()),
+            sa.column("occurrence_kind", sa.String()),
+            sa.column("rule_id", sa.Uuid()),
+            sa.column("dose_variant_id", sa.Uuid()),
+            sa.column("action", sa.String()),
+            sa.column("occurred_at", dosehearth.db.UtcDateTime()),
+            sa.column("recorded_at", dosehearth.db.UtcDateTime()),
+            sa.column("scheduled_at", dosehearth.db.UtcDateTime()),
+            sa.column("nominal_slot", sa.String()),
+            sa.column("revision", sa.Integer()),
+            sa.column("inventory_status", sa.String()),
+            sa.column("device_id", sa.Uuid()),
+            sa.column("device_sequence", sa.Integer()),
+        )
+        recorded_at = datetime(2026, 1, 2, 8, 0, tzinfo=UTC)
+        with engine.begin() as connection:
+            connection.execute(
+                v2_dose_events.insert().values(
+                    id=uuid.uuid4(),
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=uuid.uuid4(),
+                    occurrence_kind="scheduled",
+                    rule_id=uuid.uuid4(),
+                    dose_variant_id=uuid.uuid4(),
+                    action="vomited",
+                    occurred_at=recorded_at,
+                    recorded_at=recorded_at,
+                    scheduled_at=recorded_at,
+                    nominal_slot="2026-01-02T08:00:00",
+                    revision=1,
+                    inventory_status="not_required",
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+
+        with pytest.raises(RuntimeError, match="vomited"):
             command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
     finally:
         engine.dispose()

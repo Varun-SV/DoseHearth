@@ -183,6 +183,18 @@ def _map_legacy_fixed_occurrences(
                     scheduled_at = aware.astimezone(UTC)
                     if scheduled_at < start_utc or scheduled_at > horizon_utc:
                         continue
+                    # V1's occurrence ID was derived from whatever
+                    # precision local_time actually had (its
+                    # time.fromisoformat validator accepted seconds), so
+                    # matching an existing row's ID requires the exact,
+                    # possibly seconds-bearing nominal. But
+                    # CalendarScheduleRuleV2 canonicalizes local_times to
+                    # minute precision on every read, so the live app will
+                    # always project this same slot at minute precision --
+                    # the new V2 ID and scheduled_at must be derived from
+                    # that canonical instant instead, or a migrated taken
+                    # event would never resolve to the occurrence the app
+                    # actually displays going forward.
                     legacy_id = _legacy_fixed_id(
                         regimen.regimen_id,
                         nominal,
@@ -191,21 +203,25 @@ def _map_legacy_fixed_occurrences(
                     )
                     if legacy_id not in unresolved:
                         continue
-                    nominal_slot = nominal.isoformat()
+                    canonical_local_time = local_time.replace(second=0, microsecond=0)
+                    canonical_nominal = datetime.combine(current, canonical_local_time)
+                    canonical_scheduled_at = _resolve_local_time(
+                        canonical_nominal, zone, policy
+                    ).astimezone(UTC)
+                    nominal_slot = canonical_nominal.isoformat()
                     mappings[legacy_id] = _MigratedOccurrence(
                         occurrence_id=_v2_calendar_id(regimen, nominal_slot),
-                        scheduled_at=scheduled_at,
+                        scheduled_at=canonical_scheduled_at,
                         nominal_slot=nominal_slot,
                     )
                     unresolved.remove(legacy_id)
             current += timedelta(days=1)
 
-    if unresolved:
-        missing = ", ".join(sorted(str(item) for item in unresolved))
-        raise RuntimeError(
-            "cannot safely migrate legacy fixed occurrence IDs for regimen "
-            f"{regimen.regimen_id}: {missing}"
-        )
+    # A V1 dose event's occurrence_id was client-supplied and never verified
+    # against the regimen's actual projection, so a row can exist whose ID
+    # was never produced by this search. Aborting the whole upgrade for one
+    # unmappable row would block every other household's migration; the
+    # caller quarantines these by their own original ID instead.
     return mappings
 
 
@@ -250,12 +266,9 @@ def _map_legacy_interval_occurrences(
         )
         unresolved.remove(legacy_id)
 
-    if unresolved:
-        missing = ", ".join(sorted(str(item) for item in unresolved))
-        raise RuntimeError(
-            "cannot safely migrate legacy interval occurrence IDs for regimen "
-            f"{regimen.regimen_id}: {missing}"
-        )
+    # See the matching comment in _map_legacy_fixed_occurrences: an
+    # unresolved ID is quarantined by the caller rather than aborting the
+    # migration for every other household.
     return mappings
 
 
@@ -317,7 +330,12 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
         if kind == "fixed":
             home_zone = _legacy_zone(regimen_id, row["home_timezone"])
             anchor_date = start_at.astimezone(home_zone).date().isoformat()
-            weekdays = list(raw.get("weekdays", range(7)))
+            # A V1 fixed schedule's weekday list was interpreted through a
+            # frozenset and so could validly contain duplicates (e.g.
+            # [0, 0, 2]); the V2 CalendarRecurrenceInput schema rejects
+            # them outright, so copying the raw list unchanged would leave
+            # the migrated regimen unparsable.
+            weekdays = sorted(set(raw.get("weekdays", range(7))))
             recurrence = (
                 {"kind": "daily", "anchor_date": anchor_date, "interval": 1}
                 if set(weekdays) == set(range(7))
@@ -328,11 +346,22 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
                     "weekdays": weekdays,
                 }
             )
+            # V1's time.fromisoformat validator accepted seconds-bearing
+            # values (e.g. "08:00:30"); CalendarScheduleRuleV2 canonicalizes
+            # local_times to minute precision on every read, so storing the
+            # raw value would leave the persisted document silently
+            # inconsistent with what every read of it actually produces.
+            canonical_local_times = [
+                time.fromisoformat(str(item)).replace(second=0, microsecond=0).isoformat(
+                    timespec="minutes"
+                )
+                for item in raw["local_times"]
+            ]
             rule = {
                 "kind": "calendar",
                 "rule_id": str(rule_id),
                 "dose_variant_id": str(variant_id),
-                "local_times": raw["local_times"],
+                "local_times": canonical_local_times,
                 "recurrence": recurrence,
                 "included_dates": [],
                 "excluded_dates": [],
@@ -437,6 +466,13 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             horizon_by_regimen[regimen_id],
         )
 
+    # occurrence_id on a V1 dose event was client-supplied and never
+    # verified against the regimen's own schedule projection, so a row can
+    # carry an ID this migration's projection search never produces (see
+    # _map_legacy_fixed_occurrences / _map_legacy_interval_occurrences).
+    # Such rows are quarantined under their original ID instead of
+    # aborting the migration for every other household.
+    quarantined_row_ids: set[uuid.UUID] = set()
     normalized: list[tuple[sa.RowMapping, str, uuid.UUID, datetime | None, str]] = []
     for row in rows:
         regimen_id = _uuid(row["regimen_id"])
@@ -449,10 +485,16 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             nominal_slot = f"prn:{legacy_occurrence_id}"
         else:
             occurrence_kind = "scheduled"
-            migrated = mappings_by_regimen[regimen_id][legacy_occurrence_id]
-            occurrence_id = migrated.occurrence_id
-            scheduled_at = migrated.scheduled_at
-            nominal_slot = migrated.nominal_slot
+            migrated = mappings_by_regimen[regimen_id].get(legacy_occurrence_id)
+            if migrated is None:
+                quarantined_row_ids.add(_uuid(row["id"]))
+                occurrence_id = legacy_occurrence_id
+                scheduled_at = None
+                nominal_slot = f"legacy_unmapped:{legacy_occurrence_id}"
+            else:
+                occurrence_id = migrated.occurrence_id
+                scheduled_at = migrated.scheduled_at
+                nominal_slot = migrated.nominal_slot
         normalized.append(
             (row, occurrence_kind, occurrence_id, scheduled_at, nominal_slot)
         )
@@ -498,8 +540,14 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
         if row_id in unreconciled_final_ids:
             inventory_status = "needs_stock_reconciliation"
         elif row["action"] == "taken":
+            # A quarantined row's occurrence_id is its own original,
+            # unverified ID rather than one this migration proved belongs
+            # to the regimen's schedule, so a recorded "applied" transaction
+            # against it cannot be trusted to represent this occurrence.
             inventory_status = (
-                "applied" if row["id"] in applied_ids else "needs_stock_reconciliation"
+                "applied"
+                if row["id"] in applied_ids and row_id not in quarantined_row_ids
+                else "needs_stock_reconciliation"
             )
         else:
             inventory_status = "not_required"
@@ -896,6 +944,43 @@ def _downgrade_dose_event_occurrence_ids(v1_schedules: dict[uuid.UUID, dict[str,
         )
 
 
+_V1_INCOMPATIBLE_ACTIONS = ("held", "vomited", "other")
+
+
+def _reject_v2_only_dose_actions() -> None:
+    """Refuse to downgrade past a dose event recorded with a V2-only action.
+
+    "held", "vomited", and "other" have no V1 equivalent -- there is no
+    honest translation into the old ('taken', 'skipped', 'refused',
+    'missed') vocabulary that would not misrepresent what was actually
+    recorded (e.g. "vomited" is not "refused"). Recreating the old check
+    constraint below without first ruling these out would let a native SQL
+    constraint-violation error abort the downgrade with no indication of
+    which rows are the problem; this raises a clear, actionable error
+    instead, matching the travel-local occurrence_id refusal above.
+    """
+
+    connection = op.get_bind()
+    dose_events = sa.table(
+        "dose_events",
+        sa.column("id", sa.Uuid()),
+        sa.column("action", sa.String()),
+    )
+    incompatible_ids = list(
+        connection.scalars(
+            sa.select(dose_events.c.id).where(dose_events.c.action.in_(_V1_INCOMPATIBLE_ACTIONS))
+        )
+    )
+    if incompatible_ids:
+        ids = ", ".join(str(item) for item in sorted(incompatible_ids, key=str))
+        raise RuntimeError(
+            "cannot downgrade: dose events "
+            f"{ids} were recorded with an action ({', '.join(_V1_INCOMPATIBLE_ACTIONS)}) "
+            "that does not exist in the V1 schema; reconcile or delete these dose "
+            "events before downgrading"
+        )
+
+
 def downgrade() -> None:
     # Reverse the schedule_rule rewrite and dose-event occurrence remapping
     # this migration's upgrade() performed, before the V2-only columns and
@@ -909,6 +994,7 @@ def downgrade() -> None:
     # data was never going to be representable in the old schema.
     v1_schedules = _downgrade_schedule_documents()
     _downgrade_dose_event_occurrence_ids(v1_schedules)
+    _reject_v2_only_dose_actions()
 
     with op.batch_alter_table("inventory_transactions") as batch_op:
         batch_op.drop_constraint("inventory_transactions_reverses_fkey", type_="foreignkey")

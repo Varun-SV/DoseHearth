@@ -13,7 +13,7 @@ from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Profile, Regimen, TravelContext
-from dosehearth.routers.household import _get_profile
+from dosehearth.routers.household import _get_profile, lock_profile
 from dosehearth.schemas import (
     TravelContextCreate,
     TravelContextEnd,
@@ -111,12 +111,20 @@ def create_travel_context(
     session: Session = Depends(get_db),
 ) -> TravelContext:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    if profile.archived_at is not None:
+    # Locking the profile row also serializes the overlap check below
+    # against a concurrent travel-context write for the same profile (see
+    # _lock_profile_travel_contexts), so a separate lock call is not
+    # needed once this one is taken. Reading archived_at only after the
+    # lock -- rather than trusting the value already loaded onto
+    # `profile` -- closes the same race regimen creation already guards
+    # against: archival committing between the read above and this lock
+    # must not let a travel context attach to the now-archived profile.
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
+    if locked_archived_at is not None:
         raise HTTPException(
             status_code=409,
             detail="cannot add travel context to an archived profile",
         )
-    _lock_profile_travel_contexts(session, principal.household_id, payload.profile_id)
     _ensure_no_overlap(session, principal.household_id, payload)
 
     context = TravelContext(

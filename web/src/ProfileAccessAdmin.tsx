@@ -328,10 +328,19 @@ function TravelContextDialog({
   async function preview() {
     setBusy(true);
     setError(null);
+    const requestSignature = JSON.stringify(payload());
+    const isStale = () => JSON.stringify(payload()) !== requestSignature;
     try {
-      setImpacts(await api.previewTravelContext(payload()));
+      const result = await api.previewTravelContext(payload());
+      // Inputs may have changed while the request was in flight; the field
+      // handlers already set reviewed=false for that edit, so a stale
+      // response must not overwrite that back to true for a payload it
+      // never actually previewed.
+      if (isStale()) return;
+      setImpacts(result);
       setReviewed(true);
     } catch (caught) {
+      if (isStale()) return;
       setError(caught instanceof ApiError ? caught.message : "Could not preview travel impact.");
       setReviewed(false);
     } finally {

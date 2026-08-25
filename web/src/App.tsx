@@ -819,7 +819,11 @@ export function App() {
                             {forecast?.forecastability === "prn_not_deterministically_forecastable"
                               ? "PRN · not deterministic"
                               : forecast
-                                ? `${forecast.projected_daily_use} ${forecast.unit}`
+                                ? `${forecast.projected_daily_use} ${forecast.unit}${
+                                    forecast.forecastability === "scheduled_only_prn_excluded"
+                                      ? " · excludes as-needed doses"
+                                      : ""
+                                  }`
                                 : "—"}
                           </td>
                           <td>
@@ -827,7 +831,11 @@ export function App() {
                           </td>
                           <td>
                             {forecast?.projected_runout_at
-                              ? new Date(forecast.projected_runout_at).toLocaleDateString()
+                              ? `${new Date(forecast.projected_runout_at).toLocaleDateString()}${
+                                  forecast.forecastability === "scheduled_only_prn_excluded"
+                                    ? " · could be sooner"
+                                    : ""
+                                }`
                               : "—"}
                           </td>
                         </tr>
