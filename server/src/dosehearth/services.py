@@ -1702,17 +1702,11 @@ def projected_daily_use(
     total = Decimal(0)
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
-        occurrences = occurrences_for_regimen(
-            session,
-            regimen,
-            now,
-            window_end,
-            travel_timezone=(
-                regimen.home_timezone
-                if regimen.timezone_behavior == "travel_local"
-                else None
-            ),
-        )
+        # No travel_timezone override: a travel-local regimen must be
+        # projected against its own persisted TravelContext history, the
+        # same as /schedule/today and every other consumer of this
+        # schedule, not silently pinned to the home zone.
+        occurrences = occurrences_for_regimen(session, regimen, now, window_end)
         for occurrence in occurrences:
             variant = plan.variant(occurrence.dose_variant)
             try:

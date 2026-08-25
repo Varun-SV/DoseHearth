@@ -127,6 +127,66 @@ def test_fhir_r5_not_done_reason_is_a_codeable_concept(
     ]
 
 
+def test_fhir_export_reports_the_prescribed_dose_not_inventory_consumption(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """regimen.dose_quantity/dose_unit hold the first dose variant's
+    inventory consumption (RegimenCreate._normalize_schedule stores it there
+    for legacy compatibility), not the prescribed dose. A MedicationRequest
+    must report what the patient was actually prescribed.
+    """
+
+    variant_id = str(uuid4())
+    created = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "Standard dose",
+                        "prescribed_quantity": "2",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "0.2",
+                        "inventory_unit": "strip",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "dose_variant_id": variant_id,
+                        "local_times": ["08:00"],
+                        "recurrence": {
+                            "kind": "daily",
+                            "anchor_date": "2026-08-01",
+                            "interval": 1,
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "start_at": "2026-08-01T00:00:00Z",
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["dose_quantity"] == "0.2"
+    assert created.json()["dose_unit"] == "strip"
+
+    bundle = client.get(
+        f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/export",
+        headers=household["headers"],
+    ).json()
+    request = _resources(bundle)["MedicationRequest"][0]
+    dose = request["dosageInstruction"][0]["doseAndRate"][0]["doseQuantity"]
+    assert dose["value"] == 2
+    assert dose["unit"] == "tablet"
+
+
 def _r4_import_bundle(medication_wording: str) -> dict:
     return {
         "resourceType": "Bundle",
@@ -233,6 +293,90 @@ def test_fhir_import_is_encrypted_review_only_and_cannot_change_the_reviewed_dos
         json={"regimen": {**regimen, "dose_quantity": "1"}},
     )
     assert replay.status_code == 409
+
+
+def test_fhir_activation_rejects_an_extra_unreviewed_dose_variant(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """Only dose_variants[0] was checked against the reviewed FHIR dose, so a
+    second, unreviewed variant could previously ride along on activation and
+    be referenced by a schedule rule -- administering a dose that never
+    crossed FHIR human review.
+    """
+
+    imported = client.post(
+        f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/imports",
+        headers=household["headers"],
+        json=_r4_import_bundle(household["medication"]["exact_wording"]),
+    )
+    assert imported.status_code == 201, imported.text
+    item = imported.json()
+
+    reviewed = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/review",
+        headers=household["headers"],
+        json={
+            "request_index": 0,
+            "medication_exact_wording": household["medication"]["exact_wording"],
+            "instructions_as_written": "Take one tablet at 08:00",
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+        },
+    )
+    assert reviewed.status_code == 200, reviewed.text
+
+    variant_id = "11111111-1111-1111-1111-111111111111"
+    extra_variant_id = "22222222-2222-2222-2222-222222222222"
+    extra_variant = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/activate",
+        headers=household["headers"],
+        json={
+            "regimen": {
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "instructions_as_written": "Take one tablet at 08:00",
+                "schedule": {
+                    "version": 2,
+                    "dose_variants": [
+                        {
+                            "variant_id": variant_id,
+                            "label": "Reviewed dose",
+                            "prescribed_quantity": "1",
+                            "prescribed_unit": "tablet",
+                            "inventory_quantity": "1",
+                            "inventory_unit": "tablet",
+                        },
+                        {
+                            "variant_id": extra_variant_id,
+                            "label": "Unreviewed extra dose",
+                            "prescribed_quantity": "2",
+                            "prescribed_unit": "tablet",
+                            "inventory_quantity": "2",
+                            "inventory_unit": "tablet",
+                        },
+                    ],
+                    "rules": [
+                        {
+                            "kind": "calendar",
+                            "dose_variant_id": variant_id,
+                            "local_times": ["08:00"],
+                            "recurrence": {
+                                "kind": "daily",
+                                "anchor_date": datetime.now(UTC).date().isoformat(),
+                                "interval": 1,
+                            },
+                        }
+                    ],
+                },
+                "home_timezone": "Asia/Kolkata",
+                "start_at": datetime.now(UTC).isoformat(),
+            }
+        },
+    )
+    assert extra_variant.status_code == 409, extra_variant.text
+    assert "exactly the one dose variant" in extra_variant.json()["detail"]
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
 
 
 def test_fhir_import_rejects_unbounded_or_non_medication_bundles(

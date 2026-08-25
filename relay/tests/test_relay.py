@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -125,6 +127,47 @@ def test_authentication_validation_and_invalid_provider_cleanup(tmp_path: Path) 
             },
         )
         assert again.status_code == 404
+
+
+def test_relay_requests_prune_subscriptions_past_the_retention_window(
+    tmp_path: Path,
+) -> None:
+    """Retention was previously enforced only once at process startup, so a
+    long-running relay never revisited it and a subscription that aged past
+    subscription_retention_days stayed stored until the container happened
+    to restart. It must now be pruned by an ordinary later request too.
+    """
+
+    sender = FakeSender()
+    settings = RelaySettings(
+        database_path=tmp_path / "relay.sqlite3",
+        master_key=b"r" * 32,
+        client_token_hashes=frozenset({_token_hash(CLIENT_TOKEN)}),
+        service_account_file=tmp_path / "unused.json",
+        requests_per_minute=20,
+        subscription_retention_days=1,
+    )
+    app = create_app(settings=settings, sender=sender)
+    with TestClient(app) as client:
+        handle = _register(client)
+
+        connection = sqlite3.connect(settings.database_path)
+        stale = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+        connection.execute("UPDATE subscriptions SET last_used_at = ?", (stale,))
+        connection.commit()
+        connection.close()
+
+        # No restart: an ordinary later request is what must trigger pruning.
+        wake = client.post(
+            "/v1/relay",
+            headers={"Authorization": f"Bearer {CLIENT_TOKEN}"},
+            json={
+                "operation": "wake",
+                "subscription_handle": handle,
+                "wake_event_id": "00000000-0000-0000-0000-000000000004",
+            },
+        )
+        assert wake.status_code == 404, wake.text
 
 
 def test_relay_master_key_example_is_exactly_32_bytes() -> None:

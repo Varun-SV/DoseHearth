@@ -232,6 +232,13 @@ def _medication_resource(medication: Medication) -> dict[str, Any]:
 
 def _request_resource(regimen: Regimen, version: FHIRVersion) -> dict[str, Any]:
     schedule = json.dumps(regimen.schedule_rule, separators=(",", ":"), sort_keys=True)
+    # regimen.dose_quantity/dose_unit hold the first dose variant's inventory
+    # consumption (what RegimenCreate._normalize_schedule stores there for
+    # legacy compatibility), not the prescribed dose -- read the prescribed
+    # quantity from the schedule itself, as _administration_resource already
+    # does, so a MedicationRequest reports the patient's actual prescription.
+    plan = parse_schedule_plan(regimen.schedule_rule)
+    default_variant = plan.dose_variants[0]
     request: dict[str, Any] = {
         "resourceType": "MedicationRequest",
         "id": str(regimen.id),
@@ -245,8 +252,8 @@ def _request_resource(regimen: Regimen, version: FHIRVersion) -> dict[str, Any]:
                 "doseAndRate": [
                     {
                         "doseQuantity": {
-                            "value": _fhir_number(regimen.dose_quantity),
-                            "unit": regimen.dose_unit,
+                            "value": _fhir_number(default_variant.prescribed_quantity),
+                            "unit": default_variant.prescribed_unit,
                         }
                     }
                 ],
@@ -564,6 +571,11 @@ def activate_fhir_import(
         raise HTTPException(
             status_code=409,
             detail="regimen prescribed unit does not match the reviewed FHIR dose",
+        )
+    if len(payload.regimen.schedule.dose_variants) != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="regimen must have exactly the one dose variant that was reviewed",
         )
     reviewed_instructions = reviewed.get("instructions_as_written")
     if (

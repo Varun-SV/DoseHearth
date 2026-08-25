@@ -179,6 +179,16 @@ def create_app(
     ):
         owner = client_id(authorization)
         relay_store: RelayStore = application.state.store
+        # Retention is enforced here, not just once at process startup: a
+        # long-running relay never otherwise revisits it, which would leave
+        # encrypted provider tokens for unused subscriptions stored past
+        # subscription_retention_days until the container happens to
+        # restart. prune() is a single indexed DELETE, no costlier than the
+        # per-request cleanup check_rate_limit already does below.
+        relay_store.prune(
+            older_than=datetime.now(UTC)
+            - timedelta(days=application.state.settings.subscription_retention_days)
+        )
         try:
             relay_store.check_rate_limit(owner)
         except RelayRateLimited as exc:
