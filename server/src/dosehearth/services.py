@@ -937,17 +937,14 @@ def _regimen_consumption_events(
     """Each of a regimen's scheduled occurrences in the window, as a
     (scheduled_at, canonical-unit quantity) event -- the actual, possibly
     nonuniform, dosing timeline rather than a single averaged rate.
+
+    No ``travel_timezone`` override is passed: a travel-local regimen must
+    be projected against its own persisted ``TravelContext`` history, the
+    same as ``/schedule/today`` and every other consumer of this schedule,
+    not silently pinned to the home zone.
     """
 
-    occurrences = occurrences_for_regimen(
-        session,
-        regimen,
-        window_start,
-        window_end,
-        travel_timezone=(
-            regimen.home_timezone if regimen.timezone_behavior == "travel_local" else None
-        ),
-    )
+    occurrences = occurrences_for_regimen(session, regimen, window_start, window_end)
     events: list[tuple[datetime, Decimal]] = []
     for occurrence in occurrences:
         variant = plan.variant(occurrence.dose_variant)
@@ -1006,6 +1003,9 @@ def projected_daily_use(
     return total / Decimal(_FORECAST_HORIZON_DAYS)
 
 
+_HORIZON_PROBE_DAYS = 14
+
+
 def _scheduled_consumption_events(
     session: Session,
     household_id: UUID,
@@ -1013,14 +1013,21 @@ def _scheduled_consumption_events(
     *,
     profile_ids: set[UUID] | None,
     now: datetime,
-) -> list[tuple[datetime, Decimal]]:
+) -> tuple[list[tuple[datetime, Decimal]], bool]:
     """The medication's actual dose timeline over the forecast horizon, for
     simulating runout against the real schedule instead of a flat average.
+
+    Also reports whether any contributing regimen's schedule still has
+    occurrences past that horizon (probed with a short window just beyond
+    it), so a schedule that has genuinely finished within the horizon --
+    specific dates, a taper, an ``active_until`` -- isn't mistaken for one
+    merely cut off by it.
     """
 
     if profile_ids is not None and not profile_ids:
-        return []
+        return [], False
     window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
+    probe_end = window_end + timedelta(days=_HORIZON_PROBE_DAYS)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
         Regimen.medication_id == medication.id,
@@ -1030,6 +1037,7 @@ def _scheduled_consumption_events(
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
     graph = conversion_graph(medication)
     events: list[tuple[datetime, Decimal]] = []
+    continues_beyond_horizon = False
     for regimen in session.scalars(statement):
         plan = parse_schedule_plan(regimen.schedule_rule)
         events.extend(
@@ -1037,8 +1045,12 @@ def _scheduled_consumption_events(
                 session, regimen, plan, graph, medication.canonical_unit, now, window_end
             )
         )
+        if not continues_beyond_horizon and occurrences_for_regimen(
+            session, regimen, window_end, probe_end
+        ):
+            continues_beyond_horizon = True
     events.sort(key=lambda item: item[0])
-    return events
+    return events, continues_beyond_horizon
 
 
 def _forecastability(
@@ -1114,7 +1126,7 @@ def forecast_medication(
         daily,
         profile_ids,
     )
-    scheduled_consumption = _scheduled_consumption_events(
+    scheduled_consumption, schedule_continues_beyond_events = _scheduled_consumption_events(
         session, household_id, medication, profile_ids=profile_ids, now=moment
     )
 
@@ -1127,6 +1139,7 @@ def forecast_medication(
             as_of=moment,
             expiry_warning_days=expiry_warning_days,
             scheduled_consumption=scheduled_consumption,
+            schedule_continues_beyond_events=schedule_continues_beyond_events,
         )
     except ValueError as error:
         raise ServiceError(str(error)) from error

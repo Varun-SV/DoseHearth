@@ -19,7 +19,7 @@ from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, RoutineAnchor
-from dosehearth.routers.household import _get_profile, get_medication
+from dosehearth.routers.household import _get_profile, get_medication, lock_profile
 from dosehearth.schemas import (
     CalendarScheduleRuleV2,
     ElapsedScheduleRuleV2,
@@ -135,8 +135,9 @@ def create_regimen(
     session: Session = Depends(get_db),
 ) -> RegimenResponse:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     medication = get_medication(session, principal.household_id, payload.medication_id)
-    if profile.archived_at is not None:
+    if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a regimen to an archived profile")
 
     if payload.end_at is not None and payload.end_at <= payload.start_at:

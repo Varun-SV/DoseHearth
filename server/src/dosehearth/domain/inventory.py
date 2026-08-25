@@ -176,6 +176,7 @@ def forecast_runout(
     as_of: datetime,
     expiry_warning_days: int = 30,
     scheduled_consumption: Sequence[tuple[datetime, Decimal]] = (),
+    schedule_continues_beyond_events: bool = True,
 ) -> RunoutForecast:
     """Project when usable stock runs out.
 
@@ -187,7 +188,13 @@ def forecast_runout(
     actual dose events in ``scheduled_consumption`` (sorted or not, each a
     UTC-aware ``occurred_at``/canonical-quantity pair at or after ``as_of``)
     consumes stock exactly as the real schedule would, falling back to the
-    flat rate only once those events are exhausted.
+    flat rate only once those events are exhausted -- but only when
+    ``schedule_continues_beyond_events`` says the schedule was merely cut off
+    by the events' own projection horizon. A schedule that has genuinely
+    finished within that horizon (specific dates, a taper, an
+    ``active_until``) must not have its silence mistaken for "more to come":
+    pass False so the forecast stops instead of inventing a later runout
+    for stock nothing will ever consume.
     """
 
     if as_of.tzinfo is None or as_of.utcoffset() is None:
@@ -242,7 +249,7 @@ def forecast_runout(
         ordered_lots = sorted(lots, key=_fefo_key)
         exhausted_at: datetime | None = None
         for occurred_at, quantity in events:
-            day = occurred_at.date()
+            day = occurred_at.astimezone(as_of.tzinfo).date()
             usable = [
                 lot
                 for lot in ordered_lots
@@ -265,13 +272,17 @@ def forecast_runout(
                 exhausted_at.astimezone(UTC) - as_of.astimezone(UTC)
             )
             runout_at = exhausted_at.astimezone(UTC)
-        elif projected_daily_use == 0:
-            # Every known event was covered and nothing further is scheduled.
+        elif projected_daily_use == 0 or not schedule_continues_beyond_events:
+            # Every known event was covered without exhausting stock, and
+            # either nothing further is scheduled or the schedule itself
+            # ended within the events' own horizon -- no known future
+            # consumption remains to run the stock out.
             days_remaining = None
             runout_at = None
         else:
-            # The known schedule ran out without exhausting stock; extend the
-            # forecast at the flat rate from where the known events end.
+            # The known events were cut off by their own projection horizon,
+            # not because the schedule ended; extend the forecast at the
+            # flat rate from where they leave off.
             tail_start = events[-1][0]
             tail_lots = [
                 replace(lot, quantity=conversions.convert(remaining[lot.lot_id], unit, lot.unit))

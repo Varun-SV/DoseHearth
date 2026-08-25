@@ -191,6 +191,47 @@ export function AddRegimenDialog({
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [onClose]);
 
+  // The preview only reflects the schedule as of when "Preview" was last
+  // clicked. Without this, editing any field that feeds buildSchedule() or
+  // the preview request after generating it leaves the stale occurrences on
+  // screen while submission saves the newly edited schedule -- a manager
+  // could activate a regimen whose current values were never actually shown
+  // in the safety preview.
+  useEffect(() => {
+    setPreview([]);
+    setPreviewVariantLabels({});
+    setPreviewError(null);
+  }, [
+    profileId,
+    medicationId,
+    kind,
+    times,
+    weekdays,
+    calendarInterval,
+    specificDates,
+    excludedDates,
+    everyHours,
+    maxDoses,
+    windowHours,
+    minimumGap,
+    cycleOnDays,
+    cycleOffDays,
+    routineAnchorId,
+    relativeOffset,
+    variantLabel,
+    prescribedQuantity,
+    prescribedUnit,
+    inventoryQuantity,
+    inventoryUnit,
+    alternateQuantity,
+    alternateInventoryQuantity,
+    phases,
+    timezone,
+    timezoneBehavior,
+    startAt,
+    endAt,
+  ]);
+
   const profileAnchors = useMemo(
     () => anchors.filter((anchor) => anchor.profile_id === profileId),
     [anchors, profileId],

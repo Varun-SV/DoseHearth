@@ -719,6 +719,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  archiveRoutineAnchor: (anchorId: string) =>
+    request<void>(`/api/v1/routines/anchors/${anchorId}`, { method: "DELETE" }),
+
   travelContexts: (profileId?: string) =>
     request<TravelContext[]>(
       `/api/v1/travel-contexts${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,

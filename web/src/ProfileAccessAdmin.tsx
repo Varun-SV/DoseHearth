@@ -168,6 +168,20 @@ export function RoutineAndTravelPanel({
     }
   }
 
+  async function archiveAnchor(anchor: RoutineAnchor) {
+    if (!window.confirm(`Archive the "${anchor.label}" routine? It will no longer be selectable for new regimens.`)) {
+      return;
+    }
+    try {
+      await api.archiveRoutineAnchor(anchor.id);
+      setError(null);
+      await load();
+      onChanged();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not archive that routine.");
+    }
+  }
+
   return (
     <section className="panel padded admin-subsection">
       <div className="panel-heading">
@@ -191,7 +205,10 @@ export function RoutineAndTravelPanel({
           {anchors.length === 0 ? <p className="empty-state">No planned routines yet.</p> : anchors.map((anchor) => (
             <article className="context-card" key={anchor.id}>
               <div><strong>{anchor.label}</strong><small>{profileName(anchor.profile_id)} · {anchor.default_local_time.slice(0, 5)}</small></div>
-              <button type="button" onClick={() => setOverriding(anchor)}>Date override</button>
+              <span className="row-actions">
+                <button type="button" onClick={() => setOverriding(anchor)}>Date override</button>
+                <button type="button" onClick={() => void archiveAnchor(anchor)}>Archive</button>
+              </span>
             </article>
           ))}
         </div>

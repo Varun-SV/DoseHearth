@@ -14,7 +14,17 @@ from sqlalchemy.orm import Session
 from dosehearth.access import accessible_medication_ids, accessible_profile_ids
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import AuditEvent, DoseEvent, Medication, Profile, Regimen, StockLot
+from dosehearth.models import (
+    AuditEvent,
+    DoseEvent,
+    Medication,
+    Profile,
+    Regimen,
+    RoutineAnchor,
+    RoutineEvent,
+    StockLot,
+    TravelContext,
+)
 from dosehearth.schemas import (
     MedicationCreate,
     MedicationResponse,
@@ -31,6 +41,9 @@ MOBILE_AUDIT_TARGET_TYPES = (
     "regimen",
     "dose_event",
     "stock_lot",
+    "routine_anchor",
+    "routine_event",
+    "travel_context",
 )
 
 
@@ -60,6 +73,18 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             StockLot.household_id == principal.household_id,
             StockLot.medication_id.in_(medication_scope),
         )
+        routine_anchor_ids = select(RoutineAnchor.id).where(
+            RoutineAnchor.household_id == principal.household_id,
+            RoutineAnchor.profile_id.in_(profile_scope),
+        )
+        routine_event_ids = select(RoutineEvent.id).where(
+            RoutineEvent.household_id == principal.household_id,
+            RoutineEvent.profile_id.in_(profile_scope),
+        )
+        travel_context_ids = select(TravelContext.id).where(
+            TravelContext.household_id == principal.household_id,
+            TravelContext.profile_id.in_(profile_scope),
+        )
         visible_target = or_(
             and_(AuditEvent.target_type == "profile", AuditEvent.target_id.in_(profile_scope)),
             and_(AuditEvent.target_type == "regimen", AuditEvent.target_id.in_(regimen_ids)),
@@ -71,6 +96,18 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             and_(
                 AuditEvent.target_type == "stock_lot",
                 AuditEvent.target_id.in_(stock_lot_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "routine_anchor",
+                AuditEvent.target_id.in_(routine_anchor_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "routine_event",
+                AuditEvent.target_id.in_(routine_event_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "travel_context",
+                AuditEvent.target_id.in_(travel_context_ids),
             ),
         )
         count = session.scalar(
@@ -167,6 +204,7 @@ def archive_profile(
     household may need to keep."""
 
     profile = _get_profile(session, principal.household_id, profile_id)
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     active_regimens = list(
         session.scalars(
             select(Regimen).where(
@@ -185,7 +223,7 @@ def archive_profile(
             },
         )
 
-    if profile.archived_at is None:
+    if locked_archived_at is None:
         archived_at = datetime.now(UTC)
         for regimen in active_regimens:
             regimen.status = "stopped"
@@ -268,6 +306,28 @@ def _get_profile(session: Session, household_id: UUID, profile_id: UUID) -> Prof
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
     return profile
+
+
+def lock_profile(session: Session, household_id: UUID, profile_id: UUID) -> datetime | None:
+    """Serialize profile archival against concurrent regimen creation.
+
+    Both paths are a plain check-then-write on ``profile.archived_at``:
+    without a lock, one manager archiving a profile and another creating a
+    regimen for it can each read it as unarchived and both commit, leaving
+    an archived profile with an active regimen that still appears in
+    schedule projection. Locking the profile row makes the check-then-write
+    atomic across transactions.
+
+    Returns ``archived_at`` read *after* the lock is acquired -- a value
+    already loaded onto a ``Profile`` object before this call may be stale
+    relative to it, so callers must use this return value for the
+    archival check rather than the object's own attribute.
+    """
+    return session.execute(
+        select(Profile.archived_at)
+        .where(Profile.id == profile_id, Profile.household_id == household_id)
+        .with_for_update()
+    ).scalar_one()
 
 
 def get_medication(session: Session, household_id: UUID, medication_id: UUID) -> Medication:

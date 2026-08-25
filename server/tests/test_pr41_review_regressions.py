@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -201,6 +201,67 @@ def test_nonuniform_schedule_events_pin_the_exact_runout_moment() -> None:
 
     assert result.projected_runout_at == as_of + timedelta(days=2, hours=8)
     assert result.days_remaining == Decimal(56) / Decimal(24)
+
+
+def test_nonuniform_schedule_events_check_expiry_against_local_not_utc_date() -> None:
+    """A dose event's occurred_at is a UTC instant. Testing lot expiry
+    against its raw UTC date instead of the forecast's own local date can
+    pick the wrong calendar day for a household east of UTC: a dose just
+    after local midnight has a UTC date that is still the previous day,
+    which would wrongly treat a lot that already expired locally as usable.
+    """
+
+    zone = timezone(timedelta(hours=10))
+    as_of = datetime(2026, 1, 1, 0, 0, tzinfo=zone)
+    lot = StockLot(lot_id=uuid4(), quantity=Decimal("10"), unit="tablet", expires_on=date(2026, 1, 1))
+    # 14:30 UTC on Jan 1 is 00:30 on Jan 2 in UTC+10 -- local Jan 2, even
+    # though the raw UTC date is still Jan 1. A day later, both the UTC and
+    # local dates already agree the lot is well past its Jan-1 expiry, so
+    # this second event fails regardless of which date the first one used.
+    first = datetime(2026, 1, 1, 14, 30, tzinfo=UTC)
+    second = datetime(2026, 1, 2, 14, 30, tzinfo=UTC)
+
+    result = forecast_runout(
+        [lot],
+        Decimal("1"),
+        "tablet",
+        ConversionGraph(),
+        as_of=as_of,
+        scheduled_consumption=[(first, Decimal("1")), (second, Decimal("1"))],
+    )
+
+    # The lot expired locally on Jan 1 and the first dose falls on local
+    # Jan 2, so the lot must never be usable for either dose -- the
+    # forecast runs out at the first event, not the second.
+    assert result.projected_runout_at == first
+
+
+def test_extrapolation_stops_once_a_finite_schedule_has_ended() -> None:
+    """If the events passed in are the schedule's complete future -- not
+    merely truncated by the projection horizon -- running out of events
+    without exhausting stock must not invent a later runout date for
+    doses that are never actually going to happen.
+    """
+
+    as_of = datetime(2026, 1, 1, tzinfo=UTC)
+    lot = StockLot(lot_id=uuid4(), quantity=Decimal("3"), unit="tablet")
+    events = [
+        (as_of + timedelta(days=1), Decimal("1")),
+        (as_of + timedelta(days=2), Decimal("1")),
+    ]
+
+    result = forecast_runout(
+        [lot],
+        Decimal("1"),
+        "tablet",
+        ConversionGraph(),
+        as_of=as_of,
+        scheduled_consumption=events,
+        schedule_continues_beyond_events=False,
+    )
+
+    assert result.days_remaining is None
+    assert result.projected_runout_at is None
 
 
 def test_scheduled_events_exhausted_extends_at_the_flat_rate() -> None:
@@ -551,3 +612,132 @@ def test_repeated_override_upserts_for_the_same_date_update_in_place(
     assert len(matching) == 1
     assert matching[0]["local_time"] == "22:00:00"
     assert matching[0]["note"] == "Pushed later"
+
+
+def test_archiving_an_unused_routine_anchor_removes_it_from_the_default_list(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The web admin now offers archival for stale anchors (previously only
+    reachable via the API); confirm the endpoint it calls behaves as that
+    UI expects -- success, then gone from the default (non-archived) list.
+    """
+
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Unused anchor",
+            "default_local_time": "08:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    archived = client.delete(
+        f"/api/v1/routines/anchors/{anchor_id}", headers=household["headers"]
+    )
+    assert archived.status_code == 204, archived.text
+
+    listed = client.get("/api/v1/routines/anchors", headers=household["headers"])
+    assert listed.status_code == 200, listed.text
+    assert anchor_id not in {item["id"] for item in listed.json()}
+
+
+def test_archiving_a_routine_anchor_referenced_by_an_active_regimen_is_rejected(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Dinner",
+            "default_local_time": "20:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    variant_id = str(uuid4())
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "After dinner",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "relative",
+                        "dose_variant_id": variant_id,
+                        "routine_anchor_id": anchor_id,
+                        "offset_minutes": 30,
+                        "recurrence": {"kind": "daily", "anchor_date": "2026-08-22"},
+                    }
+                ],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "start_at": "2026-08-21T00:00:00Z",
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    rejected = client.delete(
+        f"/api/v1/routines/anchors/{anchor_id}", headers=household["headers"]
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert "used by active regimens" in rejected.json()["detail"]["message"]
+
+
+def test_forecast_reports_no_runout_once_a_finite_regimen_has_ended(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A regimen that stops within the projection horizon has a genuinely
+    finite future: once its last dose is accounted for, there is nothing
+    left to consume the rest of the stock, ever. The forecast must not
+    invent a later runout date for it by extrapolating the flat average
+    past the point the schedule actually ends.
+    """
+
+    now = datetime.now(UTC)
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["09:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(hours=1)).isoformat(),
+            "end_at": (now + timedelta(days=3)).isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text
+    body = forecast.json()
+    # The household fixture stocks 30 tablets; the ended regimen consumes
+    # at most a handful of them, leaving plenty nothing will ever touch.
+    assert body["days_remaining"] is None
+    assert body["projected_runout_at"] is None
