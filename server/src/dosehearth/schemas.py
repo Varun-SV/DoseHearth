@@ -300,7 +300,7 @@ class ElapsedScheduleRuleV2(BaseModel):
     rule_id: UUID = Field(default_factory=uuid4)
     dose_variant_id: UUID
     anchor_utc: AwareDatetime
-    every_minutes: Decimal = Field(gt=0, le=Decimal(60 * 24 * 30))
+    every_minutes: Decimal = Field(ge=1, le=Decimal(60 * 24 * 30))
 
     def to_domain(self) -> IntervalRule:
         return IntervalRule(

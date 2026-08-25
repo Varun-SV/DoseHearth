@@ -185,12 +185,22 @@ def occurrences_for_regimen(
 
     try:
         if regimen.timezone_behavior == "travel_local" and travel_timezone is None:
+            # A local slot whose home-zone and travel-zone instants straddle
+            # a context boundary must resolve the same way no matter where
+            # the caller's window happens to start or end -- otherwise a
+            # narrower query can silently "resurrect" a slot as a later,
+            # unresolved travel instant after a wider query already settled
+            # it on the earlier home instant. Resolve segments against a
+            # timeline padded well past the requested window (covering the
+            # full range of real UTC offsets), then filter to the requested
+            # window only once every candidate has been generated.
+            padding = timedelta(days=2)
             by_id: dict[UUID, Occurrence] = {}
             for segment_start, segment_end, timezone in _travel_segments(
                 session,
                 regimen,
-                effective_start,
-                effective_end,
+                effective_start - padding,
+                effective_end + padding,
             ):
                 for occurrence in _generate_plan_occurrences(
                     session,
@@ -200,9 +210,16 @@ def occurrences_for_regimen(
                     segment_end,
                     travel_timezone=timezone,
                 ):
-                    by_id.setdefault(occurrence.occurrence_id, occurrence)
+                    existing = by_id.get(occurrence.occurrence_id)
+                    if existing is None or occurrence.scheduled_at < existing.scheduled_at:
+                        by_id[occurrence.occurrence_id] = occurrence
             return sorted(
-                by_id.values(), key=lambda item: (item.scheduled_at, str(item.rule_id))
+                (
+                    occurrence
+                    for occurrence in by_id.values()
+                    if effective_start <= occurrence.scheduled_at < effective_end
+                ),
+                key=lambda item: (item.scheduled_at, str(item.rule_id)),
             )
         return _generate_plan_occurrences(
             session,
@@ -1476,6 +1493,36 @@ def _effective_profile_zone(regimen: Regimen) -> ZoneInfo:
     return ZoneInfo(regimen.home_timezone)
 
 
+def _zone_at(session: Session, regimen: Regimen, instant: datetime) -> ZoneInfo:
+    """The zone that should govern a date-boundary decision at ``instant``.
+
+    A verified travel context active at that moment overrides the profile's
+    stored/home timezone: date-only checks like lot expiry must reflect
+    where the profile actually is, not where it normally lives, or a dose
+    taken near midnight can consume already-expired stock (or reject
+    usable stock) depending on which side of the date line the wrong zone
+    puts it on.
+    """
+
+    context = session.scalar(
+        select(TravelContext).where(
+            TravelContext.household_id == regimen.household_id,
+            TravelContext.profile_id == regimen.profile_id,
+            TravelContext.effective_from <= instant,
+            or_(
+                TravelContext.effective_until.is_(None),
+                TravelContext.effective_until > instant,
+            ),
+        )
+    )
+    if context is not None:
+        try:
+            return ZoneInfo(context.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return _effective_profile_zone(regimen)
+
+
 def _consume_for_dose(
     session: Session,
     household_id: UUID,
@@ -1530,7 +1577,7 @@ def _consume_for_dose(
             variant.inventory_quantity,
             variant.inventory_unit,
             graph,
-            as_of=event.occurred_at.astimezone(_effective_profile_zone(regimen)).date(),
+            as_of=event.occurred_at.astimezone(_zone_at(session, regimen, event.occurred_at)).date(),
         )
     except InsufficientStockError:
         return "needs_stock_reconciliation"

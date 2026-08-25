@@ -426,6 +426,63 @@ def test_switching_an_existing_http_relay_to_hosted_mode_is_revalidated(
     assert "HTTPS" in switched.json()["detail"]
 
 
+def test_changing_relay_cancels_pending_push_deliveries_for_the_old_relay(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """A relay change disables the old relay's push subscriptions, but a
+    delivery already queued for one of those handles would otherwise still
+    be sent -- to whatever relay is now configured. That both leaks the old
+    handle to the new provider and silently drops the wake, since the new
+    relay does not recognize it. The pending delivery must be cancelled
+    along with the subscription that produced it."""
+
+    client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "hosted_opaque",
+            "relay_url": "https://relay-a.example.test/wake",
+            "relay_token": "relay-a-secret",
+        },
+    )
+    _register_subscription(
+        client,
+        household,
+        monkeypatch,
+        platform="ios",
+        handle="opaque-device-handle-relay-a",
+    )
+    _regimen(client, household, channels=["push"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    with db.session_scope() as session:
+        queued = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "push")
+        ).one()
+        assert queued.status == "pending"
+        assert queued.recipient_key == "opaque-device-handle-relay-a"
+
+    switched = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "hosted_opaque",
+            "relay_url": "https://relay-b.example.test/wake",
+            "relay_token": "relay-b-secret",
+        },
+    )
+    assert switched.status_code == 200, switched.text
+
+    with db.session_scope() as session:
+        delivery = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "push")
+        ).one()
+        assert delivery.status == "cancelled"
+
+
 def test_webhook_requires_signing_and_smtp_password_is_not_reused_for_new_host(
     client: TestClient,
     manager: dict[str, str],

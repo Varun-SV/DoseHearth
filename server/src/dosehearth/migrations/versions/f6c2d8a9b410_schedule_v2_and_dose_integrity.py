@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
-from zoneinfo import ZoneInfo, available_timezones
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 import sqlalchemy as sa
 from alembic import op
@@ -53,6 +53,16 @@ def _derived_id(regimen_id: uuid.UUID | str, label: str) -> uuid.UUID:
 
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def _legacy_zone(regimen_id: uuid.UUID, zone_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(zone_name)
+    except ZoneInfoNotFoundError as error:
+        raise RuntimeError(
+            f"cannot migrate regimen {regimen_id}: home_timezone {zone_name!r} is not a "
+            "known IANA timezone"
+        ) from error
 
 
 def _aware_datetime(value: datetime | str) -> datetime:
@@ -305,7 +315,8 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
         }
         kind = raw.get("kind")
         if kind == "fixed":
-            anchor_date = start_at.astimezone(ZoneInfo(row["home_timezone"])).date().isoformat()
+            home_zone = _legacy_zone(regimen_id, row["home_timezone"])
+            anchor_date = start_at.astimezone(home_zone).date().isoformat()
             weekdays = list(raw.get("weekdays", range(7)))
             recurrence = (
                 {"kind": "daily", "anchor_date": anchor_date, "interval": 1}
@@ -455,20 +466,28 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
         )
     )
 
-    # An occurrence whose history contains an applied "taken" consumption
-    # followed by a later non-taken correction leaves that consumption
-    # unreversed: V1 never compensated inventory on correction. Flag the
-    # occurrence's final (current) revision for manual reconciliation
-    # instead of silently reporting "not_required", which would let a
-    # future correction back to "taken" consume stock a second time.
-    final_row_id_by_key: dict[tuple[uuid.UUID, uuid.UUID], uuid.UUID] = {}
-    unreversed_consumption_keys: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    # The migrated single-revision-per-occurrence view can represent at most
+    # one applied "taken" consumption for an occurrence. V1 never reversed a
+    # consumption on correction, so either a "taken" corrected away and never
+    # taken again leaves that consumption unreversed, or a "taken" corrected
+    # away and then taken again applies a second, unreconciled consumption
+    # -- in both cases the ledger no longer matches what the occurrence's
+    # final action implies. Flag the final (current) revision for manual
+    # reconciliation instead of silently reporting a state -- "not_required"
+    # or a lone "applied" -- that would let a future correction consume or
+    # skip stock that was already accounted for differently.
+    final_by_key: dict[tuple[uuid.UUID, uuid.UUID], tuple[uuid.UUID, str]] = {}
+    applied_taken_count: defaultdict[tuple[uuid.UUID, uuid.UUID], int] = defaultdict(int)
     for row, _occurrence_kind, occurrence_id, _scheduled_at, _nominal_slot in normalized:
         key = (_uuid(row["household_id"]), occurrence_id)
-        final_row_id_by_key[key] = _uuid(row["id"])
+        final_by_key[key] = (_uuid(row["id"]), row["action"])
         if row["action"] == "taken" and row["id"] in applied_ids:
-            unreversed_consumption_keys.add(key)
-    unreconciled_final_ids = {final_row_id_by_key[key] for key in unreversed_consumption_keys}
+            applied_taken_count[key] += 1
+    unreconciled_final_ids = {
+        final_id
+        for key, (final_id, final_action) in final_by_key.items()
+        if applied_taken_count[key] != (1 if final_action == "taken" else 0)
+    }
 
     revisions: defaultdict[tuple[uuid.UUID, uuid.UUID], int] = defaultdict(int)
     for row, occurrence_kind, occurrence_id, scheduled_at, nominal_slot in normalized:
@@ -476,13 +495,14 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
         key = (household_id, occurrence_id)
         revisions[key] += 1
         row_id = _uuid(row["id"])
-        inventory_status = "not_required"
-        if row["action"] == "taken":
+        if row_id in unreconciled_final_ids:
+            inventory_status = "needs_stock_reconciliation"
+        elif row["action"] == "taken":
             inventory_status = (
                 "applied" if row["id"] in applied_ids else "needs_stock_reconciliation"
             )
-        elif row_id in unreconciled_final_ids:
-            inventory_status = "needs_stock_reconciliation"
+        else:
+            inventory_status = "not_required"
         regimen = legacy_regimens[_uuid(row["regimen_id"])]
         connection.execute(
             dose_events.update()

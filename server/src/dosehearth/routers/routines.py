@@ -46,6 +46,26 @@ def _get_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> Routin
     return anchor
 
 
+def lock_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> None:
+    """Serialize writes that depend on an anchor's current state.
+
+    Used both for override upserts (a plain SELECT-then-INSERT/UPDATE:
+    without a lock, two concurrent requests for the same anchor and date
+    can each see no existing override and both try to INSERT, hitting the
+    unique constraint) and for archival vs. relative-regimen creation (one
+    manager archiving the anchor and another creating a regimen that
+    references it can each validate their precondition before either
+    writes, leaving an active regimen tied to an archived anchor). Locking
+    the anchor row makes each of those check-then-write sequences atomic
+    across transactions.
+    """
+    session.execute(
+        select(RoutineAnchor.id)
+        .where(RoutineAnchor.id == anchor_id, RoutineAnchor.household_id == household_id)
+        .with_for_update()
+    ).first()
+
+
 @router.get("/anchors", response_model=list[RoutineAnchorResponse])
 def list_anchors(
     principal: CurrentPrincipal,
@@ -142,6 +162,7 @@ def upsert_override(
     session: Session = Depends(get_db),
 ) -> RoutineAnchorOverride:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
+    lock_anchor(session, principal.household_id, anchor.id)
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,
@@ -187,6 +208,7 @@ def archive_anchor(
     session: Session = Depends(get_db),
 ) -> None:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
+    lock_anchor(session, principal.household_id, anchor.id)
     active_regimens = session.scalars(
         select(Regimen).where(
             Regimen.household_id == principal.household_id,

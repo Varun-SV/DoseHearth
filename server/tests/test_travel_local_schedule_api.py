@@ -192,6 +192,82 @@ def test_persisted_travel_context_drives_schedule_without_request_timezone(
     )
 
 
+def test_travel_local_projection_resolves_boundary_slot_independent_of_query_window(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A dose whose home-zone and travel-zone instants straddle a travel
+    context's start must resolve to the same instant no matter what window
+    the caller queries. A wide query spanning the whole day sees both the
+    home interpretation (before the context starts) and the travel
+    interpretation (after) and must keep the earlier, real one; a narrower
+    query that starts only after the context boundary must reach that same
+    resolution instead of "resurrecting" the slot as a fresh, later dose."""
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    created = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["12:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "UTC",
+            "timezone_behavior": "travel_local",
+            "start_at": start.isoformat(),
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    boundary_day = datetime(2026, 3, 1, tzinfo=UTC)
+    transition = boundary_day.replace(hour=15)
+    context = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Etc/GMT+6",
+            "effective_from": transition.isoformat(),
+            "effective_until": (transition + timedelta(days=5)).isoformat(),
+            "note": "test",
+        },
+    )
+    assert context.status_code == 201, context.text
+
+    slot = "2026-03-01T12:00:00"
+    home_instant = boundary_day.replace(hour=12)
+
+    wide = client.get(
+        "/api/v1/schedule",
+        headers=household["headers"],
+        params={
+            "window_start": boundary_day.isoformat(),
+            "window_end": (boundary_day + timedelta(days=1)).isoformat(),
+        },
+    )
+    assert wide.status_code == 200, wide.text
+    wide_matches = [item for item in wide.json() if item["nominal_slot"] == slot]
+    assert len(wide_matches) == 1, wide.json()
+    assert datetime.fromisoformat(wide_matches[0]["scheduled_at"]) == home_instant
+
+    narrow = client.get(
+        "/api/v1/schedule",
+        headers=household["headers"],
+        params={
+            "window_start": transition.isoformat(),
+            "window_end": (boundary_day + timedelta(days=1)).isoformat(),
+        },
+    )
+    assert narrow.status_code == 200, narrow.text
+    # The slot already resolved to the earlier home instant, which is
+    # before this narrower window even starts -- it must not reappear as a
+    # brand new dose scheduled at the later travel-zone instant.
+    narrow_matches = [item for item in narrow.json() if item["nominal_slot"] == slot]
+    assert narrow_matches == [], narrow.json()
+
+
 def test_travel_contexts_for_one_profile_cannot_overlap(
     client: TestClient,
     household: dict[str, Any],

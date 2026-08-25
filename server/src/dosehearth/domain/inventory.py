@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -218,7 +218,13 @@ def forecast_runout(
             if lot.expires_on is None:
                 elapsed += quantity / projected_daily_use
                 continue
-            usable_days = Decimal((lot.expires_on - current_date).days + 1)
+            expiry_boundary = datetime.combine(
+                lot.expires_on + timedelta(days=1),
+                time.min,
+                tzinfo=as_of.tzinfo,
+            )
+            remaining_until_expiry = expiry_boundary.astimezone(UTC) - as_of.astimezone(UTC)
+            usable_days = max(Decimal(0), _timedelta_days(remaining_until_expiry))
             if elapsed >= usable_days:
                 continue
             consumable_before_expiry = (usable_days - elapsed) * projected_daily_use
@@ -239,6 +245,11 @@ def forecast_runout(
         expired_lot_ids=expired,
         expiring_lot_ids=expiring,
     )
+
+
+def _timedelta_days(value: timedelta) -> Decimal:
+    microseconds = ((value.days * 86_400) + value.seconds) * 1_000_000 + value.microseconds
+    return Decimal(microseconds) / Decimal(86_400_000_000)
 
 
 def _fefo_key(lot: StockLot) -> tuple[date, date, str]:

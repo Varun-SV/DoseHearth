@@ -404,15 +404,36 @@ class MobileDataController extends ChangeNotifier {
       _snapshotPersisted = false;
       _notify();
 
+      // The cache write and the native reminder replacement are independent
+      // failure domains: the server snapshot above is already authoritative,
+      // so a cache-save failure must not also skip replacing native alarms
+      // (they would otherwise keep firing for removed/rescheduled doses,
+      // and newly returned doses would get no local reminder at all until a
+      // later cache write happened to succeed).
+      bool cacheSaveFailed = false;
       try {
         await _cache.save(session, next, stillValid: () => _valid);
         if (!_valid) return;
         _snapshotPersisted = true;
+      } on Object {
+        cacheSaveFailed = true;
+      }
+      if (!_valid) return;
+
+      bool nativeReplaceFailed = false;
+      try {
         await _replaceNativeReminderSchedule(next);
       } on Object {
-        if (!_valid) return;
-        _message =
-            'Live server data is shown, but the encrypted offline cache could not be updated.';
+        nativeReplaceFailed = true;
+      }
+      if (!_valid) return;
+
+      if (cacheSaveFailed || nativeReplaceFailed) {
+        final List<String> problems = <String>[
+          if (cacheSaveFailed) 'the encrypted offline cache could not be updated',
+          if (nativeReplaceFailed) 'this device could not refresh its local reminders',
+        ];
+        _message = 'Live server data is shown, but ${problems.join(' and ')}.';
       }
     } on AuthApiNetworkException catch (error) {
       if (!_valid) return;
@@ -787,12 +808,19 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
-  Future<bool> recordPrnDose(MobileRegimen regimen) async {
+  /// Records an as-needed dose for the explicitly chosen [rule]. A regimen
+  /// with more than one PRN rule has no single correct default, so the
+  /// caller (the UI, after the person picks one when there is a choice) is
+  /// responsible for selecting it -- this never falls back to "the first
+  /// rule" on its own.
+  Future<bool> recordPrnDose(
+    MobileRegimen regimen, {
+    required Map<String, Object?> rule,
+  }) async {
     if (!canResolveDoses || !_valid) return false;
-    final Map<String, Object?>? rule = regimen.firstPrnRule;
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
-    if (rule == null || outbox == null || identity == null) {
+    if (outbox == null || identity == null) {
       _message = 'This as-needed regimen cannot be recorded on this device.';
       _notify();
       return false;

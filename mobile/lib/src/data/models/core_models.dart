@@ -94,15 +94,44 @@ class MobileRegimen {
   final DateTime? stoppedAt;
 
   Map<String, Object?>? get firstPrnRule {
+    final List<Map<String, Object?>> rules = prnRules;
+    return rules.isNotEmpty ? rules.first : null;
+  }
+
+  /// Every PRN rule on this regimen, in schedule order. A caller recording
+  /// an as-needed dose must let the person pick among these when there is
+  /// more than one: silently defaulting to the first would record the
+  /// wrong rule's dose variant and apply the wrong rule's limits whenever
+  /// the person actually meant a different one.
+  List<Map<String, Object?>> get prnRules {
     final Object? rawRules = schedule['rules'];
     if (rawRules is List<Object?>) {
-      for (final Object? raw in rawRules) {
-        if (raw is Map<Object?, Object?> && raw['kind'] == 'prn') {
-          return Map<String, Object?>.from(raw);
+      return <Map<String, Object?>>[
+        for (final Object? raw in rawRules)
+          if (raw is Map<Object?, Object?> && raw['kind'] == 'prn')
+            Map<String, Object?>.from(raw),
+      ];
+    }
+    return scheduleRule['kind'] == 'prn'
+        ? <Map<String, Object?>>[scheduleRule]
+        : const <Map<String, Object?>>[];
+  }
+
+  /// The dose variant's label for a PRN rule's `dose_variant_id`, or a
+  /// generic fallback when the schedule has no matching variant entry.
+  String prnRuleLabel(Map<String, Object?> rule) {
+    final Object? variantId = rule['dose_variant_id'];
+    final Object? rawVariants = schedule['dose_variants'];
+    if (variantId != null && rawVariants is List<Object?>) {
+      for (final Object? raw in rawVariants) {
+        if (raw is Map<Object?, Object?> &&
+            raw['variant_id']?.toString() == variantId.toString()) {
+          final String? label = raw['label']?.toString();
+          if (label != null && label.isNotEmpty) return label;
         }
       }
     }
-    return scheduleRule['kind'] == 'prn' ? scheduleRule : null;
+    return 'As-needed dose';
   }
 
   String get scheduleSummary {
