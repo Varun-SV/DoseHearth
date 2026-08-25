@@ -285,12 +285,20 @@ def structured_field_proposals(
         raw = item.get("raw_text")
         if not isinstance(key, str) or not key.strip() or not isinstance(raw, str):
             continue
+        try:
+            page_number = max(1, int(item.get("page_number", 1)))
+        except (TypeError, ValueError):
+            # The model is untrusted output, not a validated contract: a
+            # nonnumeric page_number (e.g. "first") must not raise past
+            # this cleaning pass and abort the whole extraction run with
+            # an unhandled 500 -- fall back to a safe default instead.
+            page_number = 1
         clean.append(
             {
                 "field_key": key.strip()[:120],
                 "raw_text": raw[:20_000],
                 "candidate": item.get("candidate"),
-                "page_number": max(1, int(item.get("page_number", 1))),
+                "page_number": page_number,
                 "confidence": item.get("confidence"),
                 "warnings": [
                     str(value)[:500]

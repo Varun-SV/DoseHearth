@@ -607,6 +607,14 @@ def reject_fhir_import(
     session: Session = Depends(get_db),
 ) -> None:
     item = _get_import(session, principal.household_id, import_id)
+    if item.status in ("activated", "rejected"):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "this import was already "
+                f"{item.status}; a terminal import cannot be rejected"
+            ),
+        )
     item.status = "rejected"
     item.reviewed_by = principal.account_id
     item.reviewed_at = datetime.now(UTC)

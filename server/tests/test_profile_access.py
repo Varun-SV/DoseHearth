@@ -197,7 +197,9 @@ def test_caregiver_sees_only_explicit_grants(client: TestClient, manager: dict[s
     assert profile_scope["profile_ids"] == [amma["id"]]
     assert profile_scope["capabilities"][0]["profile_id"] == amma["id"]
     assert profile_scope["capabilities"][0]["actions"] == [
+        "acknowledge_attention",
         "log_dose",
+        "view_attention",
         "view_documents",
         "view_inventory",
         "view_schedule",
@@ -226,6 +228,40 @@ def test_caregiver_sees_only_explicit_grants(client: TestClient, manager: dict[s
         "profile_ids": [],
         "capabilities": [],
     }
+
+
+def test_explicit_empty_action_list_revokes_permissions_instead_of_defaulting(
+    client: TestClient, manager: dict[str, str]
+) -> None:
+    """`actions: []` (or `record_categories: []`) means "remove all
+    effective permissions while keeping the profile grant" -- distinct
+    from omitting the field, which asks for the role's default
+    permissions. Both must stay distinguishable: an explicit empty list
+    must not silently fall back to the broad role defaults."""
+
+    amma, _, _, _, _, _, _, _ = _two_people(client, manager)
+    account = _invite(client, manager, "care", "caregiver")
+    granted = client.post(
+        f"/api/v1/members/{account['account_id']}/profile-grants",
+        headers=manager,
+        json={"profile_id": amma["id"]},
+    )
+    assert granted.status_code == 200, granted.text
+    assert granted.json()["grants"][0]["actions"] != []
+
+    narrowed = client.post(
+        f"/api/v1/members/{account['account_id']}/profile-grants",
+        headers=manager,
+        json={"profile_id": amma["id"], "actions": [], "record_categories": []},
+    )
+    assert narrowed.status_code == 200, narrowed.text
+    grant = narrowed.json()["grants"][0]
+    assert grant["actions"] == []
+    assert grant["record_categories"] == []
+
+    caregiver = _activate(client, "care")
+    profile_scope = client.get("/api/v1/auth/me", headers=caregiver).json()["profile_scope"]
+    assert profile_scope["capabilities"][0]["actions"] == []
 
 
 def test_guest_is_read_only_even_when_profile_is_granted(

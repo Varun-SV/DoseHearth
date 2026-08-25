@@ -406,6 +406,28 @@ def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
             assert request.headers["X-DoseHearth-Signature-256"].startswith("sha256=")
 
 
+def test_webhook_url_rejects_a_private_network_destination(
+    client: TestClient,
+    manager: dict[str, str],
+) -> None:
+    """In a hosted deployment, any household manager can set this URL, and
+    the notification worker later POSTs to it. It must not be usable to
+    make that worker reach the server's own private network or a cloud
+    metadata endpoint on the tenant's behalf."""
+
+    response = client.post(
+        "/api/v1/reminders/settings",
+        headers=manager,
+        json={
+            "webhook_enabled": True,
+            "webhook_url": "http://169.254.169.254/latest/meta-data/",
+            "webhook_secret": "webhook-secret",
+        },
+    )
+    assert response.status_code == 422
+    assert "webhook_url" in response.json()["detail"]
+
+
 def test_hosted_relay_requires_https(
     client: TestClient,
     manager: dict[str, str],
@@ -793,6 +815,53 @@ def test_manager_can_retry_only_a_failed_real_delivery(
     assert retried.json()["last_error"] is None
 
 
+def test_changing_webhook_url_cancels_the_pending_delivery_for_the_old_url(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """_deliver_webhook always sends to the current settings.webhook_url,
+    ignoring each delivery row's own recipient_key. Without retiring a
+    delivery already queued for the old URL, changing the URL would send
+    that stale row through the new one too, double-delivering the same
+    alert to the replacement endpoint."""
+
+    client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "webhook_enabled": True,
+            "webhook_url": "https://hooks-old.example.test/dosehearth",
+            "webhook_secret": "test-webhook-signing-secret",
+        },
+    )
+    _regimen(client, household, channels=["webhook"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    with db.session_scope() as session:
+        queued = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "webhook")
+        ).one()
+        assert queued.status == "pending"
+        assert queued.recipient_key == "https://hooks-old.example.test/dosehearth"
+
+    switched = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "webhook_url": "https://hooks-new.example.test/dosehearth",
+            "webhook_secret": "test-webhook-signing-secret",
+        },
+    )
+    assert switched.status_code == 200, switched.text
+
+    with db.session_scope() as session:
+        delivery = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "webhook")
+        ).one()
+        assert delivery.status == "cancelled"
+
+
 def test_caregiver_attention_inbox_is_profile_capability_scoped(
     client: TestClient,
     household: dict[str, Any],
@@ -908,3 +977,73 @@ def test_caregiver_attention_inbox_is_profile_capability_scoped(
         item["channel"] == "push" and item["status"] == "pending"
         for item in deliveries
     )
+
+
+def test_a_caregivers_default_grant_can_read_and_acknowledge_the_attention_inbox(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A manager granting a caregiver access to a profile through the
+    normal web UI flow, without hand-picking individual actions, must
+    still produce the capability caregiver_inbox() and
+    _subscription_can_receive() require -- a caregiver is exactly the
+    role meant to see and act on caregiver alerts, so the default grant
+    for that role must include it rather than leaving the inbox empty
+    and acknowledgement forbidden until a manager manually checks an
+    unlabeled box."""
+
+    invited = client.post(
+        "/api/v1/members",
+        headers=household["headers"],
+        json={
+            "login_name": "caregiver",
+            "display_name": "Caregiver",
+            "role": "caregiver",
+            "initial_password": "caregiver-handover-password",
+        },
+    )
+    assert invited.status_code == 201, invited.text
+    signed_in = client.post(
+        "/api/v1/auth/login",
+        json={"login_name": "caregiver", "password": "caregiver-handover-password"},
+    )
+    caregiver = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+    changed = client.post(
+        "/api/v1/auth/password",
+        headers=caregiver,
+        json={
+            "current_password": "caregiver-handover-password",
+            "new_password": "caregiver-private-password",
+        },
+    )
+    assert changed.status_code == 204
+    signed_in = client.post(
+        "/api/v1/auth/login",
+        json={"login_name": "caregiver", "password": "caregiver-private-password"},
+    )
+    caregiver = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+
+    # No "actions" in the payload -- exactly what the web grant editor
+    # submits when a manager accepts the role's suggested defaults.
+    granted = client.post(
+        f"/api/v1/members/{invited.json()['account_id']}/profile-grants",
+        headers=household["headers"],
+        json={"profile_id": household["profile"]["id"]},
+    )
+    assert granted.status_code == 200, granted.text
+    assert "view_attention" in granted.json()["grants"][0]["actions"]
+    assert "acknowledge_attention" in granted.json()["grants"][0]["actions"]
+
+    _regimen(client, household)
+    client.post("/api/v1/reminders/advance", headers=household["headers"])
+    alert = client.get("/api/v1/reminders/inbox", headers=household["headers"]).json()[0]
+
+    scoped = client.get("/api/v1/reminders/inbox", headers=caregiver)
+    assert scoped.status_code == 200, scoped.text
+    assert [item["id"] for item in scoped.json()] == [alert["id"]]
+    acknowledged = client.post(
+        f"/api/v1/reminders/inbox/{alert['id']}/acknowledge",
+        headers=caregiver,
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    assert acknowledged.json()["status"] == "acknowledged"

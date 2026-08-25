@@ -740,6 +740,7 @@ class MobileDataController extends ChangeNotifier {
     MobileScheduledDose dose,
     DoseResolution resolution, {
     String? note,
+    DateTime? occurredAt,
     String? sourceActionId,
     bool synchronize = true,
   }) async {
@@ -771,7 +772,7 @@ class MobileDataController extends ChangeNotifier {
         scheduledAt: dose.scheduledAt,
         expectedRevision: dose.resolutionRevision,
         resolution: resolution,
-        occurredAt: DateTime.now().toUtc(),
+        occurredAt: occurredAt?.toUtc() ?? DateTime.now().toUtc(),
         reason: note,
         sourceActionId: sourceActionId,
       );
@@ -946,6 +947,7 @@ class MobileDataController extends ChangeNotifier {
       return resolveDose(
         dose,
         DoseResolution.taken,
+        occurredAt: occurredAt,
         sourceActionId: sourceActionId,
         synchronize: synchronize,
       );

@@ -295,6 +295,70 @@ def test_fhir_import_is_encrypted_review_only_and_cannot_change_the_reviewed_dos
     assert replay.status_code == 409
 
 
+def test_deleting_an_activated_fhir_import_does_not_relabel_it_rejected(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """Once an import has activated -- creating and governing a regimen --
+    deleting it must not flip its status to "rejected". That would leave
+    the import queue and audit trail claiming the source was rejected
+    while the regimen it produced is still active, a state that misleads
+    anyone reviewing why a regimen exists."""
+
+    imported = client.post(
+        f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/imports",
+        headers=household["headers"],
+        json=_r4_import_bundle(household["medication"]["exact_wording"]),
+    )
+    assert imported.status_code == 201, imported.text
+    item = imported.json()
+
+    reviewed = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/review",
+        headers=household["headers"],
+        json={
+            "request_index": 0,
+            "medication_exact_wording": household["medication"]["exact_wording"],
+            "instructions_as_written": "Take one tablet at 08:00",
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+        },
+    )
+    assert reviewed.status_code == 200, reviewed.text
+
+    regimen = {
+        "profile_id": household["profile"]["id"],
+        "medication_id": household["medication"]["id"],
+        "instructions_as_written": "Take one tablet at 08:00",
+        "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+        "home_timezone": "Asia/Kolkata",
+        "dose_quantity": "1",
+        "dose_unit": "tablet",
+        "start_at": datetime.now(UTC).isoformat(),
+    }
+    activated = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/activate",
+        headers=household["headers"],
+        json={"regimen": regimen},
+    )
+    assert activated.status_code == 201, activated.text
+
+    deleted = client.delete(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}",
+        headers=household["headers"],
+    )
+    assert deleted.status_code == 409
+    assert "activated" in deleted.json()["detail"]
+
+    imports = client.get(
+        "/api/v1/interoperability/fhir/imports", headers=household["headers"]
+    ).json()
+    assert next(row for row in imports if row["id"] == item["id"])["status"] == "activated"
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json()[0]["status"] == (
+        "active"
+    )
+
+
 def test_fhir_activation_rejects_an_extra_unreviewed_dose_variant(
     client: TestClient,
     household: dict,

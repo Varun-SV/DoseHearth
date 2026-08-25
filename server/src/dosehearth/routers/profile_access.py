@@ -260,7 +260,14 @@ def grant_profile(
         )
     )
     default_actions = (
-        ["view_schedule", "log_dose", "view_inventory", "view_documents"]
+        [
+            "view_schedule",
+            "log_dose",
+            "view_inventory",
+            "view_documents",
+            "view_attention",
+            "acknowledge_attention",
+        ]
         if membership.role == "caregiver"
         else ["view_schedule", "view_inventory", "view_documents"]
     )
@@ -268,14 +275,27 @@ def grant_profile(
     valid_from = payload.valid_from or datetime.now(UTC)
     if payload.expires_at is not None and payload.expires_at <= datetime.now(UTC):
         raise HTTPException(status_code=422, detail="expires_at must be in the future")
+    # `payload.actions or default_actions` would replace an explicitly
+    # submitted empty list -- meant to remove all effective permissions
+    # while keeping the profile grant -- with the broad role defaults,
+    # since Pydantic accepts `[]` here just as validly as a populated
+    # list. Apply defaults only when the field was omitted entirely.
+    granted_actions = (
+        payload.actions if payload.actions is not None else default_actions
+    )
+    granted_categories = (
+        payload.record_categories
+        if payload.record_categories is not None
+        else default_categories
+    )
     if existing is None:
         session.add(
             ProfileAccessGrant(
                 household_id=principal.household_id,
                 account_id=account.id,
                 profile_id=profile.id,
-                actions=sorted(set(payload.actions or default_actions)),
-                record_categories=sorted(set(payload.record_categories or default_categories)),
+                actions=sorted(set(granted_actions)),
+                record_categories=sorted(set(granted_categories)),
                 valid_from=valid_from,
                 expires_at=payload.expires_at,
                 created_by=principal.account_id,
@@ -293,8 +313,8 @@ def grant_profile(
             security_mandatory=True,
         )
     else:
-        existing.actions = sorted(set(payload.actions or default_actions))
-        existing.record_categories = sorted(set(payload.record_categories or default_categories))
+        existing.actions = sorted(set(granted_actions))
+        existing.record_categories = sorted(set(granted_categories))
         existing.valid_from = valid_from
         existing.expires_at = payload.expires_at
         existing.created_by = principal.account_id

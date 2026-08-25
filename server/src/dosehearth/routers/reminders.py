@@ -435,6 +435,7 @@ def update_notification_settings(
     previous_relay_mode = row.relay_mode
     previous_relay_url = row.relay_url
     previous_relay_token = row.relay_token
+    previous_webhook_url = row.webhook_url
     relay_token_replacement = (
         _clean(payload.relay_token) if "relay_token" in fields else None
     )
@@ -509,7 +510,10 @@ def update_notification_settings(
         else:
             try:
                 normalized = normalize_http_url(
-                    raw, field_name="webhook_url", allow_path=True
+                    raw,
+                    field_name="webhook_url",
+                    allow_path=True,
+                    block_internal_destinations=True,
                 )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
@@ -568,6 +572,24 @@ def update_notification_settings(
         ):
             subscription.enabled = False
             subscription.updated_at = row.updated_at
+    if previous_webhook_url is not None and row.webhook_url != previous_webhook_url:
+        # _deliver_webhook always sends to the current settings.webhook_url,
+        # ignoring each delivery row's own recipient_key, so a delivery
+        # queued for the old URL would otherwise be sent through the new
+        # one once it changes -- double-delivering the same alert to the
+        # replacement endpoint. Cancel what was queued for the old URL
+        # instead; a queue pass after this update creates fresh deliveries
+        # for the new one if the alert is still open.
+        for delivery in session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.household_id == principal.household_id,
+                NotificationDelivery.channel == "webhook",
+                NotificationDelivery.status == "pending",
+                NotificationDelivery.recipient_key == previous_webhook_url,
+            )
+        ):
+            delivery.status = "cancelled"
+            delivery.last_error = "webhook URL changed before delivery"
     household = session.get(Household, principal.household_id)
     if household is not None:
         household.push_relay_enabled = row.relay_mode != "disabled"

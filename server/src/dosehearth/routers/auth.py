@@ -32,7 +32,7 @@ from dosehearth.schemas import (
     SessionResponse,
     SetupRequest,
 )
-from dosehearth.security import hash_password
+from dosehearth.security import hash_password, verify_password
 from dosehearth.services import record_audit
 
 router = APIRouter(prefix="/api/v1", tags=["authentication"])
@@ -294,7 +294,14 @@ def login(
             select(TenantDirectory).where(TenantDirectory.slug == payload.household_slug)
         )
         if directory is None:
-            # Do not reveal whether the slug or credential was wrong.
+            # Do not reveal whether the slug or credential was wrong, in
+            # response text or timing: a valid slug with an unknown login
+            # or wrong password reaches authenticate()'s own dummy-digest
+            # verification below, so an unknown slug must pay that same
+            # scrypt cost rather than returning immediately -- otherwise a
+            # caller can enumerate valid household slugs from response time
+            # alone, even though the error text is identical either way.
+            verify_password(payload.password, "scrypt$32768$8$1$00$00")
             throttle.record(
                 session,
                 payload.login_name,

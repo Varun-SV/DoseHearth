@@ -456,6 +456,8 @@ const GRANT_ACTIONS = [
   ["view_documents", "View documents"],
   ["upload_documents", "Upload documents"],
   ["view_records", "View record exports"],
+  ["view_attention", "View caregiver attention inbox"],
+  ["acknowledge_attention", "Acknowledge caregiver attention alerts"],
 ] as const;
 
 const GRANT_CATEGORIES = [
@@ -481,7 +483,14 @@ function GrantEditor({
   onDone: () => void;
 }) {
   const defaultActions = account.role === "caregiver"
-    ? ["view_schedule", "log_dose", "view_inventory", "view_documents"]
+    ? [
+        "view_schedule",
+        "log_dose",
+        "view_inventory",
+        "view_documents",
+        "view_attention",
+        "acknowledge_attention",
+      ]
     : ["view_schedule", "view_inventory", "view_documents"];
   const [actions, setActions] = useState<string[]>(grant?.actions ?? defaultActions);
   const [categories, setCategories] = useState<string[]>(

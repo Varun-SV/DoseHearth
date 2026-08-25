@@ -190,3 +190,37 @@ def test_guest_cannot_log_doses(client: TestClient, fixed_regimen: dict, househo
         },
     )
     assert response.status_code == 403
+
+
+def test_unknown_household_slug_pays_the_same_verification_cost_as_a_wrong_password(
+    client: TestClient, manager: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In multi-household mode, a valid slug with an unknown login or wrong
+    password reaches authenticate()'s scrypt verification (real or against
+    a dummy digest); an unknown slug must pay that same cost rather than
+    returning immediately, or a caller can enumerate valid household slugs
+    from response timing alone even though the error text never changes."""
+
+    del manager
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+    import dosehearth.routers.auth as auth_router
+
+    verifications: list[str] = []
+    real_verify_password = auth_router.verify_password
+
+    def spy(password: str, encoded: str) -> bool:
+        verifications.append(encoded)
+        return real_verify_password(password, encoded)
+
+    monkeypatch.setattr(auth_router, "verify_password", spy)
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "household_slug": "no-such-household",
+            "login_name": "manager",
+            "password": "irrelevant-password",
+        },
+    )
+    assert response.status_code == 401
+    assert verifications, "expected the unknown-slug path to run a password verification"
