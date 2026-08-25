@@ -631,6 +631,16 @@ def record_dose(
     )
 
     if action == "taken" and resolved.kind == "prn":
+        # Each PRN dose gets a fresh, unrelated occurrence_id, so the
+        # per-occurrence lock above does not serialize two concurrent PRN
+        # doses against the same rule: both could read the same prior
+        # history, both pass the rolling/minimum-interval check, and both
+        # commit -- persisting more taken doses than the rule permits.
+        # Locking the regimen row serializes the check-then-record for
+        # every PRN dose against it.
+        session.execute(
+            select(Regimen.id).where(Regimen.id == regimen.id).with_for_update()
+        ).first()
         prn_rule = _select_prn_rule(
             parse_schedule_plan(regimen.schedule_rule), resolved.rule_id
         )
@@ -1003,7 +1013,39 @@ def projected_daily_use(
     return total / Decimal(_FORECAST_HORIZON_DAYS)
 
 
-_HORIZON_PROBE_DAYS = 14
+def _regimen_schedule_may_continue_past(
+    regimen: Regimen, plan: SchedulePlanV2, after: datetime
+) -> bool:
+    """Whether this regimen's schedule could still produce a dose after
+    ``after``, determined from the rules' own bounds rather than probing a
+    generation window: calendar recurrence intervals and cycle on/off-day
+    counts are allowed up to 3650 days, and specific-dates lists up to 3660
+    entries, far past any fixed-width probe could reasonably cover without
+    being wastefully wide for the common case.
+    """
+
+    for boundary in (regimen.end_at, regimen.stopped_at):
+        if boundary is not None and boundary <= after:
+            return False
+    after_date = after.date()
+    for rule in plan.rules:
+        if isinstance(rule, PrnScheduleRuleV2):
+            continue
+        if isinstance(rule, ElapsedScheduleRuleV2):
+            return True
+        assert isinstance(rule, CalendarScheduleRuleV2 | RelativeScheduleRuleV2)
+        if rule.active_until is not None and rule.active_until < after_date:
+            continue
+        if rule.recurrence.kind == "specific_dates":
+            if any(item >= after_date for item in rule.recurrence.specific_dates):
+                return True
+            if any(item >= after_date for item in rule.included_dates):
+                return True
+            continue
+        # daily, weekly, and cycle recurrences repeat indefinitely unless
+        # capped by active_until, which the check above already cleared.
+        return True
+    return False
 
 
 def _scheduled_consumption_events(
@@ -1018,16 +1060,14 @@ def _scheduled_consumption_events(
     simulating runout against the real schedule instead of a flat average.
 
     Also reports whether any contributing regimen's schedule still has
-    occurrences past that horizon (probed with a short window just beyond
-    it), so a schedule that has genuinely finished within the horizon --
-    specific dates, a taper, an ``active_until`` -- isn't mistaken for one
-    merely cut off by it.
+    occurrences past that horizon, so a schedule that has genuinely
+    finished within it -- specific dates, a taper, an ``active_until`` --
+    isn't mistaken for one merely cut off by it.
     """
 
     if profile_ids is not None and not profile_ids:
         return [], False
     window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
-    probe_end = window_end + timedelta(days=_HORIZON_PROBE_DAYS)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
         Regimen.medication_id == medication.id,
@@ -1045,8 +1085,8 @@ def _scheduled_consumption_events(
                 session, regimen, plan, graph, medication.canonical_unit, now, window_end
             )
         )
-        if not continues_beyond_horizon and occurrences_for_regimen(
-            session, regimen, window_end, probe_end
+        if not continues_beyond_horizon and _regimen_schedule_may_continue_past(
+            regimen, plan, window_end
         ):
             continues_beyond_horizon = True
     events.sort(key=lambda item: item[0])

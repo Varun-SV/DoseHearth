@@ -46,15 +46,18 @@ def _get_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> Routin
     return anchor
 
 
-def _lock_anchor_overrides(session: Session, household_id: UUID, anchor_id: UUID) -> None:
-    """Serialize override upserts for an anchor.
+def lock_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> None:
+    """Serialize writes that depend on an anchor's current state.
 
-    The check-then-write below is a plain SELECT: without a lock, two
-    concurrent requests for the same anchor and date can each see no
-    existing override and both try to INSERT, leaving one to fail on the
-    unique constraint with an unhandled IntegrityError instead of updating
-    the row the other just created. Locking the anchor row makes the
-    check-then-write atomic across transactions.
+    Used both for override upserts (a plain SELECT-then-INSERT/UPDATE:
+    without a lock, two concurrent requests for the same anchor and date
+    can each see no existing override and both try to INSERT, hitting the
+    unique constraint) and for archival vs. relative-regimen creation (one
+    manager archiving the anchor and another creating a regimen that
+    references it can each validate their precondition before either
+    writes, leaving an active regimen tied to an archived anchor). Locking
+    the anchor row makes each of those check-then-write sequences atomic
+    across transactions.
     """
     session.execute(
         select(RoutineAnchor.id)
@@ -159,7 +162,7 @@ def upsert_override(
     session: Session = Depends(get_db),
 ) -> RoutineAnchorOverride:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
-    _lock_anchor_overrides(session, principal.household_id, anchor.id)
+    lock_anchor(session, principal.household_id, anchor.id)
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,
@@ -205,6 +208,7 @@ def archive_anchor(
     session: Session = Depends(get_db),
 ) -> None:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
+    lock_anchor(session, principal.household_id, anchor.id)
     active_regimens = session.scalars(
         select(Regimen).where(
             Regimen.household_id == principal.household_id,

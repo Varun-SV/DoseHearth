@@ -741,3 +741,76 @@ def test_forecast_reports_no_runout_once_a_finite_regimen_has_ended(
     # at most a handful of them, leaving plenty nothing will ever touch.
     assert body["days_remaining"] is None
     assert body["projected_runout_at"] is None
+
+
+def test_forecast_extrapolates_a_regimen_recurring_beyond_a_short_probe(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A calendar recurrence every 120 days has only one dose inside the
+    90-day forecast horizon, and its next dose lands well past a
+    fixed-width continuation probe of just a few days. That must not be
+    mistaken for a schedule that has actually finished: the household still
+    has stock earmarked for that far-future dose, so the forecast must keep
+    projecting a runout instead of reporting none.
+    """
+
+    now = datetime.now(UTC)
+    start = now - timedelta(hours=1)
+    variant_id = str(uuid4())
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "Standard dose",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "dose_variant_id": variant_id,
+                        "local_times": ["08:00"],
+                        "recurrence": {
+                            # Anchored 10 days out (unambiguously still
+                            # ahead of "now", regardless of what time of
+                            # day the test happens to run) so exactly one
+                            # occurrence -- not zero, not two -- falls
+                            # inside the 90-day horizon; the next is 120
+                            # days after that, past both the horizon and
+                            # any short continuation probe.
+                            "kind": "daily",
+                            "anchor_date": (start + timedelta(days=10)).date().isoformat(),
+                            "interval": 120,
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "start_at": start.isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text
+    body = forecast.json()
+    # The single dose inside the 90-day horizon uses only 1 of the
+    # household fixture's 30 tablets. The regimen recurs forever (no
+    # active_until), so the remaining stock must still project a runout
+    # rather than being reported as never running out.
+    assert body["days_remaining"] is not None
+    assert body["projected_runout_at"] is not None

@@ -20,6 +20,7 @@ from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, RoutineAnchor
 from dosehearth.routers.household import _get_profile, get_medication, lock_profile
+from dosehearth.routers.routines import lock_anchor
 from dosehearth.schemas import (
     CalendarScheduleRuleV2,
     ElapsedScheduleRuleV2,
@@ -166,6 +167,14 @@ def create_regimen(
         if isinstance(rule, RelativeScheduleRuleV2)
     }
     if anchor_ids:
+        # Lock in a fixed order (sorted) so two regimens referencing an
+        # overlapping set of anchors can't deadlock against each other.
+        # Without this, one manager archiving an anchor and another
+        # creating a regimen that references it can each validate before
+        # either writes, leaving an active regimen tied to an archived
+        # anchor that is invisible to normal anchor lists.
+        for locked_anchor_id in sorted(anchor_ids):
+            lock_anchor(session, principal.household_id, locked_anchor_id)
         valid_anchor_ids = set(
             session.scalars(
                 select(RoutineAnchor.id).where(

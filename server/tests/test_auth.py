@@ -48,6 +48,27 @@ def test_setup_rejects_a_login_name_with_whitespace(client: TestClient) -> None:
     assert response.status_code == 422
 
 
+def test_setup_rejects_an_unknown_timezone(client: TestClient) -> None:
+    """default_timezone is copied straight onto the household and the
+    manager's own initial profile with no validation; an invalid value here
+    previously made every later inventory forecast raise
+    ZoneInfoNotFoundError and return 500, instead of failing setup itself."""
+
+    response = client.post(
+        "/api/v1/setup",
+        json={
+            "household_name": "Test Household",
+            "default_timezone": "Not/A_Real_Timezone",
+            "manager_login_name": "manager",
+            "manager_display_name": "Manager",
+            "manager_password": "correct-horse-battery",
+        },
+    )
+    assert response.status_code == 422
+    assert "unknown IANA timezone" in response.json()["detail"]
+    assert client.get("/api/v1/setup/status").json() == {"configured": False}
+
+
 def test_setup_is_single_use(client: TestClient, manager: dict[str, str]) -> None:
     second = client.post(
         "/api/v1/setup",
