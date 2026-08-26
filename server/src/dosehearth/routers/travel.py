@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -186,6 +186,11 @@ def preview_travel_context(
         )
     )
     changes: list[TravelImpactResponse] = []
+    # Both sides of the diff share one "as of" instant so a routine event
+    # logged between the two calls can't make an occurrence look changed
+    # (or unchanged) purely because time_on()'s in-the-past freeze saw a
+    # different `now` for "before" than for "after".
+    preview_now = datetime.now(UTC)
     for regimen in regimens:
         before = {
             item.occurrence_id: item
@@ -194,6 +199,7 @@ def preview_travel_context(
                 regimen,
                 window_start,
                 window_end,
+                now=preview_now,
             )
         }
         after = {
@@ -204,6 +210,7 @@ def preview_travel_context(
                 window_start,
                 window_end,
                 travel_timezone=payload.timezone,
+                now=preview_now,
             )
         }
         for occurrence_id in sorted(set(before) | set(after), key=str):

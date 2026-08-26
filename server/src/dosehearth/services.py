@@ -136,11 +136,18 @@ def occurrences_for_regimen(
     window_end: datetime,
     *,
     travel_timezone: str | None = None,
+    now: datetime | None = None,
 ) -> list[Occurrence]:
     """Generate occurrences for one regimen, clamped to its validity period.
 
     PRN regimens deliberately produce nothing: an as-needed medicine has no
     scheduled instant, and inventing one would create false "missed" doses.
+
+    ``now`` is the caller's own "as of" instant, forwarded to relative-rule
+    generation so a routine event logged for an already-concluded day can't
+    retime an occurrence the caller is about to display or persist against
+    (see ``generate_relative_occurrences``). Callers should pass the same
+    instant they attribute the result to.
     """
 
     plan = parse_schedule_plan(regimen.schedule_rule)
@@ -169,6 +176,7 @@ def occurrences_for_regimen(
                     segment_start,
                     segment_end,
                     travel_timezone=timezone,
+                    now=now,
                 ):
                     by_id.setdefault(occurrence.occurrence_id, occurrence)
             return sorted(
@@ -181,6 +189,7 @@ def occurrences_for_regimen(
             effective_start,
             effective_end,
             travel_timezone=travel_timezone,
+            now=now,
         )
     except ValueError as error:
         raise ServiceError(str(error)) from error
@@ -194,6 +203,7 @@ def _generate_plan_occurrences(
     window_end: datetime,
     *,
     travel_timezone: str | None,
+    now: datetime | None = None,
 ) -> list[Occurrence]:
     occurrences: list[Occurrence] = []
     for rule in plan.rules:
@@ -224,6 +234,7 @@ def _generate_plan_occurrences(
                     window_start,
                     window_end,
                     travel_timezone=travel_timezone,
+                    now=now,
                 )
             )
             continue
@@ -354,7 +365,7 @@ def build_schedule(
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
         for occurrence in occurrences_for_regimen(
-            session, regimen, window_start, window_end
+            session, regimen, window_start, window_end, now=moment
         ):
             event = events_by_occurrence.get(occurrence.occurrence_id)
             state = states_by_occurrence.get(occurrence.occurrence_id)
@@ -520,6 +531,7 @@ def _resolve_dose_occurrence(
         regimen,
         center - timedelta(days=4),
         center + timedelta(days=4),
+        now=occurred_at,
     )
     occurrence = next(
         (item for item in candidates if item.occurrence_id == occurrence_id),
@@ -954,7 +966,13 @@ def _regimen_consumption_events(
     not silently pinned to the home zone.
     """
 
-    occurrences = occurrences_for_regimen(session, regimen, window_start, window_end)
+    # Every caller of this function passes its own forecast "as of" instant
+    # as window_start, so it doubles as the reference for time_on()'s
+    # in-the-past freeze -- a forecast is inherently forward-looking, so
+    # this only matters for today's not-yet-elapsed occurrence, if any.
+    occurrences = occurrences_for_regimen(
+        session, regimen, window_start, window_end, now=window_start
+    )
     events: list[tuple[datetime, Decimal]] = []
     for occurrence in occurrences:
         variant = plan.variant(occurrence.dose_variant)

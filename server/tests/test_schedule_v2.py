@@ -188,14 +188,82 @@ def test_actual_routine_event_retimes_but_does_not_reidentify_occurrence() -> No
     )
     window_start = datetime(2026, 8, 21, tzinfo=UTC)
     window_end = datetime(2026, 8, 22, tzinfo=UTC)
+    same_day_now = datetime(2026, 8, 21, 12, tzinfo=UTC)
 
     planned_occurrence = generate_relative_occurrences(
-        REGIMEN_ID, rule, planned, window_start, window_end
+        REGIMEN_ID, rule, planned, window_start, window_end, now=same_day_now
     )[0]
     observed_occurrence = generate_relative_occurrences(
-        REGIMEN_ID, rule, observed, window_start, window_end
+        REGIMEN_ID, rule, observed, window_start, window_end, now=same_day_now
     )[0]
 
     assert planned_occurrence.nominal_local == datetime(2026, 8, 21, 8, 30)
     assert observed_occurrence.nominal_local == datetime(2026, 8, 21, 9, 30)
     assert planned_occurrence.occurrence_id == observed_occurrence.occurrence_id
+
+
+def test_actual_routine_event_cannot_retime_a_day_that_has_already_passed() -> None:
+    """A late or backfilled routine event must not retroactively move an
+    occurrence whose day is already over: the household may already have
+    seen or resolved it against the planned/override time, and only the
+    identity (anchor_id + date), not the scheduled instant, is meant to
+    stay stable once the day is behind `now`."""
+
+    rule = RelativeLocalRule(
+        rule_id=RULE_ID,
+        anchor_id=ANCHOR_ID,
+        offset=timedelta(minutes=30),
+        recurrence=CalendarRecurrence(
+            kind=CalendarRecurrenceKind.DAILY,
+            anchor_date=date(2026, 8, 21),
+        ),
+        home_timezone="Asia/Kolkata",
+        dose_variant="after-breakfast",
+    )
+    observed = RoutineAnchor(
+        anchor_id=ANCHOR_ID,
+        label="Breakfast",
+        default_local_time=time(8),
+        actual_events=(datetime(2026, 8, 21, 3, 30, tzinfo=UTC),),
+    )
+    window_start = datetime(2026, 8, 21, tzinfo=UTC)
+    window_end = datetime(2026, 8, 22, tzinfo=UTC)
+    next_day_now = datetime(2026, 8, 22, 6, tzinfo=UTC)
+
+    occurrence = generate_relative_occurrences(
+        REGIMEN_ID, rule, observed, window_start, window_end, now=next_day_now
+    )[0]
+
+    assert occurrence.nominal_local == datetime(2026, 8, 21, 8, 30)
+
+
+def test_actual_routine_event_is_ignored_without_an_explicit_now() -> None:
+    """Omitting `now` must not silently fall back to always honoring actual
+    events -- a caller that forgets to pass its own "as of" instant gets the
+    safe planned/override value instead of an unbounded retroactive one."""
+
+    rule = RelativeLocalRule(
+        rule_id=RULE_ID,
+        anchor_id=ANCHOR_ID,
+        offset=timedelta(minutes=30),
+        recurrence=CalendarRecurrence(
+            kind=CalendarRecurrenceKind.DAILY,
+            anchor_date=date(2026, 8, 21),
+        ),
+        home_timezone="Asia/Kolkata",
+        dose_variant="after-breakfast",
+    )
+    observed = RoutineAnchor(
+        anchor_id=ANCHOR_ID,
+        label="Breakfast",
+        default_local_time=time(8),
+        actual_events=(datetime(2026, 8, 21, 3, 30, tzinfo=UTC),),
+    )
+    window_start = datetime(2026, 8, 21, tzinfo=UTC)
+    window_end = datetime(2026, 8, 22, tzinfo=UTC)
+
+    occurrence = generate_relative_occurrences(
+        REGIMEN_ID, rule, observed, window_start, window_end
+    )[0]
+
+    assert occurrence.nominal_local == datetime(2026, 8, 21, 8, 30)

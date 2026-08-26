@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -93,6 +93,16 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     client: TestClient,
     household: dict,
 ) -> None:
+    # A logged actual routine event only retimes a day that has not
+    # concluded relative to real "now" (RoutineAnchor.time_on's in-the-past
+    # freeze), so this test's one relevant calendar day is computed off the
+    # real clock -- a day safely ahead of "today" in the regimen's own
+    # timezone -- rather than hardcoded, so it stays valid as the suite ages.
+    target_date = (datetime.now(UTC) + timedelta(hours=5, minutes=30, days=1)).date()
+    target = target_date.isoformat()
+    previous_day = (target_date - timedelta(days=1)).isoformat()
+    next_day = (target_date + timedelta(days=1)).isoformat()
+
     anchor = client.post(
         "/api/v1/routines/anchors",
         headers=household["headers"],
@@ -107,7 +117,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     override = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": "2026-08-22", "local_time": "21:00:00"},
+        json={"local_date": target, "local_time": "21:00:00"},
     )
     assert override.status_code == 200, override.text
 
@@ -138,29 +148,29 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
                         "offset_minutes": 30,
                         "recurrence": {
                             "kind": "daily",
-                            "anchor_date": "2026-08-22",
+                            "anchor_date": target,
                         },
                     }
                 ],
             },
             "home_timezone": "Asia/Kolkata",
-            "start_at": "2026-08-21T00:00:00Z",
+            "start_at": f"{previous_day}T00:00:00Z",
         },
     )
     assert created.status_code == 201, created.text
 
     params = {
-        "window_start": "2026-08-22T00:00:00Z",
-        "window_end": "2026-08-23T00:00:00Z",
+        "window_start": f"{target}T00:00:00Z",
+        "window_end": f"{next_day}T00:00:00Z",
     }
     planned = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
     assert len(planned) == 1
-    assert planned[0]["nominal_local"] == "2026-08-22T21:30:00"
+    assert planned[0]["nominal_local"] == f"{target}T21:30:00"
     occurrence_id = planned[0]["occurrence_id"]
 
-    actual_utc = datetime(2026, 8, 22, 13, 30, tzinfo=UTC)
+    actual_utc = datetime.combine(target_date, time(13, 30), tzinfo=UTC)
     routine_device_id = str(uuid4())
     event_payload = {
         "profile_id": household["profile"]["id"],
@@ -195,7 +205,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     actual = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
-    assert actual[0]["nominal_local"] == "2026-08-22T19:30:00"
+    assert actual[0]["nominal_local"] == f"{target}T19:30:00"
     assert actual[0]["occurrence_id"] == occurrence_id
 
 

@@ -31,6 +31,8 @@ def _verified_travel_occurrences(
     regimen: Regimen,
     window_start: datetime,
     window_end: datetime,
+    *,
+    now: datetime,
 ):
     """Project only the parts of a travel-local regimen covered by verified context.
 
@@ -67,6 +69,7 @@ def _verified_travel_occurrences(
             segment_start,
             segment_end,
             travel_timezone=context.timezone,
+            now=now,
         ):
             by_id.setdefault(occurrence.occurrence_id, occurrence)
     return sorted(by_id.values(), key=lambda item: (item.scheduled_at, str(item.rule_id)))
@@ -98,6 +101,7 @@ def _project_regimens(
                 regimen,
                 window_start,
                 window_end,
+                now=moment,
             )
         else:
             occurrences = occurrences_for_regimen(
@@ -106,6 +110,7 @@ def _project_regimens(
                 window_start,
                 window_end,
                 travel_timezone=travel_timezone,
+                now=moment,
             )
         for occurrence in occurrences:
             event = events_by_occurrence.get(occurrence.occurrence_id)

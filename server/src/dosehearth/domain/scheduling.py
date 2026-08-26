@@ -138,8 +138,25 @@ class RoutineAnchor:
         for event in self.actual_events:
             _require_aware(event, "routine anchor actual event")
 
-    def time_on(self, candidate: date, zone: ZoneInfo | None = None) -> time | None:
-        if zone is not None:
+    def time_on(
+        self,
+        candidate: date,
+        zone: ZoneInfo | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> time | None:
+        # An actual event only retimes a day that has not concluded yet
+        # relative to `now`: a still-open day may legitimately want its
+        # not-yet-fired occurrence to follow the routine as it actually
+        # unfolds, but once a day is in the past, letting a late or
+        # backfilled event rewrite it would retroactively move an
+        # occurrence whose planned instant the household already acted on
+        # (via a resolved dose or a prior schedule read), while its
+        # identity -- anchored to `anchor_id` + `candidate` -- stays the
+        # same. Requiring both `zone` and `now` keeps that check exact:
+        # without an explicit "as of" instant there's no in-the-past to
+        # compare against, so the safe planned/override value is used.
+        if zone is not None and now is not None and candidate >= now.astimezone(zone).date():
             actual = sorted(
                 event.astimezone(zone)
                 for event in self.actual_events
@@ -349,6 +366,7 @@ def generate_relative_occurrences(
     window_end: datetime,
     *,
     travel_timezone: str | None = None,
+    now: datetime | None = None,
 ) -> list[Occurrence]:
     """Generate occurrences relative to a planned routine anchor.
 
@@ -356,6 +374,13 @@ def generate_relative_occurrences(
     important for a reminder such as "30 minutes before dinner": moving the
     planned dinner time changes delivery metadata without turning it into a
     different prescribed occurrence.
+
+    ``now`` bounds how far an actual routine event (see
+    ``RoutineAnchor.time_on``) may retime an occurrence: only a day that
+    has not concluded relative to ``now`` is eligible. Callers generating
+    a live or about-to-be-persisted view should pass their own notion of
+    "now" (or the instant the result will be attributed to); omitting it
+    disables actual-event retiming rather than risk it silently.
     """
 
     if anchor.anchor_id != rule.anchor_id:
@@ -370,7 +395,7 @@ def generate_relative_occurrences(
     for anchor_date in iter_dates(first_date, final_date):
         if not rule.includes(anchor_date):
             continue
-        anchor_time = anchor.time_on(anchor_date, zone)
+        anchor_time = anchor.time_on(anchor_date, zone, now=now)
         if anchor_time is None:
             continue
         nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
