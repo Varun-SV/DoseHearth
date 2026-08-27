@@ -583,6 +583,12 @@ def record_dose(
     client replaying its outbox cannot double-log a dose.
     """
 
+    if regimen.allowed_actions is not None and action not in regimen.allowed_actions:
+        raise ServiceError(
+            f"action {action!r} is not permitted for this regimen; "
+            f"allowed actions are {sorted(regimen.allowed_actions)}"
+        )
+
     existing = session.scalar(
         select(DoseEvent).where(
             DoseEvent.household_id == household_id,

@@ -27,6 +27,13 @@ class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+# A dose's recorded outcome. "taken" is the only one that consumes
+# inventory; the rest record why it was not.
+DoseResolutionAction = Literal[
+    "taken", "skipped", "refused", "held", "vomited", "missed", "other"
+]
+
+
 # --------------------------------------------------------------------------
 # Schedule rules
 #
@@ -568,6 +575,10 @@ class RegimenCreate(BaseModel):
     # meant to run at once.
     supersedes_regimen_id: UUID | None = None
     acknowledge_concurrent: bool = False
+    # None (the default) permits every DoseResolutionAction, matching prior
+    # behavior. A prescriber can narrow this per regimen -- e.g. a controlled
+    # substance that should never be logged as "held" for later use.
+    allowed_actions: list[DoseResolutionAction] | None = None
 
     @field_validator("home_timezone")
     @classmethod
@@ -577,6 +588,20 @@ class RegimenCreate(BaseModel):
         except (KeyError, ValueError) as error:
             raise ValueError(f"unknown IANA timezone {value!r}") from error
         return value
+
+    @field_validator("allowed_actions")
+    @classmethod
+    def _valid_allowed_actions(
+        cls, value: list[DoseResolutionAction] | None
+    ) -> list[DoseResolutionAction] | None:
+        if value is None:
+            return None
+        if "taken" not in value:
+            # A policy that can never confirm the dose was taken makes the
+            # regimen impossible to resolve normally.
+            raise ValueError("allowed_actions must include 'taken'")
+        # De-duplicate while preserving the caller's ordering.
+        return list(dict.fromkeys(value))
 
     @model_validator(mode="after")
     def _normalize_schedule(self) -> RegimenCreate:
@@ -673,6 +698,7 @@ class RegimenResponse(BaseModel):
     start_at: datetime
     end_at: datetime | None
     stopped_at: datetime | None
+    allowed_actions: list[DoseResolutionAction] | None
 
 
 class StockLotCreate(BaseModel):
@@ -832,9 +858,7 @@ class DoseEventCreate(BaseModel):
     dose_variant_id: UUID | None = None
     scheduled_at: AwareDatetime | None = None
     expected_revision: int = Field(default=0, ge=0)
-    action: Literal[
-        "taken", "skipped", "refused", "held", "vomited", "missed", "other"
-    ]
+    action: DoseResolutionAction
     occurred_at: AwareDatetime
     device_id: UUID
     device_sequence: int = Field(ge=0)

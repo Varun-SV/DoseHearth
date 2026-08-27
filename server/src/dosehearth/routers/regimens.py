@@ -104,6 +104,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         start_at=regimen.start_at,
         end_at=regimen.end_at,
         stopped_at=regimen.stopped_at,
+        allowed_actions=regimen.allowed_actions,
     )
 
 
@@ -216,6 +217,7 @@ def create_regimen(
         instructions_as_written=payload.instructions_as_written,
         start_at=payload.start_at,
         end_at=payload.end_at,
+        allowed_actions=payload.allowed_actions,
     )
     session.add(regimen)
     session.flush()

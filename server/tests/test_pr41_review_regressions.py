@@ -1082,3 +1082,114 @@ def test_forecast_extrapolates_a_regimen_recurring_beyond_a_short_probe(
     # rather than being reported as never running out.
     assert body["days_remaining"] is not None
     assert body["projected_runout_at"] is not None
+
+
+def _fixed_regimen_payload(household: dict[str, Any], start: datetime) -> dict[str, Any]:
+    return {
+        "profile_id": household["profile"]["id"],
+        "medication_id": household["medication"]["id"],
+        "schedule_rule": {"kind": "fixed", "local_times": ["08:00", "20:00"]},
+        "dose_quantity": "1",
+        "dose_unit": "tablet",
+        "home_timezone": "Asia/Kolkata",
+        "start_at": start.isoformat(),
+    }
+
+
+def test_regimen_create_rejects_an_allowed_actions_policy_without_taken(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A policy that can never confirm the dose was taken makes the regimen
+    impossible to resolve normally, so it is rejected at creation rather than
+    silently accepted and only discovered the first time a caregiver tries to
+    log the dose."""
+
+    start = datetime.now(UTC) - timedelta(days=1)
+    payload = _fixed_regimen_payload(household, start)
+    payload["allowed_actions"] = ["skipped", "missed"]
+
+    response = client.post("/api/v1/regimens", headers=household["headers"], json=payload)
+
+    assert response.status_code == 422, response.text
+    assert "allowed_actions must include 'taken'" in response.text
+
+
+def test_regimen_create_echoes_a_restricted_allowed_actions_policy(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    start = datetime.now(UTC) - timedelta(days=1)
+    payload = _fixed_regimen_payload(household, start)
+    payload["allowed_actions"] = ["taken", "skipped"]
+
+    response = client.post("/api/v1/regimens", headers=household["headers"], json=payload)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["allowed_actions"] == ["taken", "skipped"]
+
+
+def test_regimen_create_without_allowed_actions_permits_every_action(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    start = datetime.now(UTC) - timedelta(days=1)
+    payload = _fixed_regimen_payload(household, start)
+
+    response = client.post("/api/v1/regimens", headers=household["headers"], json=payload)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["allowed_actions"] is None
+
+
+def test_dose_log_rejects_an_action_outside_the_regimens_allowed_actions(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    start = datetime.now(UTC) - timedelta(days=1)
+    payload = _fixed_regimen_payload(household, start)
+    payload["allowed_actions"] = ["taken", "skipped"]
+    regimen = client.post("/api/v1/regimens", headers=household["headers"], json=payload)
+    assert regimen.status_code == 201, regimen.text
+
+    schedule = client.get("/api/v1/schedule/today", headers=household["headers"]).json()
+    target = next(item for item in schedule if item["regimen_id"] == regimen.json()["id"])
+
+    rejected = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "expected_revision": 0,
+            "action": "vomited",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert "is not permitted for this regimen" in rejected.text
+
+    permitted = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "expected_revision": 0,
+            "action": "skipped",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert permitted.status_code == 201, permitted.text
