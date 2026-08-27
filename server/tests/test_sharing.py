@@ -56,6 +56,32 @@ def test_expiring_share_returns_a_precomputed_selective_projection_and_can_be_re
         assert session.get(ShareTokenDirectory, grant.token_hash) is None
 
 
+def test_public_json_share_has_no_store_cache_headers(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """The unauthenticated JSON projection can contain medications, dose
+    history, inventory, and document metadata, so it must not be cached by
+    a browser or intermediary past the grant's revocation/expiry -- the
+    same requirement already enforced on the print view."""
+
+    del fixed_regimen
+    created = client.post(
+        "/api/v1/shares",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "categories": ["medications", "schedule"],
+        },
+    ).json()
+    response = client.get(created["relative_url"])
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["X-Frame-Options"] == "DENY"
+
+
 def test_public_print_view_escapes_content_and_has_no_inline_script(
     client: TestClient,
     household: dict,

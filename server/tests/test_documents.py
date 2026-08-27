@@ -179,6 +179,7 @@ def _reviewed_prescription_draft(
     monkeypatch,
     *,
     schedule: dict,
+    subject: str = "Amma",
 ) -> dict:
     monkeypatch.setenv("DOSEHEARTH_DOCUMENT_DIR", str(tmp_path / "documents"))
     document = _upload(
@@ -188,7 +189,7 @@ def _reviewed_prescription_draft(
         b"Reviewed prescription source",
     )
     required = {
-        "subject": "Amma",
+        "subject": subject,
         "medication_exact_wording": household["medication"]["exact_wording"],
         "dose_quantity": "1",
         "dose_unit": "tablet",
@@ -325,6 +326,47 @@ def test_activation_rejects_an_extra_unapproved_dose_variant(
     )
     assert extra_variant.status_code == 409, extra_variant.text
     assert "dose variant" in extra_variant.json()["detail"]
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
+
+
+def test_activation_rejects_a_reviewed_subject_that_does_not_match_the_profile(
+    client: TestClient,
+    household: dict,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """The document's profile_id is only where it was uploaded, set before
+    any review happens. Approving a prescription whose reviewed "subject"
+    field names someone else must not let activation proceed as if the
+    human review had actually confirmed the person -- that is the whole
+    point of the mandatory subject field."""
+
+    draft = _reviewed_prescription_draft(
+        client,
+        household,
+        tmp_path,
+        monkeypatch,
+        schedule={"kind": "fixed", "local_times": ["08:00"]},
+        subject="Someone Else",
+    )
+
+    activation = client.post(
+        f"/api/v1/prescriptions/{draft['id']}/activate",
+        headers=household["headers"],
+        json={
+            "regimen": {
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+                "home_timezone": "Asia/Kolkata",
+                "dose_quantity": "1",
+                "dose_unit": "tablet",
+                "start_at": datetime.now(UTC).isoformat(),
+            }
+        },
+    )
+    assert activation.status_code == 409, activation.text
+    assert "subject" in activation.json()["detail"]
     assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
 
 

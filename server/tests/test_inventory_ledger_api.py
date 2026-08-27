@@ -7,6 +7,39 @@ from sqlalchemy import select
 from dosehearth import db
 from dosehearth.models import InventoryTransaction
 
+STRONG = "a-sufficiently-long-password"
+OWN = "another-sufficiently-long-one"
+
+
+def _invite(client: TestClient, manager: dict[str, str], name: str, role: str) -> dict:
+    response = client.post(
+        "/api/v1/members",
+        headers=manager,
+        json={
+            "login_name": name,
+            "display_name": name.title(),
+            "role": role,
+            "initial_password": STRONG,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _activate(client: TestClient, name: str) -> dict[str, str]:
+    login = client.post("/api/v1/auth/login", json={"login_name": name, "password": STRONG})
+    assert login.status_code == 200, login.text
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    changed = client.post(
+        "/api/v1/auth/password",
+        headers=headers,
+        json={"current_password": STRONG, "new_password": OWN},
+    )
+    assert changed.status_code == 204, changed.text
+    login = client.post("/api/v1/auth/login", json={"login_name": name, "password": OWN})
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
 
 def test_manual_adjustment_is_visible_in_auditable_ledger(
     client: TestClient, household: dict
@@ -75,3 +108,81 @@ def test_opening_stock_records_actor_snapshots_and_note(
     assert Decimal(row["quantity_after"]) == Decimal("12")
     assert row["actor_display_name"] == "Manager"
     assert row["note"] == "New pharmacy purchase"
+
+
+def test_caregiver_granted_manage_inventory_can_create_and_adjust_lots(
+    client: TestClient,
+    manager: dict[str, str],
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """A manager can delegate `manage_inventory` to a caregiver via a
+    profile grant; the endpoint's role gate must not reject the caregiver
+    before that grant is even consulted. A regimen (`fixed_regimen`) is
+    required for the medication to fall within a caregiver's accessible
+    scope at all -- medication access derives from the profile's existing
+    regimens, independent of this fix."""
+
+    account = _invite(client, manager, "care", "caregiver")
+    granted = client.post(
+        f"/api/v1/members/{account['account_id']}/profile-grants",
+        headers=manager,
+        json={
+            "profile_id": household["profile"]["id"],
+            "actions": ["view_inventory", "manage_inventory"],
+            "record_categories": ["inventory"],
+        },
+    )
+    assert granted.status_code == 200, granted.text
+    caregiver = _activate(client, "care")
+
+    created = client.post(
+        "/api/v1/inventory/lots",
+        headers=caregiver,
+        json={
+            "medication_id": household["medication"]["id"],
+            "quantity": "5",
+            "canonical_unit": "tablet",
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    adjusted = client.post(
+        f"/api/v1/inventory/lots/{created.json()['id']}/adjust",
+        headers=caregiver,
+        json={"quantity_delta": "-1", "transaction_type": "correction"},
+    )
+    assert adjusted.status_code == 200, adjusted.text
+    assert adjusted.json()["quantity"] == "4"
+
+
+def test_guest_cannot_manage_inventory_even_if_explicitly_granted(
+    client: TestClient, manager: dict[str, str], household: dict
+) -> None:
+    """Guests stay read-only structurally, the same way `POST /doses`
+    keeps them out via `RequireCaregiver` -- not merely because the
+    default grant omits `manage_inventory`, so this grants it explicitly."""
+
+    account = _invite(client, manager, "guest", "guest")
+    granted = client.post(
+        f"/api/v1/members/{account['account_id']}/profile-grants",
+        headers=manager,
+        json={
+            "profile_id": household["profile"]["id"],
+            "actions": ["view_inventory", "manage_inventory"],
+            "record_categories": ["inventory"],
+        },
+    )
+    assert granted.status_code == 200, granted.text
+    guest = _activate(client, "guest")
+
+    created = client.post(
+        "/api/v1/inventory/lots",
+        headers=guest,
+        json={
+            "medication_id": household["medication"]["id"],
+            "quantity": "5",
+            "canonical_unit": "tablet",
+        },
+    )
+    assert created.status_code == 403

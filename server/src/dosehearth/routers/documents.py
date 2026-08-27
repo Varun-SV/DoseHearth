@@ -42,6 +42,7 @@ from dosehearth.models import (
     Medication,
     OcrRun,
     PrescriptionVersion,
+    Profile,
 )
 from dosehearth.routers.regimens import create_regimen_record
 from dosehearth.schemas import RegimenCreate, RegimenResponse, ScheduleRule
@@ -786,6 +787,28 @@ def activate_prescription(
     if payload.regimen.profile_id != version.profile_id:
         raise HTTPException(
             status_code=422, detail="regimen profile does not match the prescription"
+        )
+    # `version.profile_id` is only the profile the document was uploaded
+    # against -- set at upload time and never itself reviewed. The
+    # mandatory "subject" reviewed field is free text a human confirmed or
+    # corrected from the source document, so it is the actual review
+    # boundary against a wrong upload-time profile pick: without this
+    # check, activation only ever proves the request targets whatever
+    # profile the document happened to be attached to, not that the
+    # document is actually about that person.
+    subject_profile = session.get(Profile, version.profile_id)
+    assert subject_profile is not None
+    reviewed_subject = version.reviewed_fields.get("subject")
+    if (
+        not isinstance(reviewed_subject, str)
+        or reviewed_subject.strip().casefold() != subject_profile.display_name.strip().casefold()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "reviewed prescription subject does not match the profile being activated; "
+                "correct the reviewed subject or the document's profile before activating"
+            ),
         )
     medication = session.scalar(
         select(Medication).where(

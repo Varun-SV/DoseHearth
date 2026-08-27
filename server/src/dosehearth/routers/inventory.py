@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from dosehearth.access import accessible_medication_ids, require_medication_access
-from dosehearth.auth import CurrentPrincipal, RequireMember
+from dosehearth.auth import CurrentPrincipal, RequireCaregiver
 from dosehearth.db import get_db
 from dosehearth.models import Account, InventoryTransaction, StockLot
 from dosehearth.schemas import (
@@ -100,7 +100,7 @@ def list_lots(
 @router.post("/lots", response_model=StockLotResponse, status_code=status.HTTP_201_CREATED)
 def create_lot(
     payload: StockLotCreate,
-    principal: RequireMember,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
     medication = require_medication_access(
@@ -168,7 +168,7 @@ def create_lot(
 def adjust_lot(
     lot_id: UUID,
     payload: StockAdjustment,
-    principal: RequireMember,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
     lot = session.scalar(

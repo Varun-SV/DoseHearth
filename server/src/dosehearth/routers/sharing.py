@@ -10,6 +10,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -353,9 +354,21 @@ def _public_projection(token: str, session: Session) -> dict[str, Any]:
     return grant.projection
 
 
+# This projection can contain medications, dose history, inventory, and
+# document metadata for an unauthenticated token holder. Both the JSON and
+# print views share these headers so neither a browser nor an intermediary
+# retains the response after the grant is revoked or expires.
+_SHARE_RESPONSE_HEADERS = {
+    "Cache-Control": "private, no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+}
+
+
 @router.get("/public/shares/{token}")
-def view_public_share(token: str, session: Session = Depends(get_db)) -> dict[str, Any]:
-    return _public_projection(token, session)
+def view_public_share(token: str, session: Session = Depends(get_db)) -> Response:
+    projection = _public_projection(token, session)
+    return JSONResponse(content=projection, headers=_SHARE_RESPONSE_HEADERS)
 
 
 @router.get("/public/shares/{token}/print")
@@ -389,14 +402,11 @@ small{{color:#555}}
 <h2>Medications</h2><ul>{rows}</ul><h2>Current instructions</h2><ul>{regimen_rows}</ul>
 <p><small>Use your browser's print command to print or save this summary.</small></p>
 </body></html>"""
-    content_security_policy = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
     return Response(
         page,
         media_type="text/html",
         headers={
-            "Cache-Control": "private, no-store",
-            "Content-Security-Policy": content_security_policy,
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
+            **_SHARE_RESPONSE_HEADERS,
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         },
     )
