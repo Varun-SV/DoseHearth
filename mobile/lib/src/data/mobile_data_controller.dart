@@ -661,7 +661,12 @@ class MobileDataController extends ChangeNotifier {
           scheduledAt: conflict.event.scheduledAt,
           expectedRevision: currentRevision,
           resolution: conflict.event.resolution,
-          occurredAt: DateTime.now().toUtc(),
+          // Carry forward the administration time the user actually
+          // recorded, not the moment they resolve the sync conflict: a
+          // dose taken at 08:00 and reconciled at 20:00 must not become a
+          // 20:00 administration, which would corrupt dose history and
+          // could change PRN rolling-window/minimum-interval checks.
+          occurredAt: conflict.event.occurredAt,
           reason: conflict.event.reason,
         );
         await outbox.append(replacement);
@@ -1103,17 +1108,22 @@ class MobileDataController extends ChangeNotifier {
       for (final MobileScheduledDose item in snapshot.today) {
         if (!item.pending ||
             !item.reminderPolicy.enabled ||
-            !item.scheduledAt.isAfter(earliest) ||
             _queuedOccurrenceIds.contains(item.occurrenceId)) {
           continue;
         }
         final _LocalReminderProjection projection =
             _projectLocalReminder(item);
-        if (projection.nextAlertAt == null) continue;
+        final DateTime? nextAlertAt = projection.nextAlertAt;
+        // Judge retention by the projected next alert, not the nominal
+        // scheduledAt: an active snooze or re-alert can push the next
+        // alert well past a dose that was originally scheduled more than
+        // 12 hours ago, and dropping it here would silently cancel a
+        // still-due native reminder.
+        if (nextAlertAt == null || !nextAlertAt.isAfter(earliest)) continue;
         pending.add(
           ReminderOccurrence(
             occurrenceId: item.occurrenceId,
-            scheduledAt: projection.nextAlertAt!,
+            scheduledAt: nextAlertAt,
             title: '${item.profileName} · ${item.medicationWording}',
             allowedDoseActions: const <DoseResolution>{
               DoseResolution.taken,
