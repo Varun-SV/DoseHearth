@@ -16,6 +16,7 @@ from dosehearth.backup import (
     MAGIC,
     BackupArtifact,
     BackupError,
+    create_verified_backup,
     opened_backup,
     restore_sqlite_backup,
     verify_backup,
@@ -395,6 +396,37 @@ def test_pre_upgrade_backup_is_not_skipped_for_a_populated_unversioned_database(
     api._verified_pre_upgrade_backup()
 
     assert captured["engine"] is runtime_engine
+
+
+def test_create_verified_backup_succeeds_for_a_legacy_pre_alembic_database(
+    tmp_path: Path,
+) -> None:
+    """_verify_sqlite's restore check used to assume every restored database
+    has an alembic_version table. A legacy pre-Alembic database genuinely
+    has none, so verifying a real backup of exactly that database (not a
+    mocked create_verified_backup, as the pre_upgrade_backup tests above
+    use) must succeed rather than raise on the missing table."""
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'legacy.sqlite3'}"
+    command.upgrade(
+        migrate_module.alembic_config(url), migrate_module.LEGACY_BASELINE_REVISION
+    )
+    engine = create_engine(url, future=True)
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE alembic_version"))
+        connection.execute(
+            text(
+                "INSERT INTO households "
+                "(id, name, default_locale, default_timezone, push_relay_enabled, created_at) "
+                "VALUES (:id, 'Existing household', 'en', 'UTC', 0, :created_at)"
+            ),
+            {"id": str(UUID(int=1)), "created_at": datetime.now(UTC).isoformat()},
+        )
+
+    artifact = create_verified_backup(engine, tmp_path / "legacy.dhbackup", PASSPHRASE)
+
+    assert artifact.schema_revision is None
+    assert artifact.restore_verified_at is not None
 
 
 def test_pre_upgrade_backup_is_skipped_for_a_genuinely_empty_database(

@@ -30,6 +30,20 @@ export type Session = {
   display_name: string;
   password_reset_required: boolean;
   browser_session: boolean;
+  profile_scope: ProfileScope;
+};
+
+export type ProfileCapability = {
+  profile_id: string;
+  actions: string[];
+  record_categories: string[];
+  expires_at: string | null;
+};
+
+export type ProfileScope = {
+  mode: "household" | "self" | "delegated" | "none";
+  profile_ids: string[];
+  capabilities: ProfileCapability[];
 };
 
 export type Principal = {
@@ -40,6 +54,7 @@ export type Principal = {
   household_slug: string;
   role: string;
   password_reset_required: boolean;
+  profile_scope: ProfileScope;
 };
 
 export type Member = {

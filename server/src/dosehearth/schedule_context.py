@@ -15,7 +15,7 @@ from uuid import UUID
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from dosehearth.models import Regimen
+from dosehearth.models import Regimen, TravelContext
 from dosehearth.services import (
     ScheduledDose,
     _events_by_occurrence,
@@ -139,9 +139,12 @@ def build_schedule_omitting_unresolved_travel_local(
     """Project schedules that do not require missing travel context.
 
     This is used only by read-only surfaces that explicitly opt into a partial
-    Today projection. Fixed ``travel_local`` regimens are omitted because their
-    current wall-clock zone is unknown; home and elapsed schedules remain
-    visible, including schedules belonging to the same profile.
+    Today projection. A ``travel_local`` regimen is omitted only when its
+    profile has no verified travel context covering this window at all --
+    its current wall-clock zone is then genuinely unknown. A profile with a
+    persisted, applicable ``TravelContext`` is resolved the normal way, the
+    same as every other schedule surface; home and elapsed schedules remain
+    visible either way, including schedules belonging to the same profile.
     """
 
     statement = select(Regimen).where(
@@ -157,10 +160,34 @@ def build_schedule_omitting_unresolved_travel_local(
             return []
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
 
+    candidates = list(session.scalars(statement))
+    travel_local_profile_ids = {
+        regimen.profile_id
+        for regimen in candidates
+        if regimen.timezone_behavior == "travel_local"
+    }
+    resolved_profile_ids: set[UUID] = set()
+    if travel_local_profile_ids:
+        resolved_profile_ids = set(
+            session.scalars(
+                select(TravelContext.profile_id)
+                .where(
+                    TravelContext.household_id == household_id,
+                    TravelContext.profile_id.in_(travel_local_profile_ids),
+                    TravelContext.effective_from < window_end,
+                    or_(
+                        TravelContext.effective_until.is_(None),
+                        TravelContext.effective_until > window_start,
+                    ),
+                )
+                .distinct()
+            )
+        )
     regimens = [
         regimen
-        for regimen in session.scalars(statement)
+        for regimen in candidates
         if regimen.timezone_behavior != "travel_local"
+        or regimen.profile_id in resolved_profile_ids
     ]
     return _project_regimens(
         session,

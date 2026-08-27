@@ -1,6 +1,18 @@
-import type { DoseStatus, ScheduledDose } from "./api";
+import type { DoseStatus, ProfileScope, ScheduledDose } from "./api";
 
 export type InventoryState = "healthy" | "low" | "critical" | "unknown";
+
+/**
+ * Whether the account's profile scope grants `action` on at least one
+ * profile. A caregiver or guest can be granted per-profile capabilities
+ * (view_documents, upload_documents, view_records, ...) that the server
+ * already authorizes independently of household role; the web client must
+ * check for those grants rather than relying on role alone, or a correctly
+ * granted user is left unable to reach the feature through the UI.
+ */
+export function hasGrantedAction(profileScope: ProfileScope | null, action: string): boolean {
+  return profileScope?.capabilities.some((capability) => capability.actions.includes(action)) ?? false;
+}
 
 export function inventoryState(daysRemaining: number | null): InventoryState {
   if (daysRemaining === null || !Number.isFinite(daysRemaining)) return "unknown";

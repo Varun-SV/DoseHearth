@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { ScheduledDose } from "./api";
+import type { ProfileScope, ScheduledDose } from "./api";
 import {
   countResolvedToday,
   doseStatusLabel,
   formatDaysRemaining,
+  hasGrantedAction,
   initialsOf,
   inventoryState,
   isResolved,
@@ -159,5 +160,35 @@ describe("zonedDateTimeToIso", () => {
   it("rejects a nonexistent local time at a DST jump", () => {
     expect(() => zonedDateTimeToIso("2026-03-08T02:30", "America/New_York"))
       .toThrow(/does not exist/);
+  });
+});
+
+describe("hasGrantedAction", () => {
+  function scope(actions: string[]): ProfileScope {
+    return {
+      mode: "delegated",
+      profile_ids: ["profile-1"],
+      capabilities: [
+        { profile_id: "profile-1", actions, record_categories: [], expires_at: null },
+      ],
+    };
+  }
+
+  it("is true once the action is granted on at least one profile", () => {
+    expect(hasGrantedAction(scope(["view_documents", "view_schedule"]), "view_documents")).toBe(true);
+  });
+
+  it("is false when the account has no grant for that action", () => {
+    expect(hasGrantedAction(scope(["view_schedule"]), "view_documents")).toBe(false);
+  });
+
+  it("is false for a manager with household-wide scope and no explicit grants", () => {
+    expect(
+      hasGrantedAction({ mode: "household", profile_ids: [], capabilities: [] }, "view_documents"),
+    ).toBe(false);
+  });
+
+  it("is false before the profile scope has loaded", () => {
+    expect(hasGrantedAction(null, "view_documents")).toBe(false);
   });
 });

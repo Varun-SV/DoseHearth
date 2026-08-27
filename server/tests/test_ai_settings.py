@@ -195,6 +195,28 @@ def test_invalid_provider_urls_fail_cleanly(client: TestClient, manager: dict[st
         assert "Traceback" not in response.text
 
 
+def test_multi_household_deployment_refuses_a_tenant_managed_ai_endpoint(
+    client: TestClient, manager: dict[str, str], monkeypatch
+) -> None:
+    """A tenant's manager only controls their own AI provider setting, not
+    the shared server's network. Accepting any loopback/private address for
+    it in a multi-household deployment would let one tenant's document
+    extraction requests reach another tenant's internal services, so the
+    endpoint must be refused outright in that mode -- even one that would be
+    perfectly safe on a single-household installation."""
+
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    response = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={"base_url": "http://127.0.0.1:11434/v1"},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "multi-household" in response.json()["detail"]
+
+
 def test_member_cannot_read_or_change_ai_settings(
     client: TestClient, manager: dict[str, str]
 ) -> None:

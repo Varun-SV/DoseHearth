@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ProgrammingError
 
 from dosehearth import __version__
 from dosehearth.document_store import (
@@ -507,8 +508,16 @@ def _verify_sqlite(
             raise BackupError(
                 "restore_integrity", "restored SQLite database failed integrity_check"
             )
-        row = database.execute("SELECT version_num FROM alembic_version").fetchone()
-        revision = row[0] if row else None
+        try:
+            row = database.execute("SELECT version_num FROM alembic_version").fetchone()
+            revision = row[0] if row else None
+        except sqlite3.OperationalError:
+            # A legacy pre-Alembic database has no alembic_version table at
+            # all. current_revision() already treats that as revision None
+            # via Alembic's own MigrationContext, so verifying a backup of
+            # exactly that database must agree rather than raising and
+            # aborting a legitimate backup of it.
+            revision = None
         if revision != expected_revision:
             raise BackupError(
                 "schema_mismatch", "restored database revision does not match manifest"
@@ -588,9 +597,17 @@ def _verify_postgres(
         disposable = create_engine(restore_url, pool_pre_ping=True)
         try:
             with disposable.connect() as connection:
-                revision = connection.execute(
-                    text("SELECT version_num FROM alembic_version")
-                ).scalar()
+                try:
+                    revision = connection.execute(
+                        text("SELECT version_num FROM alembic_version")
+                    ).scalar()
+                except ProgrammingError:
+                    # Same reasoning as the SQLite path: a legacy
+                    # pre-Alembic database has no alembic_version relation
+                    # at all, and current_revision() already treats that as
+                    # revision None.
+                    connection.rollback()
+                    revision = None
                 if revision != expected_revision:
                     raise BackupError(
                         "schema_mismatch", "restored database revision does not match manifest"

@@ -8,6 +8,7 @@ import {
   type CaregiverAlert,
   type DoseInventoryAttention,
   type Medication,
+  type ProfileScope,
   type Profile,
   type RoutineAnchor,
   type ScheduledDose,
@@ -20,6 +21,7 @@ import {
   formatDay,
   formatDaysRemaining,
   formatTime,
+  hasGrantedAction,
   initialsOf,
   inventoryState,
   isResolved,
@@ -113,6 +115,7 @@ export function App() {
   const [boot, setBoot] = useState<Boot>("checking");
   const [session, setSession] = useState<Session | null>(null);
   const [role, setRole] = useState<string>("guest");
+  const [profileScope, setProfileScope] = useState<ProfileScope | null>(null);
   const [data, setData] = useState<HouseholdData>(EMPTY);
   const [selectedProfile, setSelectedProfile] = useState<string>("everyone");
   const [dialog, setDialog] = useState<DialogName>(null);
@@ -184,6 +187,7 @@ export function App() {
         if (cancelled) return;
         setRole(me.role);
         setAccountId(me.account_id);
+        setProfileScope(me.profile_scope);
         if (me.password_reset_required) {
           setBoot("must-change-password");
           return;
@@ -212,6 +216,7 @@ export function App() {
     setSession(next);
     setRole(next.role);
     setAccountId(next.account_id);
+    setProfileScope(next.profile_scope);
     // A fresh sign-in always starts at the dashboard. Without this, a nav
     // selection left over from a previous account on this device (the app
     // never fully unmounts across sign-out/sign-in) could drop the newly
@@ -231,6 +236,7 @@ export function App() {
     const me = await api.me();
     setRole(me.role);
     setAccountId(me.account_id);
+    setProfileScope(me.profile_scope);
     setView("overview");
     await load();
     setBoot("ready");
@@ -352,6 +358,14 @@ export function App() {
   }
 
   const canManage = role === "manager";
+  // A caregiver or guest can be granted these actions on specific profiles
+  // (see ProfileAccessAdmin); the server already authorizes each request by
+  // capability, so the Records workspace must not stay behind the coarser
+  // manager-only gate below it once granted.
+  const canViewDocuments = canManage || hasGrantedAction(profileScope, "view_documents");
+  const canUploadDocuments = canManage || hasGrantedAction(profileScope, "upload_documents");
+  const canViewRecordExports = canManage || hasGrantedAction(profileScope, "view_records");
+  const canAccessRecords = canViewDocuments || canUploadDocuments || canViewRecordExports;
   const displayName = session?.display_name ?? "You";
 
   return (
@@ -395,7 +409,7 @@ export function App() {
             active={view === "inventory"}
             onClick={() => setView("inventory")}
           />
-          {canManage && (
+          {canAccessRecords && (
             <NavItem
               icon="▤"
               label="Records & sharing"
@@ -471,11 +485,15 @@ export function App() {
             canManage={role === "manager" || role === "member"}
             onChanged={load}
           />
-        ) : view === "records" && canManage ? (
+        ) : view === "records" && canAccessRecords ? (
           <Records
             profiles={data.profiles}
             medications={data.medications}
             anchors={data.anchors}
+            canManage={canManage}
+            canViewDocuments={canViewDocuments}
+            canUploadDocuments={canUploadDocuments}
+            canViewRecordExports={canViewRecordExports}
             onChanged={load}
           />
         ) : view === "settings" && canManage ? (

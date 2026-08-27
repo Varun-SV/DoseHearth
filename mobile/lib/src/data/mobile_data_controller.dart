@@ -131,6 +131,7 @@ class MobileDataController extends ChangeNotifier {
   bool _pushRegistered = false;
   StreamSubscription<void>? _pushWakeSubscription;
   StreamSubscription<String>? _pushTokenSubscription;
+  Timer? _capabilityExpiryTimer;
 
   bool get loading => _loading;
   bool get syncing => _syncing;
@@ -165,6 +166,7 @@ class MobileDataController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _capabilityExpiryTimer?.cancel();
     unawaited(_pushWakeSubscription?.cancel());
     unawaited(_pushTokenSubscription?.cancel());
     unawaited(_pushTokenGateway?.dispose());
@@ -233,7 +235,55 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
+  /// A delegated caregiver/guest's cached data is only as trustworthy as
+  /// their narrowest still-active grant. Their session token can outlive an
+  /// individual profile capability by design (grants are revocable
+  /// independent of sign-out), so a device left offline past that grant's
+  /// own `expiresAt` must stop treating the cached schedule, dose history,
+  /// and inventory it already downloaded as still authorized -- the same
+  /// fail-closed transition a rejected session already gets.
+  DateTime? _earliestCapabilityExpiry() {
+    if (session.profileScope.householdWide) return null;
+    DateTime? earliest;
+    for (final ProfileCapability capability in session.profileScope.capabilities) {
+      final DateTime? expiresAt = capability.expiresAt;
+      if (expiresAt == null) continue;
+      if (earliest == null || expiresAt.isBefore(earliest)) {
+        earliest = expiresAt;
+      }
+    }
+    return earliest;
+  }
+
+  /// Only schedules for a deadline still ahead. A deadline already in the
+  /// past is handled by [initialize] itself, which must await the
+  /// rejection (clearing the cache) before it goes on to read that same
+  /// cache back -- a Timer fired here with `unawaited` would race that read
+  /// and could lose, leaving the stale snapshot loaded anyway.
+  void _scheduleCapabilityExpiryTransition() {
+    _capabilityExpiryTimer?.cancel();
+    final DateTime? earliest = _earliestCapabilityExpiry();
+    if (earliest == null) return;
+    final Duration remaining = earliest.difference(DateTime.now().toUtc());
+    if (remaining.isNegative) return;
+    _capabilityExpiryTimer = Timer(remaining, () {
+      unawaited(_handleAuthorizationRejection());
+    });
+  }
+
   Future<void> initialize({Future<void> Function()? onCacheReady}) async {
+    final DateTime? earliestCapabilityExpiry = _earliestCapabilityExpiry();
+    if (earliestCapabilityExpiry != null &&
+        !earliestCapabilityExpiry.isAfter(DateTime.now().toUtc())) {
+      // The device was offline (or simply closed) when a delegated grant's
+      // own deadline passed; a background Timer would never have fired for
+      // that case, so catch it here instead, before the cache this
+      // controller is about to read back could still hold what that grant
+      // used to authorize.
+      await _handleAuthorizationRejection();
+      return;
+    }
+    _scheduleCapabilityExpiryTransition();
     _listenForPushChanges();
     await _loadQueuedOutboxState();
     if (!_valid) return;

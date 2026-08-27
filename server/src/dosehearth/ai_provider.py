@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from dosehearth.tenancy import deployment_mode
 from dosehearth.url_validation import normalize_http_url
 
 MAX_MODELS = 2000
@@ -31,8 +32,22 @@ def normalize_base_url(value: str) -> str:
 
 
 def ensure_local_base_url(value: str) -> str:
-    """Require every resolved address to stay on the household-controlled network."""
+    """Require every resolved address to stay on the household-controlled network.
 
+    That guarantee only holds for a single-household installation, where the
+    household's own network and the server's network are the same thing. In
+    a multi-household deployment they are not: a tenant's manager controls
+    only their own AI provider configuration, not the server's shared
+    infrastructure, so accepting any loopback or private address here would
+    let one tenant's endpoint (and document extraction's requests to it)
+    reach other tenants' internal services. Tenant-managed AI endpoints are
+    therefore refused entirely in that mode.
+    """
+
+    if deployment_mode() == "multi_household":
+        raise ValueError(
+            "AI provider endpoints are not available in a multi-household deployment"
+        )
     normalized = normalize_base_url(value)
     hostname = urlsplit(normalized).hostname
     if not hostname:

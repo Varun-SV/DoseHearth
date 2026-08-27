@@ -92,6 +92,47 @@ def test_today_can_omit_only_unresolved_travel_local_occurrences(
     assert travel["id"] not in regimen_ids
 
 
+def test_today_keeps_a_travel_local_regimen_whose_context_is_verified_when_omitting(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """omit_unresolved_travel_local must only drop travel-local regimens
+    that are genuinely unresolved. A profile with a persisted, applicable
+    TravelContext should be projected the normal way, not filtered out
+    just because its regimen kind is travel_local."""
+
+    travel = _create_travel_local_regimen(client, household)
+    home = _create_home_regimen(client, household)
+    now = datetime.now(UTC)
+    context = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Europe/London",
+            "effective_from": (now - timedelta(days=1)).isoformat(),
+            "effective_until": (now + timedelta(days=2)).isoformat(),
+            "note": "Verified before travel",
+        },
+    )
+    assert context.status_code == 201, context.text
+
+    response = client.get(
+        "/api/v1/schedule/today",
+        headers=household["headers"],
+        params={"omit_unresolved_travel_local": "true"},
+    )
+
+    assert response.status_code == 200, response.text
+    scheduled = response.json()
+    regimen_ids = {item["regimen_id"] for item in scheduled}
+    assert home["id"] in regimen_ids
+    assert travel["id"] in regimen_ids
+    travel_items = [item for item in scheduled if item["regimen_id"] == travel["id"]]
+    assert travel_items
+    assert all(item["timezone"] == "Europe/London" for item in travel_items)
+
+
 def test_today_rejects_unscoped_travel_timezone(
     client: TestClient,
     household: dict[str, Any],

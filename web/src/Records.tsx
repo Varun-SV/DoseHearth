@@ -48,11 +48,19 @@ export function Records({
   profiles,
   medications,
   anchors,
+  canManage,
+  canViewDocuments,
+  canUploadDocuments,
+  canViewRecordExports,
   onChanged,
 }: {
   profiles: Profile[];
   medications: Medication[];
   anchors: RoutineAnchor[];
+  canManage: boolean;
+  canViewDocuments: boolean;
+  canUploadDocuments: boolean;
+  canViewRecordExports: boolean;
   onChanged: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<RecordsTab>("documents");
@@ -65,16 +73,33 @@ export function Records({
       </div>
       <div className="records-tabs" role="tablist" aria-label="Records workspace">
         <button type="button" className={tab === "documents" ? "active" : ""} onClick={() => setTab("documents")}>Documents & prescriptions</button>
-        <button type="button" className={tab === "sharing" ? "active" : ""} onClick={() => setTab("sharing")}>Emergency sharing</button>
+        {canManage && (
+          <button type="button" className={tab === "sharing" ? "active" : ""} onClick={() => setTab("sharing")}>Emergency sharing</button>
+        )}
         <button type="button" className={tab === "fhir" ? "active" : ""} onClick={() => setTab("fhir")}>FHIR R4/R5</button>
       </div>
       {tab === "documents" ? (
-        <DocumentsPanel profiles={profiles} medications={medications} anchors={anchors} onChanged={onChanged} />
-      ) : tab === "sharing" ? (
+        <DocumentsPanel
+          profiles={profiles}
+          medications={medications}
+          anchors={anchors}
+          canManage={canManage}
+          canView={canViewDocuments}
+          canUpload={canUploadDocuments}
+          onChanged={onChanged}
+        />
+      ) : tab === "sharing" && canManage ? (
         <SharingPanel profiles={profiles} />
-      ) : (
-        <FhirPanel profiles={profiles} medications={medications} anchors={anchors} onChanged={onChanged} />
-      )}
+      ) : tab === "fhir" ? (
+        <FhirPanel
+          profiles={profiles}
+          medications={medications}
+          anchors={anchors}
+          canManage={canManage}
+          canViewExports={canViewRecordExports}
+          onChanged={onChanged}
+        />
+      ) : null}
     </section>
   );
 }
@@ -83,11 +108,17 @@ function DocumentsPanel({
   profiles,
   medications,
   anchors,
+  canManage,
+  canView,
+  canUpload,
   onChanged,
 }: {
   profiles: Profile[];
   medications: Medication[];
   anchors: RoutineAnchor[];
+  canManage: boolean;
+  canView: boolean;
+  canUpload: boolean;
   onChanged: () => Promise<void>;
 }) {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
@@ -211,76 +242,88 @@ function DocumentsPanel({
       ) ?? null
     : null;
 
+  if (!canView && !canUpload && !canManage) {
+    return <p className="empty-state">You do not have access to documents for any profile.</p>;
+  }
+
   return (
     <div className="records-stack">
-      <section className="panel padded">
-        <div className="panel-heading"><div><p className="eyebrow">Immutable source</p><h2>Upload a document</h2><p className="section-copy">PDF, image, HEIC, or UTF-8 text is encrypted before it reaches disk. The source digest is bound to every review version.</p></div></div>
-        <form className="dialog-form records-upload" onSubmit={(event) => void upload(event)}>
-          <div className="field-row two-column">
-            <label>Profile<select name="profile_id" required>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label>
-            <label>Document type<select name="document_type" defaultValue="prescription"><option value="prescription">Prescription</option><option value="packaging_label">Packaging label</option><option value="discharge_instruction">Discharge instruction</option><option value="lab_report">Lab report</option><option value="general_record">General record</option><option value="other">Other</option></select></label>
-          </div>
-          <div className="field-row two-column">
-            <label>Locale (optional)<input name="locale" placeholder="en-IN" /></label>
-            <label>Original file<input name="document" type="file" accept="application/pdf,image/png,image/jpeg,image/tiff,image/heic,image/heif,text/plain" required /></label>
-          </div>
-          <div className="dialog-actions"><button className="primary-button" disabled={uploading}>{uploading ? "Encrypting and uploading…" : "Upload encrypted original"}</button></div>
-        </form>
-      </section>
+      {(canUpload || canManage) && (
+        <section className="panel padded">
+          <div className="panel-heading"><div><p className="eyebrow">Immutable source</p><h2>Upload a document</h2><p className="section-copy">PDF, image, HEIC, or UTF-8 text is encrypted before it reaches disk. The source digest is bound to every review version.</p></div></div>
+          <form className="dialog-form records-upload" onSubmit={(event) => void upload(event)}>
+            <div className="field-row two-column">
+              <label>Profile<select name="profile_id" required>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label>
+              <label>Document type<select name="document_type" defaultValue="prescription"><option value="prescription">Prescription</option><option value="packaging_label">Packaging label</option><option value="discharge_instruction">Discharge instruction</option><option value="lab_report">Lab report</option><option value="general_record">General record</option><option value="other">Other</option></select></label>
+            </div>
+            <div className="field-row two-column">
+              <label>Locale (optional)<input name="locale" placeholder="en-IN" /></label>
+              <label>Original file<input name="document" type="file" accept="application/pdf,image/png,image/jpeg,image/tiff,image/heic,image/heif,text/plain" required /></label>
+            </div>
+            <div className="dialog-actions"><button className="primary-button" disabled={uploading}>{uploading ? "Encrypting and uploading…" : "Upload encrypted original"}</button></div>
+          </form>
+        </section>
+      )}
 
       {error && <p className="form-error" role="alert">{error}</p>}
       {notice && <div className="notice" role="status"><span>{notice}</span><button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">✕</button></div>}
 
-      <section className="panel padded">
-        <div className="panel-heading"><div><p className="eyebrow">Human review queue</p><h2>Documents</h2></div></div>
-        {documents.length === 0 ? <p className="empty-state">No documents uploaded yet.</p> : (
-          <div className="document-layout">
-            <div className="document-list" role="list">
-              {documents.map((document) => (
-                <button key={document.id} type="button" className={selectedId === document.id ? "active" : ""} onClick={() => setSelectedId(document.id)}>
-                  <strong>{document.original_filename}</strong>
-                  <small>{profileName(profiles, document.profile_id)} · {document.document_type.replaceAll("_", " ")} · {document.status}</small>
-                </button>
-              ))}
-            </div>
-            {selected && (
-              <div className="document-review">
-                <div className="panel-heading">
-                  <div><strong>{selected.original_filename}</strong><small>{selected.media_type} · {(selected.size_bytes / 1024).toFixed(1)} KiB · SHA-256 {selected.sha256.slice(0, 12)}…</small></div>
-                  <span className="panel-actions">
-                    <a href={api.documentContentUrl(selected.id)} target="_blank" rel="noreferrer">Open original</a>
-                    <button type="button" disabled={working != null} onClick={() => void extract(selected)}>{working === selected.id ? "Working…" : "Run local OCR"}</button>
-                  </span>
-                </div>
-                <FieldReviewList document={selected} fields={fields} onChanged={setFields} onError={setError} />
-                {selected.document_type === "prescription" && (
-                  <div className="dialog-actions"><button className="primary-button" type="button" disabled={working != null} onClick={() => void createDraft(selected.id)}>Create prescription draft from reviewed fields</button></div>
-                )}
+      {(canView || canManage) && (
+        <section className="panel padded">
+          <div className="panel-heading"><div><p className="eyebrow">Human review queue</p><h2>Documents</h2></div></div>
+          {documents.length === 0 ? <p className="empty-state">No documents uploaded yet.</p> : (
+            <div className="document-layout">
+              <div className="document-list" role="list">
+                {documents.map((document) => (
+                  <button key={document.id} type="button" className={selectedId === document.id ? "active" : ""} onClick={() => setSelectedId(document.id)}>
+                    <strong>{document.original_filename}</strong>
+                    <small>{profileName(profiles, document.profile_id)} · {document.document_type.replaceAll("_", " ")} · {document.status}</small>
+                  </button>
+                ))}
               </div>
-            )}
-          </div>
-        )}
-      </section>
+              {selected && (
+                <div className="document-review">
+                  <div className="panel-heading">
+                    <div><strong>{selected.original_filename}</strong><small>{selected.media_type} · {(selected.size_bytes / 1024).toFixed(1)} KiB · SHA-256 {selected.sha256.slice(0, 12)}…</small></div>
+                    <span className="panel-actions">
+                      <a href={api.documentContentUrl(selected.id)} target="_blank" rel="noreferrer">Open original</a>
+                      {canManage && (
+                        <button type="button" disabled={working != null} onClick={() => void extract(selected)}>{working === selected.id ? "Working…" : "Run local OCR"}</button>
+                      )}
+                    </span>
+                  </div>
+                  <FieldReviewList document={selected} fields={fields} onChanged={setFields} onError={setError} canManage={canManage} canUpload={canUpload} />
+                  {canManage && selected.document_type === "prescription" && (
+                    <div className="dialog-actions"><button className="primary-button" type="button" disabled={working != null} onClick={() => void createDraft(selected.id)}>Create prescription draft from reviewed fields</button></div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
-      <section className="panel padded">
-        <div className="panel-heading"><div><p className="eyebrow">Versioned approval</p><h2>Prescription versions</h2><p className="section-copy">Approval freezes the reviewed source projection. Activation remains a separate step that requires a 30-day deterministic schedule preview.</p></div></div>
-        {prescriptions.length === 0 ? <p className="empty-state">No prescription version has been created.</p> : (
-          <div className="table-wrap"><table><thead><tr><th>Profile</th><th>Version</th><th>Reviewed prescription</th><th>Status</th><th /></tr></thead><tbody>
-            {prescriptions.map((item) => (
-              <tr key={item.id}>
-                <td>{profileName(profiles, item.profile_id)}</td>
-                <td>v{item.version_number}</td>
-                <td><strong>{String(item.reviewed_fields.medication_exact_wording ?? "—")}</strong><small>{String(item.reviewed_fields.dose_quantity ?? "—")} {String(item.reviewed_fields.dose_unit ?? "")}</small></td>
-                <td>{item.status}</td>
-                <td className="row-actions">
-                  {item.status === "draft" && <button type="button" disabled={working != null} onClick={() => void approve(item.id)}>Approve</button>}
-                  {item.status === "approved" && <button className="primary-button small" type="button" onClick={() => setActivation(item)}>Build & activate</button>}
-                </td>
-              </tr>
-            ))}
-          </tbody></table></div>
-        )}
-      </section>
+      {canManage && (
+        <section className="panel padded">
+          <div className="panel-heading"><div><p className="eyebrow">Versioned approval</p><h2>Prescription versions</h2><p className="section-copy">Approval freezes the reviewed source projection. Activation remains a separate step that requires a 30-day deterministic schedule preview.</p></div></div>
+          {prescriptions.length === 0 ? <p className="empty-state">No prescription version has been created.</p> : (
+            <div className="table-wrap"><table><thead><tr><th>Profile</th><th>Version</th><th>Reviewed prescription</th><th>Status</th><th /></tr></thead><tbody>
+              {prescriptions.map((item) => (
+                <tr key={item.id}>
+                  <td>{profileName(profiles, item.profile_id)}</td>
+                  <td>v{item.version_number}</td>
+                  <td><strong>{String(item.reviewed_fields.medication_exact_wording ?? "—")}</strong><small>{String(item.reviewed_fields.dose_quantity ?? "—")} {String(item.reviewed_fields.dose_unit ?? "")}</small></td>
+                  <td>{item.status}</td>
+                  <td className="row-actions">
+                    {item.status === "draft" && <button type="button" disabled={working != null} onClick={() => void approve(item.id)}>Approve</button>}
+                    {item.status === "approved" && <button className="primary-button small" type="button" onClick={() => setActivation(item)}>Build & activate</button>}
+                  </td>
+                </tr>
+              ))}
+            </tbody></table></div>
+          )}
+        </section>
+      )}
 
       {activation && matchingMedication && (
         <AddRegimenDialog
@@ -326,11 +369,15 @@ function FieldReviewList({
   fields,
   onChanged,
   onError,
+  canManage,
+  canUpload,
 }: {
   document: DocumentRecord;
   fields: ExtractedField[];
   onChanged: (fields: ExtractedField[]) => void;
   onError: (error: string | null) => void;
+  canManage: boolean;
+  canUpload: boolean;
 }) {
   const [addingKey, setAddingKey] = useState("");
   const [addingValue, setAddingValue] = useState("");
@@ -363,19 +410,21 @@ function FieldReviewList({
   return (
     <div className="field-review-list">
       {fields.map((field) => (
-        <FieldReviewRow key={field.id} documentId={document.id} field={field} disabled={busy != null} onBusy={setBusy} onChanged={reload} onError={onError} />
+        <FieldReviewRow key={field.id} documentId={document.id} field={field} disabled={busy != null} onBusy={setBusy} onChanged={reload} onError={onError} canManage={canManage} />
       ))}
-      <form className="manual-field" onSubmit={(event) => void add(event)}>
-        <label>Reviewed field
-          <select value={addingKey} onChange={(event) => setAddingKey(event.target.value)} required>
-            <option value="">Choose a field</option>
-            {REQUIRED_FIELDS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            <option value="instructions_as_written">Instructions exactly as written</option>
-          </select>
-        </label>
-        <label>Value<textarea value={addingValue} onChange={(event) => setAddingValue(event.target.value)} required /></label>
-        <button type="submit" disabled={busy != null}>{busy === "add" ? "Adding…" : "Add proposal"}</button>
-      </form>
+      {(canUpload || canManage) && (
+        <form className="manual-field" onSubmit={(event) => void add(event)}>
+          <label>Reviewed field
+            <select value={addingKey} onChange={(event) => setAddingKey(event.target.value)} required>
+              <option value="">Choose a field</option>
+              {REQUIRED_FIELDS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              <option value="instructions_as_written">Instructions exactly as written</option>
+            </select>
+          </label>
+          <label>Value<textarea value={addingValue} onChange={(event) => setAddingValue(event.target.value)} required /></label>
+          <button type="submit" disabled={busy != null}>{busy === "add" ? "Adding…" : "Add proposal"}</button>
+        </form>
+      )}
     </div>
   );
 }
@@ -387,6 +436,7 @@ function FieldReviewRow({
   onBusy,
   onChanged,
   onError,
+  canManage,
 }: {
   documentId: string;
   field: ExtractedField;
@@ -394,6 +444,7 @@ function FieldReviewRow({
   onBusy: (id: string | null) => void;
   onChanged: () => Promise<void>;
   onError: (error: string | null) => void;
+  canManage: boolean;
 }) {
   const [corrected, setCorrected] = useState(displayValue(field.reviewed_value ?? field.candidate));
   async function review(decision: "confirmed" | "corrected" | "rejected") {
@@ -419,11 +470,13 @@ function FieldReviewRow({
       <details><summary>Source and proposal</summary><pre>{field.raw_text}</pre></details>
       <label>Reviewed value<textarea value={corrected} onChange={(event) => setCorrected(event.target.value)} /></label>
       {field.warnings.map((warning) => <small className="field-warning" key={warning}>{warning}</small>)}
-      <div className="row-actions">
-        <button type="button" disabled={disabled} onClick={() => void review("confirmed")}>Confirm proposal</button>
-        <button type="button" disabled={disabled} onClick={() => void review("corrected")}>Save correction</button>
-        <button type="button" disabled={disabled} onClick={() => void review("rejected")}>Reject</button>
-      </div>
+      {canManage && (
+        <div className="row-actions">
+          <button type="button" disabled={disabled} onClick={() => void review("confirmed")}>Confirm proposal</button>
+          <button type="button" disabled={disabled} onClick={() => void review("corrected")}>Save correction</button>
+          <button type="button" disabled={disabled} onClick={() => void review("rejected")}>Reject</button>
+        </div>
+      )}
     </article>
   );
 }
@@ -501,11 +554,15 @@ function FhirPanel({
   profiles,
   medications,
   anchors,
+  canManage,
+  canViewExports,
   onChanged,
 }: {
   profiles: Profile[];
   medications: Medication[];
   anchors: RoutineAnchor[];
+  canManage: boolean;
+  canViewExports: boolean;
   onChanged: () => Promise<void>;
 }) {
   const [imports, setImports] = useState<FhirImport[]>([]);
@@ -513,7 +570,14 @@ function FhirPanel({
   const [busy, setBusy] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState<FhirImport | null>(null);
   const [activation, setActivation] = useState<FhirImport | null>(null);
-  const load = useCallback(() => api.fhirImports().then(setImports), []);
+  // The import queue -- listing, reviewing, activating, rejecting -- is a
+  // manager-only workflow at the server regardless of upload_documents
+  // grants (list_fhir_imports has no capability fallback), so it is never
+  // fetched for anyone else.
+  const load = useCallback(
+    () => (canManage ? api.fhirImports().then(setImports) : Promise.resolve()),
+    [canManage],
+  );
   useEffect(() => { void load().catch((caught) => setError(messageOf(caught))); }, [load]);
 
   async function importBundle(event: FormEvent<HTMLFormElement>) {
@@ -552,22 +616,32 @@ function FhirPanel({
     ? medications.find((medication) => medication.exact_wording.trim() === String(reviewed.medication_exact_wording ?? "").trim()) ?? null
     : null;
 
+  if (!canViewExports && !canManage) {
+    return <p className="empty-state">You do not have access to FHIR records for any profile.</p>;
+  }
+
   return (
     <div className="records-stack">
-      <section className="panel padded">
-        <div className="panel-heading"><div><p className="eyebrow">Versioned exchange</p><h2>FHIR R4 / R5 export</h2><p className="section-copy">Exports Patient, Medication, MedicationRequest, and current MedicationAdministration resources. DoseHearth schedule semantics remain in a declared extension.</p></div></div>
-        <div className="fhir-export-grid">{profiles.map((profile) => <article key={profile.id}><strong>{profile.display_name}</strong><span className="row-actions"><a href={api.fhirExportUrl("R4", profile.id)} target="_blank" rel="noreferrer">Export R4</a><a href={api.fhirExportUrl("R5", profile.id)} target="_blank" rel="noreferrer">Export R5</a></span></article>)}</div>
-      </section>
-      <section className="panel padded">
-        <div className="panel-heading"><div><p className="eyebrow">Review-only import</p><h2>Import a Bundle</h2><p className="section-copy">Imported timing never becomes active. Select one medication request, correct its fields, then build a DoseHearth schedule explicitly.</p></div></div>
-        <form className="dialog-form" onSubmit={(event) => void importBundle(event)}>
-          <div className="field-row two-column"><label>FHIR version<select name="version" defaultValue="R4"><option>R4</option><option>R5</option></select></label><label>Target profile<select name="profile_id">{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label></div>
-          <label>FHIR JSON Bundle<textarea name="bundle" rows={12} spellCheck={false} required /></label>
-          <div className="dialog-actions"><button className="primary-button" disabled={busy != null}>{busy === "import" ? "Validating…" : "Import as review draft"}</button></div>
-        </form>
-        {error && <p className="form-error" role="alert">{error}</p>}
-      </section>
-      <section className="panel padded"><div className="panel-heading"><div><h2>FHIR import queue</h2></div></div>{imports.length === 0 ? <p className="empty-state">No FHIR imports.</p> : <div className="table-wrap"><table><thead><tr><th>Profile</th><th>Adapter</th><th>Candidates</th><th>Status</th><th /></tr></thead><tbody>{imports.map((item) => <tr key={item.id}><td>{profileName(profiles, item.profile_id)}</td><td>{item.adapter}</td><td>{item.proposed_fields.requests?.length ?? 0}</td><td>{item.status}</td><td className="row-actions">{item.status === "needs_review" && <button type="button" onClick={() => setReviewing(item)}>Review</button>}{item.status === "reviewed" && <button className="primary-button small" type="button" onClick={() => setActivation(item)}>Build & activate</button>}{!(["activated", "rejected"].includes(item.status)) && <button type="button" onClick={() => void reject(item.id)}>Reject</button>}</td></tr>)}</tbody></table></div>}</section>
+      {(canViewExports || canManage) && (
+        <section className="panel padded">
+          <div className="panel-heading"><div><p className="eyebrow">Versioned exchange</p><h2>FHIR R4 / R5 export</h2><p className="section-copy">Exports Patient, Medication, MedicationRequest, and current MedicationAdministration resources. DoseHearth schedule semantics remain in a declared extension.</p></div></div>
+          <div className="fhir-export-grid">{profiles.map((profile) => <article key={profile.id}><strong>{profile.display_name}</strong><span className="row-actions"><a href={api.fhirExportUrl("R4", profile.id)} target="_blank" rel="noreferrer">Export R4</a><a href={api.fhirExportUrl("R5", profile.id)} target="_blank" rel="noreferrer">Export R5</a></span></article>)}</div>
+        </section>
+      )}
+      {canManage && (
+        <>
+          <section className="panel padded">
+            <div className="panel-heading"><div><p className="eyebrow">Review-only import</p><h2>Import a Bundle</h2><p className="section-copy">Imported timing never becomes active. Select one medication request, correct its fields, then build a DoseHearth schedule explicitly.</p></div></div>
+            <form className="dialog-form" onSubmit={(event) => void importBundle(event)}>
+              <div className="field-row two-column"><label>FHIR version<select name="version" defaultValue="R4"><option>R4</option><option>R5</option></select></label><label>Target profile<select name="profile_id">{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label></div>
+              <label>FHIR JSON Bundle<textarea name="bundle" rows={12} spellCheck={false} required /></label>
+              <div className="dialog-actions"><button className="primary-button" disabled={busy != null}>{busy === "import" ? "Validating…" : "Import as review draft"}</button></div>
+            </form>
+            {error && <p className="form-error" role="alert">{error}</p>}
+          </section>
+          <section className="panel padded"><div className="panel-heading"><div><h2>FHIR import queue</h2></div></div>{imports.length === 0 ? <p className="empty-state">No FHIR imports.</p> : <div className="table-wrap"><table><thead><tr><th>Profile</th><th>Adapter</th><th>Candidates</th><th>Status</th><th /></tr></thead><tbody>{imports.map((item) => <tr key={item.id}><td>{profileName(profiles, item.profile_id)}</td><td>{item.adapter}</td><td>{item.proposed_fields.requests?.length ?? 0}</td><td>{item.status}</td><td className="row-actions">{item.status === "needs_review" && <button type="button" onClick={() => setReviewing(item)}>Review</button>}{item.status === "reviewed" && <button className="primary-button small" type="button" onClick={() => setActivation(item)}>Build & activate</button>}{!(["activated", "rejected"].includes(item.status)) && <button type="button" onClick={() => void reject(item.id)}>Reject</button>}</td></tr>)}</tbody></table></div>}</section>
+        </>
+      )}
       {reviewing && <FhirReviewDialog item={reviewing} onClose={() => setReviewing(null)} onDone={() => { setReviewing(null); void load(); }} />}
       {activation && reviewed && matchingMedication && (
         <AddRegimenDialog
