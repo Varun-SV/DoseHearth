@@ -465,27 +465,58 @@ def evaluate_prn_policy(
     confirmed_doses: Iterable[datetime],
     requested_at: datetime,
 ) -> PrnDecision:
-    """Enforce clinician-entered PRN limits without making a clinical recommendation."""
+    """Enforce clinician-entered PRN limits without making a clinical recommendation.
+
+    Checked against confirmed doses on both sides of ``requested_at``, not
+    only those recorded before it: an offline sync or a correction can
+    insert a dose earlier than doses that are already confirmed, and that
+    backdated insertion must not be allowed to violate the interval or
+    rolling-window limits against doses that already exist after it.
+    """
 
     _require_aware(requested_at, "requested_at")
     requested_utc = requested_at.astimezone(UTC)
-    prior = sorted(
-        dose.astimezone(UTC)
-        for dose in confirmed_doses
-        if _is_aware(dose) and dose.astimezone(UTC) <= requested_utc
-    )
+    doses = sorted(dose.astimezone(UTC) for dose in confirmed_doses if _is_aware(dose))
+    prior = [dose for dose in doses if dose <= requested_utc]
+    later = [dose for dose in doses if dose > requested_utc]
 
     candidates: list[tuple[datetime, str]] = []
-    if policy.minimum_interval and prior:
-        interval_ready = prior[-1] + policy.minimum_interval
-        if requested_utc < interval_ready:
-            candidates.append((interval_ready, "minimum_interval"))
+    if policy.minimum_interval:
+        if prior:
+            interval_ready = prior[-1] + policy.minimum_interval
+            if requested_utc < interval_ready:
+                candidates.append((interval_ready, "minimum_interval"))
+        if later and later[0] - requested_utc < policy.minimum_interval:
+            # A confirmed dose already exists too soon after the requested
+            # time. There is no future instant at which this exact
+            # (possibly backdated) request becomes valid, so no meaningful
+            # next_permitted_at exists for this branch.
+            candidates.append((later[0], "minimum_interval"))
 
-    window_start = requested_utc - policy.rolling_window
-    in_window = [dose for dose in prior if dose > window_start]
-    if len(in_window) >= policy.max_doses:
+    def _window_exceeded(window_end: datetime) -> bool:
+        window_start = window_end - policy.rolling_window
+        count = sum(1 for dose in doses if window_start < dose <= window_end)
+        return count + 1 > policy.max_doses
+
+    if _window_exceeded(requested_utc):
+        window_start = requested_utc - policy.rolling_window
+        in_window = [dose for dose in prior if dose > window_start]
         limit_ready = in_window[-policy.max_doses] + policy.rolling_window
         candidates.append((limit_ready, "rolling_limit"))
+    elif violated_later := next(
+        (
+            dose
+            for dose in later
+            if dose - requested_utc < policy.rolling_window and _window_exceeded(dose)
+        ),
+        None,
+    ):
+        # Inserting requested_utc would overflow a rolling window that ends
+        # at an already-confirmed later dose. No amount of shifting this
+        # request forward changes that dose's own history, so the reported
+        # instant is that dose's own timestamp rather than a genuine
+        # next_permitted_at.
+        candidates.append((violated_later, "rolling_limit"))
 
     if not candidates:
         return PrnDecision(permitted=True, next_permitted_at=None, reason=None)

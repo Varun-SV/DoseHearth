@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -14,6 +15,7 @@ from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import (
+    Household,
     Regimen,
     RoutineAnchor,
     RoutineAnchorOverride,
@@ -163,6 +165,23 @@ def upsert_override(
 ) -> RoutineAnchorOverride:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
     lock_anchor(session, principal.household_id, anchor.id)
+    # A relative rule's occurrence identity stays anchored to anchor_id +
+    # date while time_on() recomputes scheduled_at from this override on
+    # every read. Backdating one for a day that has already concluded --
+    # rather than one planned ahead and only later falling into the past
+    # -- would retroactively move or (with local_time=None) erase an
+    # occurrence from schedule projection even if a dose was already
+    # resolved against its stable ID.
+    profile = _get_profile(session, principal.household_id, anchor.profile_id)
+    household = session.get(Household, principal.household_id)
+    assert household is not None
+    zone = ZoneInfo(profile.timezone or household.default_timezone)
+    today = datetime.now(UTC).astimezone(zone).date()
+    if payload.local_date < today:
+        raise HTTPException(
+            status_code=422,
+            detail="cannot create or edit a routine override for a date that has already concluded",
+        )
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,

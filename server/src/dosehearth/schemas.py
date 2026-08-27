@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -448,6 +448,19 @@ class RoutineEventCreate(BaseModel):
     device_sequence: int = Field(ge=0)
     note: str | None = Field(default=None, max_length=500)
 
+    @field_validator("occurred_at")
+    @classmethod
+    def _not_in_the_future(cls, value: datetime) -> datetime:
+        # A future observation is not late data entry, it is impossible: the
+        # routine has not happened yet. Live relative-schedule projection
+        # would otherwise treat it as the actual anchor time and move the
+        # corresponding medication occurrence and reminder to it. A small
+        # tolerance absorbs ordinary client/server clock drift without
+        # opening the door to a genuinely future-dated event.
+        if value > datetime.now(UTC) + timedelta(minutes=5):
+            raise ValueError("occurred_at cannot be materially in the future")
+        return value
+
 
 class RoutineEventResponse(ORMModel):
     id: UUID
@@ -623,8 +636,14 @@ class RegimenCreate(BaseModel):
         default_variant = self.schedule.dose_variants[0]
         self.dose_quantity = default_variant.inventory_quantity
         self.dose_unit = default_variant.inventory_unit
+        # PRN rules generate no timed occurrences and have no timezone
+        # behavior of their own, so they are exempt from the elapsed-only
+        # check in both directions: a scheduled/PRN mix is otherwise
+        # supported (the forecast service reports it as
+        # scheduled_only_prn_excluded), and an elapsed regimen may still
+        # carry an as-needed rule alongside its interval rule.
         if self.timezone_behavior == "elapsed" and any(
-            item.kind != "elapsed_interval" for item in self.schedule.rules
+            item.kind not in {"elapsed_interval", "prn"} for item in self.schedule.rules
         ):
             raise ValueError("elapsed timezone behavior only supports elapsed interval rules")
         if self.timezone_behavior != "elapsed" and any(

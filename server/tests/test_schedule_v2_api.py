@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
@@ -93,12 +94,15 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     client: TestClient,
     household: dict,
 ) -> None:
-    # A logged actual routine event only retimes a day that has not
-    # concluded relative to real "now" (RoutineAnchor.time_on's in-the-past
-    # freeze), so this test's one relevant calendar day is computed off the
-    # real clock -- a day safely ahead of "today" in the regimen's own
-    # timezone -- rather than hardcoded, so it stays valid as the suite ages.
-    target_date = (datetime.now(UTC) + timedelta(hours=5, minutes=30, days=1)).date()
+    # A logged actual routine event must be now-or-past (schemas.py rejects
+    # a future occurred_at) and only retimes a day that has not concluded
+    # relative to real "now" (RoutineAnchor.time_on's in-the-past freeze),
+    # so the one relevant calendar day here can only be today in the
+    # regimen's own timezone -- computed off the real clock rather than
+    # hardcoded, so it stays valid as the suite ages.
+    kolkata = ZoneInfo("Asia/Kolkata")
+    now = datetime.now(UTC)
+    target_date = now.astimezone(kolkata).date()
     target = target_date.isoformat()
     previous_day = (target_date - timedelta(days=1)).isoformat()
     next_day = (target_date + timedelta(days=1)).isoformat()
@@ -170,7 +174,13 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     assert planned[0]["nominal_local"] == f"{target}T21:30:00"
     occurrence_id = planned[0]["occurrence_id"]
 
-    actual_utc = datetime.combine(target_date, time(13, 30), tzinfo=UTC)
+    # Just now (minus a small buffer so it is unambiguously in the past)
+    # rather than a fixed clock time: occurred_at can no longer be a future
+    # timestamp, so it must be derived from the same `now` as target_date.
+    actual_utc = now - timedelta(minutes=1)
+    expected_actual_local = (
+        actual_utc.astimezone(kolkata) + timedelta(minutes=30)
+    ).replace(tzinfo=None)
     routine_device_id = str(uuid4())
     event_payload = {
         "profile_id": household["profile"]["id"],
@@ -205,7 +215,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     actual = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
-    assert actual[0]["nominal_local"] == f"{target}T19:30:00"
+    assert actual[0]["nominal_local"] == expected_actual_local.isoformat()
     assert actual[0]["occurrence_id"] == occurrence_id
 
 

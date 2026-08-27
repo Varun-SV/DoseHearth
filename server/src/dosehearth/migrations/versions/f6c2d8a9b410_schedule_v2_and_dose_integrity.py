@@ -357,6 +357,21 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
                 )
                 for item in raw["local_times"]
             ]
+            # Two distinct second-precision V1 slots (e.g. 08:00:10 and
+            # 08:00:20) can canonicalize to the same minute. Writing that
+            # collision through would leave a `local_times` list with a
+            # duplicate entry, and CalendarScheduleRuleV2 rejects duplicate
+            # local_times on every read -- the regimen would upgrade
+            # successfully and then fail to load at all. There is no V2
+            # representation for two sub-minute-distinct slots (V2 local
+            # times are always minute precision), so this can only be
+            # surfaced, not silently resolved.
+            if len(canonical_local_times) != len(set(canonical_local_times)):
+                raise RuntimeError(
+                    f"cannot migrate legacy regimen {regimen_id}: local times "
+                    f"{raw['local_times']!r} collapse to duplicate minute-precision "
+                    f"values {canonical_local_times!r}"
+                )
             rule = {
                 "kind": "calendar",
                 "rule_id": str(rule_id),
@@ -865,6 +880,39 @@ def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
     return None
 
 
+def _reject_v2_only_schedule_plans() -> None:
+    """Refuse to downgrade past a regimen whose schedule has no V1 form.
+
+    A regimen created or edited after the upgrade can use a genuinely
+    V2-only shape -- multiple rules, a relative rule, included/excluded
+    dates, an active window -- that ``_v1_schedule_from_v2`` cannot
+    invert. Leaving its schedule_rule untouched while the rest of the
+    downgrade proceeds to drop the V2-only tables and restore the V1
+    application schema would let it fall through silently: the old
+    application expects a top-level "kind" in schedule_rule, so reads of
+    that regimen fail only after the rollback has already completed.
+    """
+
+    connection = op.get_bind()
+    regimens = sa.table(
+        "regimens",
+        sa.column("id", sa.Uuid()),
+        sa.column("schedule_rule", sa.JSON()),
+    )
+    incompatible_ids = [
+        _uuid(row["id"])
+        for row in connection.execute(sa.select(regimens)).mappings()
+        if _v1_schedule_from_v2(row["schedule_rule"]) is None
+    ]
+    if incompatible_ids:
+        ids = ", ".join(str(item) for item in sorted(incompatible_ids, key=str))
+        raise RuntimeError(
+            f"cannot downgrade: regimens {ids} use a schedule shape (multiple rules, "
+            "a relative rule, included/excluded dates, or an active window) that has "
+            "no V1 form; reconcile or delete these regimens before downgrading"
+        )
+
+
 def _downgrade_schedule_documents() -> dict[uuid.UUID, dict[str, object]]:
     connection = op.get_bind()
     regimens = sa.table(
@@ -988,10 +1036,10 @@ def downgrade() -> None:
     # application expects a top-level "kind" in schedule_rule and
     # generates occurrence identities from it directly, so leaving the
     # V2-rewritten values in place would break schedule parsing and orphan
-    # existing dose history after rollback. Regimens created after the
-    # upgrade using genuinely V2-only shape have no V1 form and are left
-    # as-is; a downgrade run against a database that has accumulated such
-    # data was never going to be representable in the old schema.
+    # existing dose history after rollback. A regimen created after the
+    # upgrade using genuinely V2-only shape has no V1 form at all, so that
+    # is refused outright rather than silently left in an unreadable state.
+    _reject_v2_only_schedule_plans()
     v1_schedules = _downgrade_schedule_documents()
     _downgrade_dose_event_occurrence_ids(v1_schedules)
     _reject_v2_only_dose_actions()

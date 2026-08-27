@@ -403,28 +403,40 @@ export function AddRegimenDialog({
       : zonedDateTimeToIso(endAt, timezone.trim());
   }
 
+  function previewRequest() {
+    const schedule = buildSchedule();
+    const windowStart = new Date(startIso());
+    const windowEnd = new Date(windowStart);
+    windowEnd.setUTCDate(windowEnd.getUTCDate() + 30);
+    return {
+      schedule,
+      profile_id: profileId,
+      home_timezone: timezone.trim(),
+      timezone_behavior: behavior(),
+      window_start: windowStart.toISOString(),
+      window_end: windowEnd.toISOString(),
+    };
+  }
+
   async function showPreview() {
     setPreviewing(true);
     setPreviewError(null);
+    const request = previewRequest();
+    const requestSignature = JSON.stringify(request);
+    const isStale = () => JSON.stringify(previewRequest()) !== requestSignature;
     try {
-      const schedule = buildSchedule();
-      const windowStart = new Date(startIso());
-      const windowEnd = new Date(windowStart);
-      windowEnd.setUTCDate(windowEnd.getUTCDate() + 30);
       setPreviewVariantLabels(Object.fromEntries(
-        schedule.dose_variants.map((variant) => [variant.variant_id, variant.label]),
+        request.schedule.dose_variants.map((variant) => [variant.variant_id, variant.label]),
       ));
-      setPreview(
-        await api.previewSchedule({
-          schedule,
-          profile_id: profileId,
-          home_timezone: timezone.trim(),
-          timezone_behavior: behavior(),
-          window_start: windowStart.toISOString(),
-          window_end: windowEnd.toISOString(),
-        }),
-      );
+      const result = await api.previewSchedule(request);
+      // Inputs may have changed while the request was in flight; the
+      // invalidation effect above already cleared the preview for that
+      // edit, so a stale response must not silently repopulate it with
+      // occurrences for a schedule that is no longer the one on screen.
+      if (isStale()) return;
+      setPreview(result);
     } catch (caught) {
+      if (isStale()) return;
       setPreviewError(caught instanceof Error ? caught.message : "Could not build preview.");
     } finally {
       setPreviewing(false);

@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
@@ -143,6 +144,232 @@ def test_relative_preview_missing_anchor_returns_client_error(
 
     assert response.status_code == 422, response.text
     assert "missing routine anchor" in response.json()["detail"]
+
+
+def test_relative_preview_reflects_the_same_actual_event_the_live_schedule_would(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The preview must not be permanently blind to a same-day actual
+    routine event: once saved, the live /schedule read retimes today's
+    occurrence against it, so a preview that never does would show the
+    manager a schedule that changes the instant they save it."""
+
+    # occurred_at can no longer be a future timestamp (schemas.py rejects
+    # it), and an actual event only retimes a day that has not concluded
+    # relative to real "now", so the only day this can exercise is today
+    # in the rule's own timezone -- computed off the real clock, with a
+    # window generously padded around "now" so a UTC/Kolkata date-boundary
+    # mismatch can't drop the occurrence out of range.
+    kolkata = ZoneInfo("Asia/Kolkata")
+    now = datetime.now(UTC)
+    target_date = now.astimezone(kolkata).date()
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Breakfast",
+            "default_local_time": "08:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    actual_utc = now - timedelta(minutes=1)
+    expected_local = (actual_utc.astimezone(kolkata) + timedelta(minutes=30)).replace(
+        tzinfo=None
+    )
+    event = client.post(
+        "/api/v1/routines/events",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "routine_anchor_id": anchor_id,
+            "occurred_at": actual_utc.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert event.status_code == 201, event.text
+
+    variant_id = str(uuid4())
+    window_start = now - timedelta(days=2)
+    window_end = now + timedelta(days=2)
+    response = client.post(
+        "/api/v1/schedule/preview",
+        headers=household["headers"],
+        json={
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "After breakfast",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "relative",
+                        "rule_id": str(uuid4()),
+                        "dose_variant_id": variant_id,
+                        "routine_anchor_id": anchor_id,
+                        "offset_minutes": 30,
+                        "recurrence": {
+                            "kind": "specific_dates",
+                            "specific_dates": [target_date.isoformat()],
+                        },
+                    }
+                ],
+            },
+            "profile_id": household["profile"]["id"],
+            "home_timezone": "Asia/Kolkata",
+            "timezone_behavior": "home",
+            "window_start": window_start.isoformat(),
+            "window_end": window_end.isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    occurrences = response.json()
+    assert len(occurrences) == 1
+    assert occurrences[0]["nominal_local"] == expected_local.isoformat()
+
+
+def test_routine_event_rejects_a_materially_future_occurred_at(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A future observation is not late data entry, it is impossible: the
+    routine has not happened yet. Without this check, live relative
+    projection would treat it as the actual anchor time and move the
+    corresponding medication occurrence and reminder."""
+
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Breakfast",
+            "default_local_time": "08:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+
+    future = datetime.now(UTC) + timedelta(hours=1)
+    response = client.post(
+        "/api/v1/routines/events",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "routine_anchor_id": anchor.json()["id"],
+            "occurred_at": future.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 422, response.text
+
+    within_tolerance = datetime.now(UTC) + timedelta(minutes=1)
+    accepted = client.post(
+        "/api/v1/routines/events",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "routine_anchor_id": anchor.json()["id"],
+            "occurred_at": within_tolerance.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert accepted.status_code == 201, accepted.text
+
+
+def _elapsed_plus_prn_schedule() -> dict[str, Any]:
+    scheduled_variant = str(uuid4())
+    prn_variant = str(uuid4())
+    return {
+        "version": 2,
+        "dose_variants": [
+            {
+                "variant_id": scheduled_variant,
+                "label": "Scheduled dose",
+                "prescribed_quantity": "1",
+                "prescribed_unit": "tablet",
+                "inventory_quantity": "1",
+                "inventory_unit": "tablet",
+            },
+            {
+                "variant_id": prn_variant,
+                "label": "As-needed dose",
+                "prescribed_quantity": "1",
+                "prescribed_unit": "tablet",
+                "inventory_quantity": "1",
+                "inventory_unit": "tablet",
+            },
+        ],
+        "rules": [
+            {
+                "kind": "elapsed_interval",
+                "dose_variant_id": scheduled_variant,
+                "anchor_utc": datetime.now(UTC).isoformat(),
+                "every_minutes": "480",
+            },
+            {
+                "kind": "prn",
+                "dose_variant_id": prn_variant,
+                "max_doses": 4,
+                "rolling_window_hours": "24",
+            },
+        ],
+    }
+
+
+def test_regimen_create_allows_prn_alongside_elapsed_interval(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A PRN rule has no timezone behavior and generates no timed
+    occurrences, so it must not be rejected as elapsed-incompatible --
+    mixed scheduled/PRN plans are otherwise supported, and the forecast
+    service already reports this exact combination as
+    scheduled_only_prn_excluded."""
+
+    response = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": _elapsed_plus_prn_schedule(),
+            "home_timezone": "UTC",
+            "timezone_behavior": "elapsed",
+            "start_at": datetime.now(UTC).isoformat(),
+        },
+    )
+    assert response.status_code == 201, response.text
+
+
+def test_schedule_preview_allows_prn_alongside_elapsed_interval(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    now = datetime.now(UTC)
+    response = client.post(
+        "/api/v1/schedule/preview",
+        headers=household["headers"],
+        json={
+            "schedule": _elapsed_plus_prn_schedule(),
+            "home_timezone": "UTC",
+            "timezone_behavior": "elapsed",
+            "window_start": now.isoformat(),
+            "window_end": (now + timedelta(days=2)).isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
 
 
 def test_expiring_today_stock_is_capped_at_local_midnight() -> None:
@@ -575,6 +802,11 @@ def test_repeated_override_upserts_for_the_same_date_update_in_place(
     single, updated row rather than a duplicate or an unhandled error.
     """
 
+    # A day already concluded is now rejected (see the retroactive-override
+    # test below), so this uses a date safely ahead of "today" in the
+    # profile's own timezone rather than a hardcoded one.
+    target_date = (datetime.now(UTC) + timedelta(hours=5, minutes=30, days=1)).date().isoformat()
+
     anchor = client.post(
         "/api/v1/routines/anchors",
         headers=household["headers"],
@@ -590,14 +822,14 @@ def test_repeated_override_upserts_for_the_same_date_update_in_place(
     first = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": "2026-08-22", "local_time": "21:00:00"},
+        json={"local_date": target_date, "local_time": "21:00:00"},
     )
     assert first.status_code == 200, first.text
 
     second = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": "2026-08-22", "local_time": "22:00:00", "note": "Pushed later"},
+        json={"local_date": target_date, "local_time": "22:00:00", "note": "Pushed later"},
     )
     assert second.status_code == 200, second.text
     assert second.json()["id"] == first.json()["id"]
@@ -608,10 +840,46 @@ def test_repeated_override_upserts_for_the_same_date_update_in_place(
         headers=household["headers"],
     )
     assert overrides.status_code == 200, overrides.text
-    matching = [item for item in overrides.json() if item["local_date"] == "2026-08-22"]
+    matching = [item for item in overrides.json() if item["local_date"] == target_date]
     assert len(matching) == 1
     assert matching[0]["local_time"] == "22:00:00"
     assert matching[0]["note"] == "Pushed later"
+
+
+def test_upsert_override_rejects_a_date_that_has_already_concluded(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A relative rule's occurrence identity stays anchored to
+    anchor_id + date while time_on() recomputes scheduled_at from the
+    override on every read. Backdating one for an already-concluded day
+    would retroactively move (or, with local_time=None, erase) an
+    occurrence from schedule projection even if a dose was already
+    resolved against its stable ID -- unlike an override planned ahead
+    that simply falls into the past naturally, this must be rejected."""
+
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Dinner",
+            "default_local_time": "20:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    kolkata = ZoneInfo("Asia/Kolkata")
+    concluded_date = (datetime.now(UTC).astimezone(kolkata).date() - timedelta(days=1)).isoformat()
+
+    response = client.post(
+        f"/api/v1/routines/anchors/{anchor_id}/overrides",
+        headers=household["headers"],
+        json={"local_date": concluded_date, "local_time": "21:00:00"},
+    )
+    assert response.status_code == 422, response.text
+    assert "concluded" in response.json()["detail"]
 
 
 def test_archiving_an_unused_routine_anchor_removes_it_from_the_default_list(

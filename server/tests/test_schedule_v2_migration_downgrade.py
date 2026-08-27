@@ -410,6 +410,53 @@ def test_seconds_bearing_legacy_local_time_is_canonicalized_to_minutes(
         engine.dispose()
 
 
+def test_legacy_local_times_colliding_at_minute_precision_abort_the_migration(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """Two distinct V1 second-precision slots, e.g. 08:00:10 and 08:00:20,
+    both canonicalize to 08:00. Writing that through would give the V2
+    document a `local_times` list with a duplicate entry --
+    CalendarScheduleRuleV2 rejects duplicate local_times on every read, so
+    the regimen would migrate "successfully" and then be permanently
+    unreadable. There is no V2 representation for two sub-minute-distinct
+    slots, so this must abort with an actionable error rather than writing
+    a document that silently bricks the regimen."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00:10", "08:00:20"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+        with pytest.raises(Exception, match="collapse to duplicate minute-precision"):
+            command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+    finally:
+        engine.dispose()
+
+
 def test_duplicate_legacy_weekdays_are_deduplicated_in_the_v2_recurrence(
     pre_v2_db: tuple[str, dict[str, sa.TableClause]],
 ) -> None:
@@ -1134,6 +1181,100 @@ def test_downgrading_a_v2_only_dose_action_refuses_to_silently_violate_the_v1_co
             )
 
         with pytest.raises(RuntimeError, match="vomited"):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+    finally:
+        engine.dispose()
+
+
+def test_downgrading_a_v2_only_schedule_plan_refuses_rather_than_write_it_unreadable(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A regimen edited after the upgrade to use a genuinely V2-only shape
+    (here: two rules) has no V1 form. Leaving its schedule_rule untouched
+    while the rest of downgrade() drops the V2-only tables and restores
+    the V1 application schema would let the regimen "successfully"
+    downgrade and then fail to load at all: the old application expects a
+    top-level "kind" in schedule_rule, which this shape does not have."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        # Edited live through the V2 API after the upgrade to add a second
+        # rule -- a shape V1 never had, so there is no V1 form to reverse.
+        variant_id = uuid.uuid4()
+        v2_regimens = sa.table(
+            "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+        )
+        with engine.begin() as connection:
+            connection.execute(
+                v2_regimens.update().where(v2_regimens.c.id == regimen_id).values(
+                    schedule_rule={
+                        "version": 2,
+                        "dose_variants": [
+                            {
+                                "variant_id": str(variant_id),
+                                "label": "Default dose",
+                                "prescribed_quantity": "1",
+                                "prescribed_unit": "tablet",
+                                "inventory_quantity": "1",
+                                "inventory_unit": "tablet",
+                            }
+                        ],
+                        "rules": [
+                            {
+                                "kind": "calendar",
+                                "rule_id": str(uuid.uuid4()),
+                                "dose_variant_id": str(variant_id),
+                                "local_times": ["08:00"],
+                                "recurrence": {"kind": "daily", "anchor_date": "2026-01-02"},
+                                "included_dates": [],
+                                "excluded_dates": [],
+                                "ambiguous_time_policy": "earlier",
+                            },
+                            {
+                                "kind": "calendar",
+                                "rule_id": str(uuid.uuid4()),
+                                "dose_variant_id": str(variant_id),
+                                "local_times": ["20:00"],
+                                "recurrence": {"kind": "daily", "anchor_date": "2026-01-02"},
+                                "included_dates": [],
+                                "excluded_dates": [],
+                                "ambiguous_time_policy": "earlier",
+                            },
+                        ],
+                    }
+                )
+            )
+
+        with pytest.raises(RuntimeError, match=str(regimen_id)):
             command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
     finally:
         engine.dispose()
