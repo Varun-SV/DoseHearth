@@ -299,6 +299,18 @@ export function App() {
     }
   }
 
+  useEffect(() => {
+    // Archiving the profile currently selected in the filter removes it
+    // from data.profiles on the next load, but leaves selectedProfile
+    // pointing at the now-missing id: every dose would stay filtered out
+    // and no profile button would show as selected until the user
+    // manually picked another one.
+    if (selectedProfile === "everyone") return;
+    if (!data.profiles.some((profile) => profile.id === selectedProfile)) {
+      setSelectedProfile("everyone");
+    }
+  }, [data.profiles, selectedProfile]);
+
   const visibleSchedule = useMemo(
     () =>
       selectedProfile === "everyone"

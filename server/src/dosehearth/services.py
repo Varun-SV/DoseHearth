@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -1037,6 +1037,29 @@ def projected_daily_use(
     return total / Decimal(_FORECAST_HORIZON_DAYS)
 
 
+def _calendar_rule_reaches(
+    rule: CalendarScheduleRuleV2 | RelativeScheduleRuleV2,
+    effective_date: date,
+    after: datetime,
+    home_timezone: str,
+) -> bool:
+    """Whether any dose this rule places on ``effective_date`` falls at or
+    after ``after``, used only to resolve a specific-dates boundary that
+    lands exactly on the horizon date."""
+
+    if isinstance(rule, RelativeScheduleRuleV2):
+        # A relative rule's actual local time is derived from its routine
+        # anchor at generation time, not resolvable from the rule alone, so
+        # a boundary date is conservatively treated as still continuing.
+        return True
+    zone = ZoneInfo(home_timezone)
+    for local_time in rule.local_times:
+        instant = datetime.combine(effective_date, time.fromisoformat(local_time), tzinfo=zone)
+        if instant.astimezone(UTC) >= after:
+            return True
+    return False
+
+
 def _regimen_schedule_may_continue_past(
     regimen: Regimen, plan: SchedulePlanV2, after: datetime
 ) -> bool:
@@ -1061,9 +1084,20 @@ def _regimen_schedule_may_continue_past(
         if rule.active_until is not None and rule.active_until < after_date:
             continue
         if rule.recurrence.kind == "specific_dates":
-            if any(item >= after_date for item in rule.recurrence.specific_dates):
+            candidates = {
+                item
+                for item in (*rule.recurrence.specific_dates, *rule.included_dates)
+                if item >= after_date
+            }
+            if any(item > after_date for item in candidates):
                 return True
-            if any(item >= after_date for item in rule.included_dates):
+            # A candidate date exactly at the horizon date is only a real
+            # continuation if one of the rule's local times on that date
+            # falls at or after ``after`` -- otherwise every dose on it has
+            # already happened and the schedule has actually finished.
+            if after_date in candidates and _calendar_rule_reaches(
+                rule, after_date, after, regimen.home_timezone
+            ):
                 return True
             continue
         # daily, weekly, and cycle recurrences repeat indefinitely unless
@@ -1123,6 +1157,7 @@ def _forecastability(
     medication_id: UUID,
     daily: Decimal,
     profile_ids: set[UUID] | None,
+    moment: datetime,
 ) -> str:
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
@@ -1131,7 +1166,15 @@ def _forecastability(
     )
     if profile_ids is not None:
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
-    plans = [parse_schedule_plan(item.schedule_rule) for item in session.scalars(statement)]
+    # A finite regimen keeps its stored status of "active" until someone
+    # explicitly stops it, even after its end_at has passed. Its PRN
+    # uncertainty (or scheduled load) must not linger in the forecast
+    # forever just because nobody has stopped the row yet.
+    plans = [
+        parse_schedule_plan(item.schedule_rule)
+        for item in session.scalars(statement)
+        if item.is_active_at(moment)
+    ]
     has_prn = any(
         isinstance(rule, PrnScheduleRuleV2)
         for plan in plans
@@ -1189,6 +1232,7 @@ def forecast_medication(
         medication.id,
         daily,
         profile_ids,
+        moment,
     )
     scheduled_consumption, schedule_continues_beyond_events = _scheduled_consumption_events(
         session, household_id, medication, profile_ids=profile_ids, now=moment

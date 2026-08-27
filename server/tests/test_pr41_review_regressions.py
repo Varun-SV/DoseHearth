@@ -913,6 +913,89 @@ def test_archiving_an_unused_routine_anchor_removes_it_from_the_default_list(
     assert anchor_id not in {item["id"] for item in listed.json()}
 
 
+def test_creating_an_anchor_for_an_archived_profile_is_rejected(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """create_anchor must consult the profile's archival state through the
+    same locked read create_regimen and travel-context creation use, not a
+    plain unlocked check-then-write, or it can race archive_profile and
+    leave a new active anchor attached to an archived profile."""
+
+    profile_id = household["profile"]["id"]
+    archived = client.delete(
+        f"/api/v1/profiles/{profile_id}",
+        headers=household["headers"],
+        params={"stop_active_regimens": True},
+    )
+    assert archived.status_code == 204, archived.text
+
+    rejected = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": profile_id,
+            "label": "Dinner",
+            "default_local_time": "20:00:00",
+        },
+    )
+    assert rejected.status_code == 409
+    assert "archived profile" in rejected.json()["detail"]
+
+
+def test_v1_compat_response_preserves_a_recurrence_interval_greater_than_one(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """_v1_compat_schedule_rule reduces a V2 calendar rule back to the V1
+    fixed shape for legacy clients, but the V1 shape has no interval field.
+    An every-2-days rule silently collapsing to plain daily would mislead
+    every legacy consumer of schedule_rule, including the mobile app's
+    travel-local compatibility check."""
+
+    variant_id = str(uuid4())
+    start = datetime.now(UTC)
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "Every other day",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "dose_variant_id": variant_id,
+                        "local_times": ["08:00"],
+                        "recurrence": {
+                            "kind": "daily",
+                            "anchor_date": start.date().isoformat(),
+                            "interval": 2,
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "UTC",
+            "start_at": start.isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+    schedule_rule = regimen.json()["schedule_rule"]
+    assert schedule_rule["kind"] == "calendar"
+    assert schedule_rule["recurrence"]["interval"] == 2
+
+
 def test_archiving_a_routine_anchor_referenced_by_an_active_regimen_is_rejected(
     client: TestClient,
     household: dict[str, Any],
@@ -1007,6 +1090,71 @@ def test_forecast_reports_no_runout_once_a_finite_regimen_has_ended(
     body = forecast.json()
     # The household fixture stocks 30 tablets; the ended regimen consumes
     # at most a handful of them, leaving plenty nothing will ever touch.
+    assert body["days_remaining"] is None
+    assert body["projected_runout_at"] is None
+
+
+def test_forecast_does_not_extrapolate_past_a_specific_date_that_lands_on_the_horizon(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A specific-dates schedule whose last date equals the 90-day horizon
+    date, but whose local time on that date is already behind the horizon
+    instant, has genuinely finished by the horizon -- the continuation check
+    must compare instants, not just calendar dates, or it wrongly keeps
+    extrapolating a flat daily average past a schedule that has ended."""
+
+    now = datetime.now(UTC)
+    horizon_date = (now + timedelta(days=90)).date()
+    variant_id = str(uuid4())
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "Standard dose",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "dose_variant_id": variant_id,
+                        # Midnight UTC on the horizon date is before "now"'s
+                        # time of day 90 days later for any test run that
+                        # isn't started at exactly midnight UTC.
+                        "local_times": ["00:00"],
+                        "recurrence": {
+                            "kind": "specific_dates",
+                            "specific_dates": [horizon_date.isoformat()],
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "UTC",
+            "start_at": now.isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text
+    body = forecast.json()
+    # The household fixture stocks 30 tablets; the single dose 90 days out
+    # consumes 1 of them, leaving plenty nothing will ever touch once the
+    # schedule is correctly recognized as finished.
     assert body["days_remaining"] is None
     assert body["projected_runout_at"] is None
 

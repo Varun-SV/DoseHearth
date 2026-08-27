@@ -408,23 +408,33 @@ export function AddRegimenDialog({
     const windowStart = new Date(startIso());
     const windowEnd = new Date(windowStart);
     windowEnd.setUTCDate(windowEnd.getUTCDate() + 30);
+    // A regimen that ends before the fixed 30-day preview horizon must not
+    // simulate doses past its own end: submission already clamps to
+    // end_at, and the preview a manager reviews before activating should
+    // show the same schedule that will actually run.
+    const end = endIso();
+    const clampedWindowEnd = end !== null && new Date(end) < windowEnd ? new Date(end) : windowEnd;
     return {
       schedule,
       profile_id: profileId,
       home_timezone: timezone.trim(),
       timezone_behavior: behavior(),
       window_start: windowStart.toISOString(),
-      window_end: windowEnd.toISOString(),
+      window_end: clampedWindowEnd.toISOString(),
     };
   }
 
   async function showPreview() {
     setPreviewing(true);
     setPreviewError(null);
-    const request = previewRequest();
-    const requestSignature = JSON.stringify(request);
-    const isStale = () => JSON.stringify(previewRequest()) !== requestSignature;
+    // isStale stays "never stale" until a request is actually built below;
+    // a synchronous failure to build it has nothing in flight to be stale
+    // against, so the error it raises must always reach setPreviewError.
+    let isStale = () => false;
     try {
+      const request = previewRequest();
+      const requestSignature = JSON.stringify(request);
+      isStale = () => JSON.stringify(previewRequest()) !== requestSignature;
       setPreviewVariantLabels(Object.fromEntries(
         request.schedule.dose_variants.map((variant) => [variant.variant_id, variant.label]),
       ));

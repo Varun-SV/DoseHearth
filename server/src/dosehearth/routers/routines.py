@@ -21,7 +21,7 @@ from dosehearth.models import (
     RoutineAnchorOverride,
     RoutineEvent,
 )
-from dosehearth.routers.household import _get_profile
+from dosehearth.routers.household import _get_profile, lock_profile
 from dosehearth.schemas import (
     RelativeScheduleRuleV2,
     RoutineAnchorCreate,
@@ -107,7 +107,8 @@ def create_anchor(
     session: Session = Depends(get_db),
 ) -> RoutineAnchor:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    if profile.archived_at is not None:
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
+    if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a routine to an archived profile")
     anchor = RoutineAnchor(
         household_id=principal.household_id,

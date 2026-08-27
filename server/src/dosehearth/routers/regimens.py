@@ -57,6 +57,10 @@ def _v1_compat_schedule_rule(rule: ScheduleRuleV2) -> dict:
     if (
         isinstance(rule, CalendarScheduleRuleV2)
         and rule.recurrence.kind in {"daily", "weekly"}
+        # The V1 fixed rule has no interval field (it is implicitly every
+        # day or every week); an every-N recurrence would silently be
+        # reported to legacy clients as every single day/week.
+        and rule.recurrence.interval == 1
         and not rule.included_dates
         and not rule.excluded_dates
         and rule.active_from is None
