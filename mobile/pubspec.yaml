@@ -21,3 +21,13 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  config:
+    # Swift Package Manager is an experimental Flutter feature this project
+    # doesn't use (all iOS dependencies are pub.dev/CocoaPods plugins).
+    # `flutter build ios` fails outright trying to auto-migrate this
+    # project's Xcode project file for SPM support: "Unable to find
+    # PBXFrameworksBuildPhase for Runner target" -- a known Flutter
+    # migration-script limitation (flutter/flutter#160214), not a real
+    # problem with the project file. Opting out is Flutter's own
+    # documented workaround.
+    enable-swift-package-manager: false
