@@ -344,10 +344,27 @@ class MobileDataController extends ChangeNotifier {
     final List<MobileRegimen> regimens = base[2] as List<MobileRegimen>;
     final List<MobileScheduledDose> today =
         await _requestForSync<List<MobileScheduledDose>>(api.today(token));
+    // The server omits travel-local occurrences from the schedule until a
+    // verified travel context exists for the relevant window, rather than
+    // guessing from the phone's own transient timezone. An active
+    // travel-local regimen with no occurrence in today's window means this
+    // silent omission is happening right now, which the household should be
+    // told about instead of just seeing a shorter Today list.
+    final Set<String> scheduledRegimenIds =
+        today.map((MobileScheduledDose item) => item.regimenId).toSet();
+    final bool hasUnverifiedTravelLocal = regimens.any(
+      (MobileRegimen item) =>
+          item.status == 'active' &&
+          item.timezoneBehavior == 'travel_local' &&
+          !scheduledRegimenIds.contains(item.id),
+    );
+    // `is` type promotion only narrows within a subtype hierarchy: it does
+    // not carry across sibling interfaces implemented by the same class,
+    // so an explicit cast is needed to call a DoseHearthWriteApi member.
     final List<MobileCaregiverAlert> caregiverInbox =
         api is DoseHearthWriteApi && session.role != 'guest'
             ? await _requestForSync<List<MobileCaregiverAlert>>(
-                api.caregiverInbox(token),
+                (api as DoseHearthWriteApi).caregiverInbox(token),
               )
             : const <MobileCaregiverAlert>[];
 
@@ -359,7 +376,10 @@ class MobileDataController extends ChangeNotifier {
       doseHistory: base[3] as List<MobileDoseRecord>,
       stockLots: base[4] as List<MobileStockLot>,
       caregiverInbox: caregiverInbox,
-      todayUnavailableReason: null,
+      todayUnavailableReason: hasUnverifiedTravelLocal
+          ? 'Some travel-local doses require a verified travel timezone before '
+              'they can be shown here. Add a travel timezone to see them.'
+          : null,
     );
   }
 
@@ -373,8 +393,9 @@ class MobileDataController extends ChangeNotifier {
       final DoseHearthDataApi api = _apiFactory(session.serverUrl);
       final String token = session.accessToken;
       if (api is DoseHearthWriteApi) {
-        await _replayOutboxes(api, token);
-        await _syncPushRegistration(api, token);
+        final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
+        await _replayOutboxes(writeApi, token);
+        await _syncPushRegistration(writeApi, token);
       }
       const int maxSnapshotAttempts = 3;
       _SyncCandidate? core;
@@ -1075,9 +1096,10 @@ class MobileDataController extends ChangeNotifier {
     if (_authorizationOffline || !_valid) return;
     final DoseHearthDataApi api = _apiFactory(session.serverUrl);
     if (api is! DoseHearthWriteApi) return;
+    final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
     try {
       await _requestForSync<void>(
-        api.acknowledgeCaregiverAlert(session.accessToken, alertId),
+        writeApi.acknowledgeCaregiverAlert(session.accessToken, alertId),
       );
       await refresh();
     } on AuthApiHttpException catch (error) {

@@ -203,11 +203,14 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
       }
       return;
     }
+    // `is` promotion doesn't carry across sibling interfaces implemented by
+    // the same class, so an explicit cast is needed here.
+    final DoseHearthDocumentApi documentApi = candidate as DoseHearthDocumentApi;
     final String? result = await showDialog<String>(
       context: context,
       barrierDismissible: false,
       builder: (BuildContext context) => MobileDocumentCaptureDialog(
-        api: candidate,
+        api: documentApi,
         accessToken: widget.session.accessToken,
         profiles: profiles,
       ),
@@ -521,11 +524,30 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                           ),
                         ),
                       ],
+                      if (data?.todayUnavailableReason != null) ...<Widget>[
+                        const SizedBox(height: 20),
+                        SoftCard(
+                          child: Row(
+                            children: <Widget>[
+                              const Icon(
+                                Icons.travel_explore_outlined,
+                                color: AppPalette.orange,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  data!.todayUnavailableReason!,
+                                  style: const TextStyle(color: AppPalette.muted),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 20),
                       _RecordSection(
                         title: 'Today',
-                        emptyMessage: data?.todayUnavailableReason ??
-                            'No scheduled doses were returned for today.',
+                        emptyMessage: 'No scheduled doses were returned for today.',
                         children: <Widget>[
                           for (final MobileScheduledDose dose in visibleToday)
                             _ScheduledDoseTile(

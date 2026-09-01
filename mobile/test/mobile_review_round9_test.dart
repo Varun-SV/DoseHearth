@@ -1,4 +1,5 @@
 import 'package:dosehearth_mobile/src/auth/auth_api.dart';
+import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/data/mobile_api.dart';
 import 'package:dosehearth_mobile/src/data/mobile_cache.dart';
 import 'package:dosehearth_mobile/src/data/mobile_data_controller.dart';
@@ -197,6 +198,12 @@ void main() {
 
     // Resolve the conflict long after the original administration time, the
     // way a caregiver reconciling an offline device the next morning would.
+    // Go offline first: applyDoseConflictAsCorrection refreshes immediately
+    // afterward when online, which would resubmit and durably acknowledge
+    // the queued replacement (this mock API accepts anything but the
+    // original conflicting event) before this test can inspect it still
+    // sitting in the outbox.
+    await controller.updateAuthorizationOffline(true);
     await controller.applyDoseConflictAsCorrection(conflictingEventId);
 
     final List<DoseEvent> pending = await doseOutbox.pending();
@@ -213,7 +220,10 @@ void main() {
       () async {
     final FakeSecureStore store = FakeSecureStore();
     final MobileSnapshotCache cache = MobileSnapshotCache(store);
-    final session = sessionFor();
+    // This test exercises snooze-retention semantics, not the capability
+    // grant system, so use household-wide scope rather than requiring an
+    // explicit log_dose capability grant for profile-1.
+    final session = sessionFor(mode: ProfileScopeMode.household);
     final DateTime now = DateTime.now().toUtc();
     final DateTime staleScheduledAt = now.subtract(const Duration(hours: 20));
     final DateTime activeSnoozeUntil = now.add(const Duration(minutes: 5));

@@ -30,8 +30,8 @@ class ProfileScope {
           : const <String>[],
       capabilities: rawCapabilities is List<Object?>
           ? List<ProfileCapability>.unmodifiable(
-              rawCapabilities.whereType<Map>().map(
-                    (Map row) => ProfileCapability.fromJson(
+              rawCapabilities.whereType<Map<Object?, Object?>>().map(
+                    (Map<Object?, Object?> row) => ProfileCapability.fromJson(
                       Map<String, Object?>.from(row),
                     ),
                   ),

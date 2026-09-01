@@ -40,7 +40,7 @@ MobileSnapshot _cachedSnapshot(AuthSession session) => MobileSnapshot(
       householdId: session.householdId,
       syncedAt: DateTime.now().toUtc(),
       profiles: <MobileProfile>[
-        MobileProfile(id: 'profile-1', displayName: 'Amma', profileType: 'adult'),
+        const MobileProfile(id: 'profile-1', displayName: 'Amma', profileType: 'adult'),
       ],
       medications: const <MobileMedication>[],
       regimens: const <MobileRegimen>[],

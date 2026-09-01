@@ -354,6 +354,7 @@ void main() {
 
   testWidgets('signed-in home refreshes server data periodically',
       (WidgetTester tester) async {
+    mockNativeReminderChannels(tester);
     final _PeriodicApi api = _PeriodicApi();
     await tester.pumpWidget(
       _home(

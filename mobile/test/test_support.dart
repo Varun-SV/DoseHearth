@@ -1,6 +1,8 @@
 import 'package:dosehearth_mobile/src/auth/auth_api.dart';
 import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/platform/secure_local_store.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 class FakeSecureStore implements SecureKeyValueStore {
   final Map<String, String> values = <String, String>{};
@@ -181,4 +183,32 @@ AuthSession sessionFor({
       capabilities: capabilities,
     ),
   );
+}
+
+/// Widget tests that mount [ServerDrivenHome]/[HomeShell] talk to the native
+/// reminder scheduler and action inbox through real platform channels
+/// (AndroidReminderGateway, AndroidReminderActionGateway) with no test
+/// injection point. Without a mock handler those calls never resolve in a
+/// widget test host, since there is no real platform underneath to answer
+/// them -- which permanently strands the controller's `_syncing` flag at
+/// true after the first refresh, since the awaited call never returns to
+/// let the `finally` block reset it. Call this before pumping such a
+/// widget in any test that needs a second refresh or reminder sync to
+/// actually run. Responds to every call with a benign default, mirroring
+/// what each gateway method already falls back to itself.
+void mockNativeReminderChannels(WidgetTester tester) {
+  const List<String> channels = <String>[
+    'in.varunsv.dosehearth/reminders',
+    'in.varunsv.dosehearth/reminder_actions',
+  ];
+  for (final String channel in channels) {
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(MethodChannel(channel), (_) async => null);
+  }
+  addTearDown(() {
+    for (final String channel in channels) {
+      tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(MethodChannel(channel), null);
+    }
+  });
 }

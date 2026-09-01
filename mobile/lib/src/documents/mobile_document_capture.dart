@@ -78,7 +78,7 @@ class MobileDocumentCapture {
   }
 
   Future<CapturedMobileDocument?> chooseFile() async {
-    final FilePickerResult? result = await FilePicker.platform.pickFiles(
+    final PlatformFile? file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: const <String>[
         'pdf',
@@ -92,17 +92,9 @@ class MobileDocumentCapture {
         'txt',
       ],
     );
-    if (result == null || result.files.isEmpty) return null;
-    final PlatformFile file = result.files.single;
-    _validateSize(file.size);
-    final Uint8List bytes;
-    if (file.bytes != null) {
-      bytes = file.bytes!;
-    } else if (file.path != null) {
-      bytes = await XFile(file.path!).readAsBytes();
-    } else {
-      throw StateError('The selected document bytes are unavailable.');
-    }
+    if (file == null) return null;
+    _validateSize(await file.length());
+    final Uint8List bytes = await file.readAsBytes();
     _validateSize(bytes.length);
     return CapturedMobileDocument(
       filename: file.name,

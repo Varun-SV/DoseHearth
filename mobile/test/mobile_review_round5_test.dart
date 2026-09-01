@@ -1,4 +1,3 @@
-import 'package:dosehearth_mobile/src/auth/auth_api.dart';
 import 'package:dosehearth_mobile/src/auth/auth_controller.dart';
 import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/auth/auth_storage.dart';
@@ -188,10 +187,11 @@ void main() {
     expect(find.byKey(const Key('regimen-regimen-1')), findsOneWidget);
     expect(find.byKey(const Key('dose-history-record-1')), findsOneWidget);
     expect(find.byKey(const Key('stock-lot-lot-1')), findsOneWidget);
-    expect(find.text('Today'), findsOneWidget);
-    expect(find.text('Medications'), findsOneWidget);
-    expect(find.text('Regimens'), findsOneWidget);
-    expect(find.text('Dose history'), findsOneWidget);
-    expect(find.text('Inventory'), findsOneWidget);
+    // Section headers render their title upper-cased (see SectionHeader).
+    expect(find.text('TODAY'), findsOneWidget);
+    expect(find.text('MEDICATIONS'), findsOneWidget);
+    expect(find.text('REGIMENS'), findsOneWidget);
+    expect(find.text('DOSE HISTORY'), findsOneWidget);
+    expect(find.text('INVENTORY'), findsOneWidget);
   });
 }

@@ -201,6 +201,7 @@ void main() {
   testWidgets(
       'refresh request fetches fresh data without rebuilding authorization',
       (WidgetTester tester) async {
+    mockNativeReminderChannels(tester);
     final session = sessionFor();
     final FakeSecureStore store = FakeSecureStore();
     final _LiveDataApi api = _LiveDataApi();
