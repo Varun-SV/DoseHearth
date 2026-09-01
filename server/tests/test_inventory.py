@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest import TestCase
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from dosehearth.domain.inventory import (
     ConversionGraph,
@@ -134,3 +135,38 @@ class ForecastTests(TestCase):
         # boundary itself rather than crediting a full day's consumption.
         self.assertEqual(result.days_remaining, Decimal("0.25"))
         self.assertEqual(result.projected_runout_at, datetime(2026, 8, 2, 0, 0, tzinfo=UTC))
+
+    def test_tail_extrapolation_expires_a_lot_at_household_local_midnight(self) -> None:
+        # as_of is household-local (Asia/Dhaka, a fixed UTC+06:00 zone); the
+        # one known dose event is expressed with a UTC tzinfo, exactly like a
+        # real occurrence.scheduled_at coming out of the scheduling domain,
+        # so the tail extrapolation resumes from a UTC-tagged instant even
+        # though the household itself is not in UTC.
+        home_zone = ZoneInfo("Asia/Dhaka")
+        as_of = datetime(2026, 8, 1, 18, 0, tzinfo=home_zone)
+        event_instant = as_of.astimezone(UTC)
+        result = forecast_runout(
+            [
+                StockLot(LOT_A, Decimal("20"), "tablet", expires_on=date(2026, 8, 2)),
+                StockLot(LOT_B, Decimal("100"), "tablet"),
+            ],
+            Decimal("10"),
+            "tablet",
+            ConversionGraph(),
+            as_of=as_of,
+            scheduled_consumption=[(event_instant, Decimal("1"))],
+            schedule_continues_beyond_events=True,
+        )
+        # LOT_A expires at the end of 2026-08-02 in the household's own
+        # timezone (2026-08-03T00:00+06:00 = 2026-08-02T18:00Z), 1.25 days
+        # after the event at 2026-08-01T12:00Z. Only 12.5 of its remaining 19
+        # tablets can be taken before it expires, so it contributes exactly
+        # 1.25 days regardless of its own unconsumed remainder; the flat
+        # non-expiring LOT_B then covers the other 10 days at 10/day.
+        #
+        # Computing the expiry boundary in UTC instead (the bug) would give
+        # 2026-08-03T00:00Z -- 1.5 days out -- and a runout 6 hours later.
+        self.assertEqual(result.days_remaining, Decimal("11.25"))
+        self.assertEqual(
+            result.projected_runout_at, datetime(2026, 8, 12, 18, 0, tzinfo=UTC)
+        )

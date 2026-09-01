@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
@@ -93,6 +94,19 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     client: TestClient,
     household: dict,
 ) -> None:
+    # A logged actual routine event must be now-or-past (schemas.py rejects
+    # a future occurred_at) and only retimes a day that has not concluded
+    # relative to real "now" (RoutineAnchor.time_on's in-the-past freeze),
+    # so the one relevant calendar day here can only be today in the
+    # regimen's own timezone -- computed off the real clock rather than
+    # hardcoded, so it stays valid as the suite ages.
+    kolkata = ZoneInfo("Asia/Kolkata")
+    now = datetime.now(UTC)
+    target_date = now.astimezone(kolkata).date()
+    target = target_date.isoformat()
+    previous_day = (target_date - timedelta(days=1)).isoformat()
+    next_day = (target_date + timedelta(days=1)).isoformat()
+
     anchor = client.post(
         "/api/v1/routines/anchors",
         headers=household["headers"],
@@ -107,7 +121,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     override = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": "2026-08-22", "local_time": "21:00:00"},
+        json={"local_date": target, "local_time": "21:00:00"},
     )
     assert override.status_code == 200, override.text
 
@@ -138,29 +152,35 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
                         "offset_minutes": 30,
                         "recurrence": {
                             "kind": "daily",
-                            "anchor_date": "2026-08-22",
+                            "anchor_date": target,
                         },
                     }
                 ],
             },
             "home_timezone": "Asia/Kolkata",
-            "start_at": "2026-08-21T00:00:00Z",
+            "start_at": f"{previous_day}T00:00:00Z",
         },
     )
     assert created.status_code == 201, created.text
 
     params = {
-        "window_start": "2026-08-22T00:00:00Z",
-        "window_end": "2026-08-23T00:00:00Z",
+        "window_start": f"{target}T00:00:00Z",
+        "window_end": f"{next_day}T00:00:00Z",
     }
     planned = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
     assert len(planned) == 1
-    assert planned[0]["nominal_local"] == "2026-08-22T21:30:00"
+    assert planned[0]["nominal_local"] == f"{target}T21:30:00"
     occurrence_id = planned[0]["occurrence_id"]
 
-    actual_utc = datetime(2026, 8, 22, 13, 30, tzinfo=UTC)
+    # Just now (minus a small buffer so it is unambiguously in the past)
+    # rather than a fixed clock time: occurred_at can no longer be a future
+    # timestamp, so it must be derived from the same `now` as target_date.
+    actual_utc = now - timedelta(minutes=1)
+    expected_actual_local = (
+        actual_utc.astimezone(kolkata) + timedelta(minutes=30)
+    ).replace(tzinfo=None)
     routine_device_id = str(uuid4())
     event_payload = {
         "profile_id": household["profile"]["id"],
@@ -195,7 +215,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     actual = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
-    assert actual[0]["nominal_local"] == "2026-08-22T19:30:00"
+    assert actual[0]["nominal_local"] == expected_actual_local.isoformat()
     assert actual[0]["occurrence_id"] == occurrence_id
 
 
@@ -222,17 +242,21 @@ def test_repeated_override_upserts_for_the_same_date_update_in_place(
     assert anchor.status_code == 201, anchor.text
     anchor_id = anchor.json()["id"]
 
+    # A date that has already concluded is rejected outright (see the
+    # override endpoint's own validation), so this exercises the repeated
+    # upsert against a day that is still open.
+    target_date = (datetime.now(UTC) + timedelta(days=2)).date().isoformat()
     first = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": "2026-08-22", "local_time": "21:00:00"},
+        json={"local_date": target_date, "local_time": "21:00:00"},
     )
     assert first.status_code == 200, first.text
 
     second = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": "2026-08-22", "local_time": "22:00:00", "note": "Pushed later"},
+        json={"local_date": target_date, "local_time": "22:00:00", "note": "Pushed later"},
     )
     assert second.status_code == 200, second.text
     assert second.json()["id"] == first.json()["id"]
@@ -243,7 +267,7 @@ def test_repeated_override_upserts_for_the_same_date_update_in_place(
         headers=household["headers"],
     )
     assert overrides.status_code == 200, overrides.text
-    matching = [item for item in overrides.json() if item["local_date"] == "2026-08-22"]
+    matching = [item for item in overrides.json() if item["local_date"] == target_date]
     assert len(matching) == 1
     assert matching[0]["local_time"] == "22:00:00"
     assert matching[0]["note"] == "Pushed later"

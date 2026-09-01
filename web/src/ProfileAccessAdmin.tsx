@@ -9,6 +9,7 @@ import {
   type TravelImpact,
 } from "./api";
 import { AddProfileDialog, Dialog } from "./forms";
+import { zonedDateTimeToIso } from "./RegimenForm";
 
 function profileTypeLabel(profile: Profile): string {
   return profile.profile_type.replace("_", " ");
@@ -104,7 +105,13 @@ export function ProfilesPanel({
   );
 }
 
-export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
+export function RoutineAndTravelPanel({
+  profiles,
+  onChanged,
+}: {
+  profiles: Profile[];
+  onChanged: () => void;
+}) {
   const [anchors, setAnchors] = useState<RoutineAnchor[]>([]);
   const [contexts, setContexts] = useState<TravelContext[]>([]);
   const [addingAnchor, setAddingAnchor] = useState(false);
@@ -130,6 +137,52 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
   const profileName = (id: string) =>
     profiles.find((profile) => profile.id === id)?.display_name ?? "Unknown profile";
 
+  async function endTravelContext(context: TravelContext) {
+    const now = new Date();
+    // toISOString() reports the UTC clock reading. Slicing it and offering
+    // that as a "local date and time" default, then re-parsing the prompt's
+    // answer with `new Date(input)` (which reads a bare string as browser-
+    // local time), shifts the default by the browser's UTC offset -- outside
+    // UTC, "now" is offered as a time in the past. Shifting by the offset
+    // first makes the sliced digits match the local wall clock instead.
+    const localDefault = new Date(now.getTime() - now.getTimezoneOffset() * 60_000)
+      .toISOString()
+      .slice(0, 16);
+    const input = window.prompt(
+      "End this travel context at what local date and time? (YYYY-MM-DDTHH:MM)",
+      localDefault,
+    );
+    if (input === null) return;
+    const parsed = new Date(input);
+    if (Number.isNaN(parsed.getTime())) {
+      setError("Enter a valid date and time to end this travel context.");
+      return;
+    }
+    if (!window.confirm(`End the ${context.timezone} travel context now?`)) return;
+    try {
+      await api.endTravelContext(context.id, { effective_until: parsed.toISOString() });
+      setError(null);
+      await load();
+      onChanged();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not end that travel context.");
+    }
+  }
+
+  async function archiveAnchor(anchor: RoutineAnchor) {
+    if (!window.confirm(`Archive the "${anchor.label}" routine? It will no longer be selectable for new regimens.`)) {
+      return;
+    }
+    try {
+      await api.archiveRoutineAnchor(anchor.id);
+      setError(null);
+      await load();
+      onChanged();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not archive that routine.");
+    }
+  }
+
   return (
     <section className="panel padded admin-subsection">
       <div className="panel-heading">
@@ -153,7 +206,10 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
           {anchors.length === 0 ? <p className="empty-state">No planned routines yet.</p> : anchors.map((anchor) => (
             <article className="context-card" key={anchor.id}>
               <div><strong>{anchor.label}</strong><small>{profileName(anchor.profile_id)} · {anchor.default_local_time.slice(0, 5)}</small></div>
-              <button type="button" onClick={() => setOverriding(anchor)}>Date override</button>
+              <span className="row-actions">
+                <button type="button" onClick={() => setOverriding(anchor)}>Date override</button>
+                <button type="button" onClick={() => void archiveAnchor(anchor)}>Archive</button>
+              </span>
             </article>
           ))}
         </div>
@@ -162,13 +218,16 @@ export function RoutineAndTravelPanel({ profiles }: { profiles: Profile[] }) {
           {contexts.length === 0 ? <p className="empty-state">No travel contexts recorded.</p> : contexts.map((context) => (
             <article className="context-card" key={context.id}>
               <div><strong>{context.timezone}</strong><small>{profileName(context.profile_id)} · {new Date(context.effective_from).toLocaleString()} → {context.effective_until ? new Date(context.effective_until).toLocaleString() : "until ended"}</small></div>
+              {context.effective_until === null && (
+                <button type="button" onClick={() => void endTravelContext(context)}>End trip</button>
+              )}
             </article>
           ))}
         </div>
       </div>
-      {addingAnchor && <RoutineAnchorDialog profiles={profiles} onClose={() => setAddingAnchor(false)} onDone={() => { setAddingAnchor(false); void load(); }} />}
-      {overriding && <RoutineOverrideDialog anchor={overriding} onClose={() => setOverriding(null)} onDone={() => { setOverriding(null); void load(); }} />}
-      {addingTravel && <TravelContextDialog profiles={profiles} onClose={() => setAddingTravel(false)} onDone={() => { setAddingTravel(false); void load(); }} />}
+      {addingAnchor && <RoutineAnchorDialog profiles={profiles} onClose={() => setAddingAnchor(false)} onDone={() => { setAddingAnchor(false); void load(); onChanged(); }} />}
+      {overriding && <RoutineOverrideDialog anchor={overriding} onClose={() => setOverriding(null)} onDone={() => { setOverriding(null); void load(); onChanged(); }} />}
+      {addingTravel && <TravelContextDialog profiles={profiles} onClose={() => setAddingTravel(false)} onDone={() => { setAddingTravel(false); void load(); onChanged(); }} />}
     </section>
   );
 }
@@ -259,22 +318,44 @@ function TravelContextDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   function payload() {
+    const zone = timezone.trim();
     return {
       profile_id: profileId,
-      timezone: timezone.trim(),
-      effective_from: new Date(effectiveFrom).toISOString(),
-      effective_until: effectiveUntil ? new Date(effectiveUntil).toISOString() : null,
+      timezone: zone,
+      // The datetime-local inputs are the destination timezone the manager
+      // is entering, not the browser's own -- interpreting them in the
+      // browser's local timezone would silently shift trip boundaries
+      // whenever the two differ (e.g. setting up a London trip from a
+      // browser running in Asia/Kolkata).
+      effective_from: zonedDateTimeToIso(effectiveFrom, zone),
+      effective_until: effectiveUntil ? zonedDateTimeToIso(effectiveUntil, zone) : null,
       note: note.trim() || null,
     };
   }
   async function preview() {
     setBusy(true);
     setError(null);
+    // isStale stays "never stale" until a request is actually built below;
+    // a synchronous failure to build it (e.g. an incomplete date/time, or a
+    // local time that does not exist at a DST jump in the chosen timezone)
+    // has nothing in flight to be stale against, so the error it raises
+    // must always reach setError.
+    let isStale = () => false;
     try {
-      setImpacts(await api.previewTravelContext(payload()));
+      const request = payload();
+      const requestSignature = JSON.stringify(request);
+      isStale = () => JSON.stringify(payload()) !== requestSignature;
+      const result = await api.previewTravelContext(request);
+      // Inputs may have changed while the request was in flight; the field
+      // handlers already set reviewed=false for that edit, so a stale
+      // response must not overwrite that back to true for a payload it
+      // never actually previewed.
+      if (isStale()) return;
+      setImpacts(result);
       setReviewed(true);
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : "Could not preview travel impact.");
+      if (isStale()) return;
+      setError(caught instanceof Error ? caught.message : "Could not preview travel impact.");
       setReviewed(false);
     } finally {
       setBusy(false);
@@ -287,7 +368,7 @@ function TravelContextDialog({
       await api.createTravelContext(payload());
       onDone();
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : "Could not save travel context.");
+      setError(caught instanceof Error ? caught.message : "Could not save travel context.");
     } finally {
       setBusy(false);
     }

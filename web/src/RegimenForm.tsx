@@ -198,6 +198,47 @@ export function AddRegimenDialog({
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [onClose]);
 
+  // The preview only reflects the schedule as of when "Preview" was last
+  // clicked. Without this, editing any field that feeds buildSchedule() or
+  // the preview request after generating it leaves the stale occurrences on
+  // screen while submission saves the newly edited schedule -- a manager
+  // could activate a regimen whose current values were never actually shown
+  // in the safety preview.
+  useEffect(() => {
+    setPreview([]);
+    setPreviewVariantLabels({});
+    setPreviewError(null);
+  }, [
+    profileId,
+    medicationId,
+    kind,
+    times,
+    weekdays,
+    calendarInterval,
+    specificDates,
+    excludedDates,
+    everyHours,
+    maxDoses,
+    windowHours,
+    minimumGap,
+    cycleOnDays,
+    cycleOffDays,
+    routineAnchorId,
+    relativeOffset,
+    variantLabel,
+    prescribedQuantity,
+    prescribedUnit,
+    inventoryQuantity,
+    inventoryUnit,
+    alternateQuantity,
+    alternateInventoryQuantity,
+    phases,
+    timezone,
+    timezoneBehavior,
+    startAt,
+    endAt,
+  ]);
+
   const profileAnchors = useMemo(
     () => anchors.filter((anchor) => anchor.profile_id === profileId),
     [anchors, profileId],
@@ -369,28 +410,50 @@ export function AddRegimenDialog({
       : zonedDateTimeToIso(endAt, timezone.trim());
   }
 
+  function previewRequest() {
+    const schedule = buildSchedule();
+    const windowStart = new Date(startIso());
+    const windowEnd = new Date(windowStart);
+    windowEnd.setUTCDate(windowEnd.getUTCDate() + 30);
+    // A regimen that ends before the fixed 30-day preview horizon must not
+    // simulate doses past its own end: submission already clamps to
+    // end_at, and the preview a manager reviews before activating should
+    // show the same schedule that will actually run.
+    const end = endIso();
+    const clampedWindowEnd = end !== null && new Date(end) < windowEnd ? new Date(end) : windowEnd;
+    return {
+      schedule,
+      profile_id: profileId,
+      home_timezone: timezone.trim(),
+      timezone_behavior: behavior(),
+      window_start: windowStart.toISOString(),
+      window_end: clampedWindowEnd.toISOString(),
+    };
+  }
+
   async function showPreview() {
     setPreviewing(true);
     setPreviewError(null);
+    // isStale stays "never stale" until a request is actually built below;
+    // a synchronous failure to build it has nothing in flight to be stale
+    // against, so the error it raises must always reach setPreviewError.
+    let isStale = () => false;
     try {
-      const schedule = buildSchedule();
-      const windowStart = new Date(startIso());
-      const windowEnd = new Date(windowStart);
-      windowEnd.setUTCDate(windowEnd.getUTCDate() + 30);
+      const request = previewRequest();
+      const requestSignature = JSON.stringify(request);
+      isStale = () => JSON.stringify(previewRequest()) !== requestSignature;
       setPreviewVariantLabels(Object.fromEntries(
-        schedule.dose_variants.map((variant) => [variant.variant_id, variant.label]),
+        request.schedule.dose_variants.map((variant) => [variant.variant_id, variant.label]),
       ));
-      setPreview(
-        await api.previewSchedule({
-          schedule,
-          profile_id: profileId,
-          home_timezone: timezone.trim(),
-          timezone_behavior: behavior(),
-          window_start: windowStart.toISOString(),
-          window_end: windowEnd.toISOString(),
-        }),
-      );
+      const result = await api.previewSchedule(request);
+      // Inputs may have changed while the request was in flight; the
+      // invalidation effect above already cleared the preview for that
+      // edit, so a stale response must not silently repopulate it with
+      // occurrences for a schedule that is no longer the one on screen.
+      if (isStale()) return;
+      setPreview(result);
     } catch (caught) {
+      if (isStale()) return;
       setPreviewError(caught instanceof Error ? caught.message : "Could not build preview.");
     } finally {
       setPreviewing(false);

@@ -8,6 +8,7 @@ never silently stops or replaces an active regimen.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -18,8 +19,21 @@ from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, RoutineAnchor
-from dosehearth.routers.household import _get_profile, get_medication
-from dosehearth.schemas import RegimenCreate, RegimenResponse, RegimenStop, RelativeScheduleRuleV2
+from dosehearth.routers.household import _get_profile, get_medication, lock_profile
+from dosehearth.routers.routines import lock_anchor
+from dosehearth.schemas import (
+    CalendarScheduleRuleV2,
+    ElapsedScheduleRuleV2,
+    FixedScheduleRule,
+    IntervalScheduleRule,
+    PrnScheduleRule,
+    PrnScheduleRuleV2,
+    RegimenCreate,
+    RegimenResponse,
+    RegimenStop,
+    RelativeScheduleRuleV2,
+    ScheduleRuleV2,
+)
 from dosehearth.services import (
     ServiceError,
     conversion_graph,
@@ -28,6 +42,52 @@ from dosehearth.services import (
 )
 
 router = APIRouter(prefix="/api/v1/regimens", tags=["regimens"])
+
+
+def _v1_compat_schedule_rule(rule: ScheduleRuleV2) -> dict:
+    """Reduce a single V2 rule back to its V1 shape when one exists.
+
+    Legacy clients (including the mobile app's travel-local detection) key
+    off the V1 ``kind`` values. Regimens migrated from V1 now carry a V2
+    ``calendar``/``elapsed_interval``/``prn`` rule that is otherwise
+    identical to the old V1 rule, so translate those back rather than
+    exposing the V2 shape and silently breaking that detection.
+    """
+
+    if (
+        isinstance(rule, CalendarScheduleRuleV2)
+        and rule.recurrence.kind in {"daily", "weekly"}
+        # The V1 fixed rule has no interval field (it is implicitly every
+        # day or every week); an every-N recurrence would silently be
+        # reported to legacy clients as every single day/week.
+        and rule.recurrence.interval == 1
+        and not rule.included_dates
+        and not rule.excluded_dates
+        and rule.active_from is None
+        and rule.active_until is None
+    ):
+        weekdays = (
+            list(range(7))
+            if rule.recurrence.kind == "daily"
+            else sorted(rule.recurrence.weekdays)
+        )
+        return FixedScheduleRule(
+            local_times=rule.local_times,
+            weekdays=weekdays,
+            ambiguous_time_policy=rule.ambiguous_time_policy,
+        ).model_dump(mode="json")
+    if isinstance(rule, ElapsedScheduleRuleV2):
+        return IntervalScheduleRule(
+            anchor_utc=rule.anchor_utc,
+            every_hours=rule.every_minutes / Decimal(60),
+        ).model_dump(mode="json")
+    if isinstance(rule, PrnScheduleRuleV2):
+        return PrnScheduleRule(
+            max_doses=rule.max_doses,
+            rolling_window_hours=rule.rolling_window_hours,
+            minimum_interval_hours=rule.minimum_interval_hours,
+        ).model_dump(mode="json")
+    return rule.model_dump(mode="json")
 
 
 def _to_response(regimen: Regimen) -> RegimenResponse:
@@ -39,7 +99,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         medication_wording=regimen.medication.exact_wording,
         status=regimen.status,
         schedule=schedule,
-        schedule_rule=schedule.rules[0].model_dump(mode="json"),
+        schedule_rule=_v1_compat_schedule_rule(schedule.rules[0]),
         dose_quantity=regimen.dose_quantity,
         dose_unit=regimen.dose_unit,
         home_timezone=regimen.home_timezone,
@@ -49,6 +109,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         start_at=regimen.start_at,
         end_at=regimen.end_at,
         stopped_at=regimen.stopped_at,
+        allowed_actions=regimen.allowed_actions,
     )
 
 
@@ -81,8 +142,9 @@ def create_regimen(
     session: Session = Depends(get_db),
 ) -> RegimenResponse:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     medication = get_medication(session, principal.household_id, payload.medication_id)
-    if profile.archived_at is not None:
+    if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a regimen to an archived profile")
 
     if payload.end_at is not None and payload.end_at <= payload.start_at:
@@ -111,6 +173,14 @@ def create_regimen(
         if isinstance(rule, RelativeScheduleRuleV2)
     }
     if anchor_ids:
+        # Lock in a fixed order (sorted) so two regimens referencing an
+        # overlapping set of anchors can't deadlock against each other.
+        # Without this, one manager archiving an anchor and another
+        # creating a regimen that references it can each validate before
+        # either writes, leaving an active regimen tied to an archived
+        # anchor that is invisible to normal anchor lists.
+        for locked_anchor_id in sorted(anchor_ids):
+            lock_anchor(session, principal.household_id, locked_anchor_id)
         valid_anchor_ids = set(
             session.scalars(
                 select(RoutineAnchor.id).where(
@@ -153,6 +223,7 @@ def create_regimen(
         reminder_policy=payload.reminder_policy.model_dump(mode="json"),
         start_at=payload.start_at,
         end_at=payload.end_at,
+        allowed_actions=payload.allowed_actions,
     )
     session.add(regimen)
     session.flush()

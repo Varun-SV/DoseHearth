@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from dosehearth import db
+from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity import (
+    _legacy_fixed_id,
+)
 from dosehearth.models import InventoryTransaction, StockLot
 
 
@@ -85,6 +88,53 @@ def test_two_devices_cannot_consume_the_same_occurrence_twice(
         )
     assert lot.quantity == Decimal("2.9")
     assert len(consumes) == 1
+
+
+def test_dose_log_accepts_a_pre_upgrade_v1_occurrence_identity(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """A client that queued a dose offline before this household's schedule
+    was migrated from V1 to V2 replays it, once it reconnects, carrying the
+    occurrence identity V1 would have derived and no scheduled_at (a V1
+    client never sent one). The current V2-derived occurrence_id will never
+    match that legacy identity, so the server must recognize it as a legacy
+    identity for one of today's candidates rather than always 422 it."""
+
+    target = _target(client, household, fixed_regimen["id"])
+    legacy_id = _legacy_fixed_id(
+        UUID(target["regimen_id"]),
+        datetime.fromisoformat(target["nominal_local"]),
+        target["timezone"],
+        datetime.fromisoformat(target["scheduled_at"]),
+    )
+    assert str(legacy_id) != target["occurrence_id"]
+
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": str(legacy_id),
+            "action": "taken",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": "30000000-0000-0000-0000-000000000003",
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    # The client-supplied identity (the legacy ID here, matching how any
+    # other client-supplied occurrence_id is persisted verbatim) is kept as
+    # the event's own occurrence_id, but the schedule metadata is the
+    # server's own re-derivation for the matched slot, not anything trusted
+    # from the client.
+    assert body["occurrence_id"] == str(legacy_id)
+    assert body["rule_id"] == target["rule_id"]
+    assert body["dose_variant_id"] == target["dose_variant_id"]
+    assert body["scheduled_at"] == target["scheduled_at"]
+    assert body["nominal_slot"] == target["nominal_local"]
 
 
 def test_taken_to_skipped_is_append_only_and_compensates_stock(

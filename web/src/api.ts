@@ -786,6 +786,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  archiveRoutineAnchor: (anchorId: string) =>
+    request<void>(`/api/v1/routines/anchors/${anchorId}`, { method: "DELETE" }),
+
   travelContexts: (profileId?: string) =>
     request<TravelContext[]>(
       `/api/v1/travel-contexts${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
@@ -811,6 +814,12 @@ export const api = {
     note?: string | null;
   }) =>
     request<TravelImpact[]>("/api/v1/travel-contexts/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  endTravelContext: (contextId: string, payload: { effective_until: string }) =>
+    request<TravelContext>(`/api/v1/travel-contexts/${contextId}/end`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
