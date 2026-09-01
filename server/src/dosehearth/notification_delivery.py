@@ -10,6 +10,7 @@ import ssl
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
@@ -21,8 +22,92 @@ from dosehearth.models import (
     NotificationDelivery,
     NotificationSettings,
 )
+from dosehearth.tenancy import deployment_mode
+from dosehearth.url_validation import resolve_pinned_address
 
 MAX_ATTEMPTS = 5
+
+
+def _pinned_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    """Send a request to ``url`` pinned to its already-validated address.
+
+    Rewrites the request to connect to the literal IP ``resolve_pinned_address``
+    just resolved and checked, rather than letting the transport resolve the
+    hostname again at connect time -- a second, independent resolution could
+    return a different (and unsafe) address than the one just validated,
+    which is exactly the DNS-rebinding gap this closes. The ``Host`` header
+    and, for HTTPS, TLS's SNI/certificate-hostname check are both still
+    pinned to the real hostname via the ``sni_hostname`` extension, so this
+    is transparent to the destination and to certificate verification.
+    """
+
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("request URL has no host")
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    address = resolve_pinned_address(hostname, port)
+    literal = f"[{address}]" if ":" in address else address
+    netloc = f"{literal}:{port}"
+    pinned_url = urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+    headers = httpx.Headers(kwargs.pop("headers", None))
+    headers.setdefault("Host", hostname if port == default_port else f"{hostname}:{port}")
+    extensions = dict(kwargs.pop("extensions", None) or {})
+    if parsed.scheme == "https":
+        extensions["sni_hostname"] = hostname
+    return client.request(method, pinned_url, headers=headers, extensions=extensions, **kwargs)
+
+
+def _connect_pinned_smtp(smtp: smtplib.SMTP, hostname: str, port: int) -> None:
+    """Connect ``smtp`` to ``hostname``'s already-validated, pinned address.
+
+    ``smtplib`` has no public API for "connect to this address but verify
+    TLS against that hostname" the way httpx's ``sni_hostname`` extension
+    does. Its ``connect()`` never touches ``self._host`` (only ``__init__``
+    does), and both ``SMTP.starttls()`` and ``SMTP_SSL._get_socket()`` use
+    ``self._host`` -- not the address just connected to -- as the TLS
+    ``server_hostname``. So constructing the client without a host (which
+    skips its auto-connect), setting ``_host`` to the real hostname
+    ourselves, and then connecting to the pinned address gets the same
+    pinned-connect/real-hostname-verify split httpx gives natively: the
+    resolution that was just validated is the one actually connected to,
+    and the certificate is still checked against the real name.
+    """
+
+    address = resolve_pinned_address(hostname, port)
+    smtp._host = hostname
+    code, message = smtp.connect(address, port)
+    if code != 220:
+        raise smtplib.SMTPConnectError(code, message)
+
+
+def _relay_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    """Send a push-relay request, pinned only in multi-household mode.
+
+    A single-household relay is the household's own choice of
+    infrastructure and may legitimately live on the household's own
+    network, so it is left unrestricted there, same as before. In
+    multi-household mode ``relay_url`` is tenant-controlled but the
+    network it can reach is the shared server's, not necessarily the
+    tenant's own -- so it gets the same DNS-rebinding-safe pinning
+    webhooks always get, regardless of deployment mode.
+    """
+
+    if deployment_mode() == "multi_household":
+        return _pinned_request(client, method, url, **kwargs)
+    return client.request(method, url, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +140,9 @@ def register_push_provider_token(
     owns_client = http_client is None
     client = http_client or httpx.Client(timeout=15, follow_redirects=False)
     try:
-        response = client.post(
+        response = _relay_request(
+            client,
+            "POST",
             settings.relay_url,
             headers=headers,
             json={
@@ -102,7 +189,9 @@ def unregister_push_subscription(
     owns_client = http_client is None
     client = http_client or httpx.Client(timeout=15, follow_redirects=False)
     try:
-        response = client.post(
+        response = _relay_request(
+            client,
+            "POST",
             settings.relay_url,
             headers=headers,
             json={
@@ -137,7 +226,9 @@ def _deliver_push(
         headers["Authorization"] = f"Bearer {settings.relay_token}"
     # No profile, medication, timing, or household identifier leaves the home
     # server. The relay receives only an opaque wake event and device handle.
-    response = client.post(
+    response = _relay_request(
+        client,
+        "POST",
         settings.relay_url,
         headers=headers,
         json={
@@ -161,7 +252,7 @@ def _deliver_webhook(
     if settings.webhook_secret:
         digest = hmac.new(settings.webhook_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
         headers["X-DoseHearth-Signature-256"] = f"sha256={digest}"
-    response = client.post(settings.webhook_url, headers=headers, content=body)
+    response = _pinned_request(client, "POST", settings.webhook_url, headers=headers, content=body)
     response.raise_for_status()
 
 
@@ -183,15 +274,22 @@ def _deliver_smtp(
     )
     context = ssl.create_default_context()
     if settings.smtp_security == "tls":
-        smtp: smtplib.SMTP = smtplib.SMTP_SSL(
-            settings.smtp_host,
-            settings.smtp_port,
-            timeout=15,
-            context=context,
-        )
+        smtp: smtplib.SMTP = smtplib.SMTP_SSL(timeout=15, context=context)
     else:
-        smtp = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15)
+        smtp = smtplib.SMTP(timeout=15)
     try:
+        # A single-household SMTP host is the household's own choice of
+        # infrastructure (self-hosted mail server, LAN relay) and is
+        # connected to normally, exactly as before. In multi-household mode
+        # smtp_host is tenant-controlled but the network it can reach is
+        # the shared server's, not necessarily the tenant's own, so it gets
+        # the same DNS-rebinding-safe pinned connect as relay_url/webhook_url.
+        if deployment_mode() == "multi_household":
+            _connect_pinned_smtp(smtp, settings.smtp_host, settings.smtp_port)
+        else:
+            code, message = smtp.connect(settings.smtp_host, settings.smtp_port)
+            if code != 220:
+                raise smtplib.SMTPConnectError(code, message)
         if settings.smtp_security == "starttls":
             smtp.starttls(context=context)
         if settings.smtp_username:

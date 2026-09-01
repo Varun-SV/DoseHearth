@@ -436,6 +436,18 @@ def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
     _regimen(client, household, channels=["push", "webhook"])
     client.post("/api/v1/reminders/advance", headers=household["headers"])
 
+    # Webhook delivery resolves and pins its destination address before
+    # connecting (see resolve_pinned_address); the reserved, deliberately
+    # unresolvable .example.test domain used throughout this suite would
+    # otherwise fail that real DNS lookup, so it's stubbed to a routable
+    # address here. The Host header -- which _pinned_request preserves as
+    # the real hostname regardless -- is still what MockTransport-received
+    # requests are told apart by below, so this is otherwise invisible.
+    monkeypatch.setattr(
+        "dosehearth.notification_delivery.resolve_pinned_address",
+        lambda hostname, port: "203.0.113.10",
+    )
+
     sent: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -452,10 +464,11 @@ def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
         serialized = request.content.decode("utf-8")
         assert household["profile"]["display_name"] not in serialized
         assert household["medication"]["exact_wording"] not in serialized
-        if request.url.host == "relay.example.test":
+        if request.headers["Host"] == "relay.example.test":
             assert set(body) == {"operation", "wake_event_id", "subscription_handle"}
             assert body["operation"] == "wake"
         else:
+            assert request.headers["Host"] == "hooks.example.test"
             assert set(body) == {"created_at", "event_id", "event_type"}
             assert request.headers["X-DoseHearth-Signature-256"].startswith("sha256=")
 
@@ -480,6 +493,173 @@ def test_webhook_url_rejects_a_private_network_destination(
     )
     assert response.status_code == 422
     assert "webhook_url" in response.json()["detail"]
+
+
+def test_webhook_delivery_rejects_a_dns_rebound_destination(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """webhook_url passes settings-time validation with any normal-looking
+    hostname -- that check has no way to know what the hostname will
+    resolve to. If it later resolves to an internal address, whether it
+    always did or was repointed after being saved (DNS rebinding), actual
+    delivery must still refuse to connect there rather than trusting the
+    stored hostname."""
+
+    settings = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "webhook_enabled": True,
+            "webhook_url": "https://hooks.example.test/dosehearth",
+            "webhook_secret": "hook-secret",
+        },
+    )
+    assert settings.status_code == 200, settings.text
+    _regimen(client, household, channels=["webhook"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    monkeypatch.setattr(
+        "dosehearth.url_validation.socket.getaddrinfo",
+        lambda *args, **kwargs: [(None, None, None, "", ("127.0.0.1", 443))],
+    )
+
+    reached = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reached
+        reached = True
+        return httpx.Response(204)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as outbound,
+        db.session_scope() as session,
+    ):
+        result = process_notification_deliveries(session, http_client=outbound)
+
+    assert reached is False
+    assert result.delivered == 0
+    assert result.failed == 1
+    with db.session_scope() as session:
+        delivery = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "webhook")
+        ).one()
+        assert delivery.status == "pending"
+        assert "loopback" in delivery.last_error
+
+
+def test_single_household_relay_url_and_smtp_host_permit_private_destinations(
+    client: TestClient,
+    manager: dict[str, str],
+) -> None:
+    """A self-hosted push relay or mail server legitimately lives on the
+    household's own network in a single-household deployment, where that
+    network and the server's are the same thing -- so, unlike webhook_url,
+    neither is restricted to non-internal addresses here."""
+
+    response = client.post(
+        "/api/v1/reminders/settings",
+        headers=manager,
+        json={
+            "relay_mode": "self_hosted",
+            "relay_url": "http://127.0.0.1:9000/wake",
+            "smtp_host": "127.0.0.1",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["relay_url"] == "http://127.0.0.1:9000/wake"
+    assert response.json()["smtp_host"] == "127.0.0.1"
+
+
+def test_multi_household_relay_url_rejects_a_private_network_destination(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: Any,
+) -> None:
+    """relay_url is tenant-controlled, but in a shared multi-household
+    deployment the network it can reach is the operator's, not the
+    tenant's own -- the same reasoning that already restricts webhook_url,
+    now applied here too."""
+
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    response = client.post(
+        "/api/v1/reminders/settings",
+        headers=manager,
+        json={
+            "relay_mode": "self_hosted",
+            "relay_url": "http://169.254.169.254/latest/meta-data/",
+        },
+    )
+    assert response.status_code == 422
+    assert "relay_url" in response.json()["detail"]
+
+
+def test_multi_household_smtp_host_rejects_a_private_network_destination(
+    client: TestClient,
+    manager: dict[str, str],
+    monkeypatch: Any,
+) -> None:
+    """Same tenant-egress boundary as relay_url, applied to smtp_host: a
+    tenant's SMTP configuration must not be usable to probe the shared
+    server's own network in multi-household mode."""
+
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    response = client.post(
+        "/api/v1/reminders/settings",
+        headers=manager,
+        json={"smtp_host": "127.0.0.1"},
+    )
+    assert response.status_code == 422
+    assert "smtp_host" in response.json()["detail"]
+
+
+def test_multi_household_smtp_delivery_rejects_a_dns_rebound_destination(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """Closes the same DNS-rebinding gap for smtp_host in multi-household
+    mode that webhook delivery already closes: a hostname that resolves
+    to an internal address at actual send time must not be connected to,
+    even though it passed settings-time validation."""
+
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    settings = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "smtp_enabled": True,
+            "smtp_host": "smtp.example.test",
+            "smtp_from_address": "dosehearth@example.test",
+            "smtp_recipients": ["keep@example.test"],
+        },
+    )
+    assert settings.status_code == 200, settings.text
+    _regimen(client, household, channels=["smtp"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    monkeypatch.setattr(
+        "dosehearth.url_validation.socket.getaddrinfo",
+        lambda *args, **kwargs: [(None, None, None, "", ("127.0.0.1", 587))],
+    )
+
+    with db.session_scope() as session:
+        result = process_notification_deliveries(session)
+
+    assert result.delivered == 0
+    assert result.failed == 1
+    with db.session_scope() as session:
+        delivery = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "smtp")
+        ).one()
+        assert delivery.status == "pending"
+        assert "loopback" in delivery.last_error
 
 
 def test_hosted_relay_requires_https(

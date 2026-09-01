@@ -46,7 +46,8 @@ from dosehearth.services import (
     record_audit,
     record_reminder_interaction,
 )
-from dosehearth.url_validation import normalize_http_url
+from dosehearth.tenancy import deployment_mode
+from dosehearth.url_validation import normalize_http_url, unsafe_tenant_host_reason
 
 router = APIRouter(prefix="/api/v1/reminders", tags=["reminders and escalation"])
 
@@ -457,7 +458,17 @@ def update_notification_settings(
         else:
             try:
                 normalized = normalize_http_url(
-                    raw, field_name="relay_url", allow_path=True
+                    raw,
+                    field_name="relay_url",
+                    allow_path=True,
+                    # A single-household relay is the household's own
+                    # infrastructure choice and may legitimately live on
+                    # its own network. In multi-household mode relay_url is
+                    # tenant-controlled but the network it can reach is the
+                    # shared server's, not necessarily the tenant's own, so
+                    # it gets the same internal-destination block
+                    # webhook_url always has.
+                    block_internal_destinations=deployment_mode() == "multi_household",
                 )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
@@ -495,6 +506,14 @@ def update_notification_settings(
             setattr(row, name, cleaned)
     if "smtp_host" in fields:
         smtp_host = _clean(payload.smtp_host)
+        # Same tenant-egress boundary as relay_url above: a self-hosted mail
+        # server on the household's own network is fine in single-household
+        # mode, but in multi-household mode smtp_host is tenant-controlled
+        # and must not be usable to probe the shared server's own network.
+        if smtp_host is not None and deployment_mode() == "multi_household":
+            reason = unsafe_tenant_host_reason(smtp_host)
+            if reason is not None:
+                raise HTTPException(status_code=422, detail=f"smtp_host {reason}")
         if smtp_host != row.smtp_host and smtp_password_replacement is None:
             row.smtp_password = None
         row.smtp_host = smtp_host
