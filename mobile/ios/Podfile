@@ -34,6 +34,15 @@ require File.expand_path(
 flutter_ios_podfile_setup
 
 target 'Runner' do
+  # firebase_core/firebase_messaging pull in Swift pods (FirebaseCoreInternal)
+  # that depend on GoogleUtilities, which doesn't define Swift modules of its
+  # own. Building as static libraries (this project's default -- no
+  # `use_frameworks!`) then fails outright: "The following Swift pods cannot
+  # yet be integrated as static libraries ... GoogleUtilities, which does not
+  # define modules." `use_modular_headers!` is CocoaPods' own documented fix:
+  # it makes every pod (Swift and Objective-C alike) generate a module map,
+  # without switching this target to dynamic frameworks.
+  use_modular_headers!
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   pod 'GoogleMLKit/TextRecognitionChinese', '~> 9.0.0'
   pod 'GoogleMLKit/TextRecognitionDevanagari', '~> 9.0.0'

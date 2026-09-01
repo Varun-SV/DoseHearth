@@ -469,6 +469,26 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Provision OpenSSL for the arm64 Rust build (cryptography wheel)
+        # cryptography has shipped no win_arm64 wheel since 46.0.4 (confirmed
+        # against PyPI's own package index), so `pip install` on this leg
+        # always falls back to building it from source. The Rust toolchain
+        # itself is preinstalled on windows-11-arm runners, but openssl-sys
+        # has nothing to link against without an OpenSSL installation, and
+        # fails with "Could not find directory of OpenSSL installation".
+        # vcpkg is preinstalled on GitHub's Windows runners at
+        # $VCPKG_INSTALLATION_ROOT; the *-static-md triplet links OpenSSL
+        # statically against the same dynamic CRT Python itself uses, so the
+        # resulting wheel (and the PyInstaller executable built from it)
+        # needs no OpenSSL DLL alongside it at runtime.
+        if: matrix.architecture == 'arm64'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:arm64-windows-static-md
+          $Triplet = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed\arm64-windows-static-md'
+          if (-not (Test-Path $Triplet)) { throw "vcpkg did not produce $Triplet" }
+          "OPENSSL_DIR=$Triplet" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENSSL_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build and smoke-test the real native server runtime
         shell: pwsh
         run: |
