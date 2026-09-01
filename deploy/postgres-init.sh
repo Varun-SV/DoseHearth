@@ -66,7 +66,24 @@ SELECT format(
 -- without owning it (a plain GRANT does not cover schema-changing DDL).
 -- Idempotent: once ownership has moved to the migration role, this is a
 -- no-op on every later run.
-SELECT format('REASSIGN OWNED BY %I TO %I', :'admin_user', :'migration_user') \gexec
+--
+-- REASSIGN OWNED BY admin_user, not just ALTER TABLE, would also try to
+-- touch objects "required by the database system": when POSTGRES_USER
+-- names this role, the official postgres image makes it the cluster's
+-- initdb bootstrap superuser, which pins ownership of core catalog
+-- objects that can never be reassigned -- REASSIGN OWNED BY fails
+-- outright the moment it reaches one of those, even on a brand-new
+-- volume. Reassign only the specific public-schema objects this script
+-- actually needs moved instead.
+SELECT format('ALTER SCHEMA public OWNER TO %I', :'migration_user')
+WHERE EXISTS (
+  SELECT FROM pg_namespace n
+  JOIN pg_roles r ON r.oid = n.nspowner
+  WHERE n.nspname = 'public' AND r.rolname = :'admin_user'
+) \gexec
+SELECT format('ALTER TABLE %I.%I OWNER TO %I', schemaname, tablename, :'migration_user')
+FROM pg_tables
+WHERE schemaname = 'public' AND tableowner = :'admin_user' \gexec
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SELECT format(
