@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import httpx
 import pytest
 
-from dosehearth.document_extraction import structured_field_proposals
+from dosehearth.document_extraction import (
+    MAX_OCR_PDF_PAGES,
+    ExtractionError,
+    run_local_ocr,
+    structured_field_proposals,
+)
 
 
 def test_a_nonnumeric_page_number_from_the_model_does_not_raise(
@@ -64,3 +70,39 @@ def test_a_nonnumeric_page_number_from_the_model_does_not_raise(
             "warnings": [],
         }
     ]
+
+
+def test_pdf_ocr_refuses_a_document_with_too_many_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A compact PDF can still declare thousands of pages. run_local_ocr must
+    reject it based on pdfinfo's cheap page-count read and never invoke
+    pdftoppm (which would render, and then OCR, every one of them) --
+    otherwise one tenant's upload can exhaust shared CPU/disk."""
+
+    monkeypatch.setattr(
+        "dosehearth.document_extraction.shutil.which",
+        lambda name: f"/usr/bin/{name}",
+    )
+
+    rendered: list[list[str]] = []
+
+    def fake_run(
+        command: list[str], *, check: bool, capture_output: bool, text: bool, timeout: int
+    ) -> subprocess.CompletedProcess[str]:
+        del check, capture_output, text, timeout
+        if command[0] == "pdfinfo":
+            return subprocess.CompletedProcess(
+                command, 0, stdout="Pages:          9999\n", stderr=""
+            )
+        rendered.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("dosehearth.document_extraction.subprocess.run", fake_run)
+
+    with pytest.raises(ExtractionError) as excinfo:
+        run_local_ocr(b"%PDF-1.4 fake", "application/pdf", None)
+
+    assert excinfo.value.code == "too_many_pages"
+    assert str(MAX_OCR_PDF_PAGES) in str(excinfo.value)
+    assert rendered == [], "pdftoppm must not run once the page count is rejected"

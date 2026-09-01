@@ -175,6 +175,7 @@ def update_backup_settings(
         )
     row = _settings(session, principal.household_id)
     fields = payload.model_fields_set
+    previous_interval_hours = row.interval_hours
     for name in (
         "enabled",
         "interval_hours",
@@ -236,7 +237,17 @@ def update_backup_settings(
         raise HTTPException(status_code=422, detail="WebDAV backup URL must use HTTPS")
     if row.s3_endpoint and not row.s3_endpoint.startswith("https://"):
         raise HTTPException(status_code=422, detail="S3 endpoint must use HTTPS")
-    if row.enabled and row.next_run_at is None:
+    interval_changed = (
+        "interval_hours" in fields
+        and payload.interval_hours is not None
+        and payload.interval_hours != previous_interval_hours
+    )
+    if row.enabled and (row.next_run_at is None or interval_changed):
+        # A change to interval_hours must retime the next run from now,
+        # not just seed it when there wasn't one yet: otherwise switching
+        # a monthly schedule to hourly leaves the next backup up to a
+        # month away, and switching hourly to monthly still fires an
+        # unexpectedly near-term backup off the old deadline.
         row.next_run_at = datetime.now(UTC) + timedelta(hours=row.interval_hours)
     if not row.enabled:
         row.next_run_at = None

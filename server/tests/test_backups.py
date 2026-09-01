@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -444,3 +444,40 @@ def test_pre_upgrade_backup_is_skipped_for_a_genuinely_empty_database(
     monkeypatch.setattr(api, "create_verified_backup", fail_if_called)
 
     api._verified_pre_upgrade_backup()
+
+
+def test_changing_the_backup_interval_retimes_the_next_run(
+    client: TestClient,
+    manager: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    """Once backups are enabled, next_run_at is already non-null, so a naive
+    "only set it if it was None" guard leaves a changed interval pointing at
+    the old deadline -- switching monthly to hourly would leave the next
+    backup up to a month away, and hourly to monthly would still fire an
+    unexpectedly near-term run."""
+
+    configured = client.post(
+        "/api/v1/backups/settings",
+        headers=manager,
+        json={
+            "enabled": True,
+            "interval_hours": 24 * 30,
+            "retention_count": 3,
+            "local_directory": str(tmp_path),
+            "encryption_passphrase": PASSPHRASE,
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    monthly_next_run = datetime.fromisoformat(configured.json()["next_run_at"])
+
+    updated = client.post(
+        "/api/v1/backups/settings",
+        headers=manager,
+        json={"interval_hours": 1},
+    )
+    assert updated.status_code == 200, updated.text
+    hourly_next_run = datetime.fromisoformat(updated.json()["next_run_at"])
+
+    assert hourly_next_run < monthly_next_run
+    assert hourly_next_run <= datetime.now(UTC) + timedelta(hours=1, minutes=1)

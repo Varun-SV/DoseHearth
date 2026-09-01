@@ -172,6 +172,58 @@ def test_prescription_requires_field_review_approval_and_explicit_activation(
     assert activated.json()["prescription_version_id"] == draft.json()["id"]
 
 
+def test_two_drafts_for_the_same_profile_get_distinct_version_numbers(
+    client: TestClient,
+    household: dict,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """create_prescription_draft computes the next version_number as
+    MAX(version_number) + 1 for the profile. Without locking the profile row
+    first, two drafts created back to back for the same profile could each
+    read the same max and collide on the unique (household_id, profile_id,
+    version_number) constraint instead of getting 1 and 2."""
+
+    monkeypatch.setenv("DOSEHEARTH_DOCUMENT_DIR", str(tmp_path / "documents"))
+    required = {
+        "subject": "Amma",
+        "medication_exact_wording": household["medication"]["exact_wording"],
+        "dose_quantity": "1",
+        "dose_unit": "tablet",
+        "schedule": {"kind": "fixed", "local_times": ["08:00"]},
+    }
+    version_numbers = []
+    for index in range(2):
+        document = _upload(
+            client,
+            household["headers"],
+            household["profile"]["id"],
+            f"Reviewed prescription source {index}".encode(),
+        )
+        for field_key, value in required.items():
+            created = client.post(
+                f"/api/v1/documents/{document['id']}/fields",
+                headers=household["headers"],
+                json={"field_key": field_key, "raw_text": str(value), "candidate": value},
+            )
+            assert created.status_code == 201, created.text
+            reviewed = client.post(
+                f"/api/v1/documents/{document['id']}/fields/{created.json()['id']}/review",
+                headers=household["headers"],
+                json={"decision": "confirmed"},
+            )
+            assert reviewed.status_code == 200, reviewed.text
+
+        draft = client.post(
+            f"/api/v1/documents/{document['id']}/prescription-draft",
+            headers=household["headers"],
+        )
+        assert draft.status_code == 201, draft.text
+        version_numbers.append(draft.json()["version_number"])
+
+    assert version_numbers == [1, 2]
+
+
 def _reviewed_prescription_draft(
     client: TestClient,
     household: dict,

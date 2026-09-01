@@ -146,6 +146,14 @@ class IoDoseHearthDataApi
       queryParameters: <String, String>{
         'window_start': now.subtract(maxReminderPastHorizon).toIso8601String(),
         'window_end': now.add(futureHorizon).toIso8601String(),
+        // Without this, a travel_local regimen with no persisted travel
+        // context for part of the window falls back to its home timezone
+        // instead of being omitted, so this offline-first client would
+        // install native reminders at those home-zone instants while the
+        // rest of the app (mobile_data_controller's todayUnavailableReason
+        // detection) assumes unresolved travel-local doses never arrive
+        // here at all.
+        'omit_unresolved_travel_local': 'true',
       },
     );
     return (await _getList(uri.toString(), accessToken))

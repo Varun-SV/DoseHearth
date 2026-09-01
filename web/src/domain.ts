@@ -14,6 +14,25 @@ export function hasGrantedAction(profileScope: ProfileScope | null, action: stri
   return profileScope?.capabilities.some((capability) => capability.actions.includes(action)) ?? false;
 }
 
+/**
+ * Whether `action` is granted on the specific `profileId`, unlike
+ * hasGrantedAction's "on at least one profile" check. Dose-mutation controls
+ * are rendered per occurrence, each tied to one profile, and the server
+ * authorizes log_dose per profile -- a grant on a different profile the
+ * caller can see must not unlock controls for this one.
+ */
+export function hasGrantedActionForProfile(
+  profileScope: ProfileScope | null,
+  profileId: string,
+  action: string,
+): boolean {
+  return (
+    profileScope?.capabilities.some(
+      (capability) => capability.profile_id === profileId && capability.actions.includes(action),
+    ) ?? false
+  );
+}
+
 export function inventoryState(daysRemaining: number | null): InventoryState {
   if (daysRemaining === null || !Number.isFinite(daysRemaining)) return "unknown";
   if (daysRemaining <= 3) return "critical";

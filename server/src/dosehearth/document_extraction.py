@@ -60,6 +60,21 @@ def _run(command: list[str], *, timeout: int = 120) -> subprocess.CompletedProce
         ) from exc
 
 
+MAX_OCR_PDF_PAGES = 25
+
+
+def _pdf_page_count(path: Path) -> int | None:
+    result = _run(["pdfinfo", str(path)], timeout=30)
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "Pages":
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
 def _tesseract_version() -> str:
     result = _run(["tesseract", "--version"], timeout=10)
     first = (result.stdout or result.stderr).splitlines()
@@ -168,8 +183,38 @@ def run_local_ocr(data: bytes, media_type: str, locale: str | None) -> OcrResult
                 raise ExtractionError(
                     "engine_unavailable", "Poppler pdftoppm is required for local PDF OCR"
                 )
+            if shutil.which("pdfinfo") is None:
+                raise ExtractionError(
+                    "engine_unavailable", "Poppler pdfinfo is required for local PDF OCR"
+                )
+            # The upload-byte limit doesn't bound page count: a small,
+            # highly-compressible PDF can still declare thousands of pages,
+            # each of which this function would otherwise render and run
+            # through a separate 180s Tesseract pass. Read the declared page
+            # count from the PDF's metadata (cheap -- doesn't decompress page
+            # content) and refuse to OCR anything past a page count no real
+            # prescription or document needs, instead of silently rendering
+            # (and paying CPU/disk for) however many pages a caller submits.
+            page_count = _pdf_page_count(source)
+            if page_count is None or page_count > MAX_OCR_PDF_PAGES:
+                raise ExtractionError(
+                    "too_many_pages",
+                    f"document has too many pages for local OCR (limit {MAX_OCR_PDF_PAGES})",
+                )
             prefix = root / "page"
-            _run(["pdftoppm", "-png", "-r", "200", str(source), str(prefix)], timeout=240)
+            _run(
+                [
+                    "pdftoppm",
+                    "-png",
+                    "-r",
+                    "200",
+                    "-l",
+                    str(MAX_OCR_PDF_PAGES),
+                    str(source),
+                    str(prefix),
+                ],
+                timeout=240,
+            )
             pages = sorted(root.glob("page-*.png"))
         elif media_type in {"image/heic", "image/heif"}:
             converter = shutil.which("magick") or shutil.which("convert")

@@ -5,6 +5,7 @@ import {
   doseStatusLabel,
   formatDaysRemaining,
   hasGrantedAction,
+  hasGrantedActionForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -218,5 +219,38 @@ describe("hasGrantedAction", () => {
 
   it("is false before the profile scope has loaded", () => {
     expect(hasGrantedAction(null, "view_documents")).toBe(false);
+  });
+});
+
+describe("hasGrantedActionForProfile", () => {
+  const twoProfileScope: ProfileScope = {
+    mode: "delegated",
+    profile_ids: ["profile-1", "profile-2"],
+    capabilities: [
+      {
+        profile_id: "profile-1",
+        actions: ["view_schedule", "log_dose"],
+        record_categories: [],
+        expires_at: null,
+      },
+      {
+        profile_id: "profile-2",
+        actions: ["view_schedule"],
+        record_categories: [],
+        expires_at: null,
+      },
+    ],
+  };
+
+  it("is true when the action is granted on that specific profile", () => {
+    expect(hasGrantedActionForProfile(twoProfileScope, "profile-1", "log_dose")).toBe(true);
+  });
+
+  it("is false when the action is granted on a different profile only", () => {
+    expect(hasGrantedActionForProfile(twoProfileScope, "profile-2", "log_dose")).toBe(false);
+  });
+
+  it("is false before the profile scope has loaded", () => {
+    expect(hasGrantedActionForProfile(null, "profile-1", "log_dose")).toBe(false);
   });
 });

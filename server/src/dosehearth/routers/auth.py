@@ -166,6 +166,22 @@ def run_setup(
     this returns 409 so an exposed server cannot be claimed by a stranger.
     """
 
+    if os.getenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household") == "multi_household":
+        # household_exists() checks whether ANY household exists anywhere in
+        # the cluster, which is meaningless here: a multi-household server is
+        # expected to gain new tenants over its lifetime through the
+        # supervised `dosehearth-server tenant create` path. Without this
+        # check, a fresh multi-household deployment is briefly wide open --
+        # before the operator provisions the first tenant, household_exists()
+        # is false and this endpoint is unauthenticated, so any network
+        # caller can create a household and manager session, claiming the
+        # first tenant themselves.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="self-service setup is disabled in multi-household mode; "
+            "use `dosehearth-server tenant create`",
+        )
+
     if household_exists(session):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

@@ -22,6 +22,7 @@ import {
   formatDaysRemaining,
   formatTime,
   hasGrantedAction,
+  hasGrantedActionForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -422,6 +423,13 @@ export function App() {
   const canUploadDocuments = canManage || hasGrantedAction(profileScope, "upload_documents");
   const canViewRecordExports = canManage || hasGrantedAction(profileScope, "view_records");
   const canAccessRecords = canViewDocuments || canUploadDocuments || canViewRecordExports;
+  // A caregiver or guest can be granted view_schedule without log_dose, and
+  // the server rejects a dose mutation for a profile that grant doesn't
+  // cover. Managers administer every profile; members log doses for their
+  // own linked profile (the only one view_schedule ever returns them). Both
+  // still need the per-profile check for a caregiver/guest's own grant.
+  const canLogDoseFor = (profileId: string) =>
+    canManage || role === "member" || hasGrantedActionForProfile(profileScope, profileId, "log_dose");
   const displayName = session?.display_name ?? "You";
 
   return (
@@ -538,7 +546,11 @@ export function App() {
           <Inventory
             medications={data.medications}
             lots={data.lots}
-            canManage={role === "manager" || role === "member"}
+            canManage={
+              role === "manager" ||
+              role === "member" ||
+              hasGrantedAction(profileScope, "manage_inventory")
+            }
             onChanged={() => load(role)}
           />
         ) : view === "records" && canAccessRecords ? (
@@ -717,16 +729,18 @@ export function App() {
                       {isResolved(dose.status) ? (
                         <span className="row-actions">
                           <span className="row-state">{doseStatusLabel(dose.status)}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void logDose(dose, dose.status === "taken" ? "skipped" : "taken")
-                            }
-                          >
-                            Correct to {dose.status === "taken" ? "skipped" : "taken"}
-                          </button>
+                          {canLogDoseFor(dose.profile_id) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void logDose(dose, dose.status === "taken" ? "skipped" : "taken")
+                              }
+                            >
+                              Correct to {dose.status === "taken" ? "skipped" : "taken"}
+                            </button>
+                          )}
                         </span>
-                      ) : (
+                      ) : canLogDoseFor(dose.profile_id) ? (
                         <span className="row-actions">
                           <button
                             className="primary-button small"
@@ -757,6 +771,10 @@ export function App() {
                             <option value="vomited">Vomited</option>
                             <option value="other">Other recorded outcome</option>
                           </select>
+                        </span>
+                      ) : (
+                        <span className="row-actions">
+                          <span className="row-state">{doseStatusLabel(dose.status)}</span>
                         </span>
                       )}
                     </div>

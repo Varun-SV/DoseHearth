@@ -44,6 +44,7 @@ from dosehearth.models import (
     PrescriptionVersion,
     Profile,
 )
+from dosehearth.routers.household import lock_profile
 from dosehearth.routers.regimens import create_regimen_record
 from dosehearth.schemas import RegimenCreate, RegimenResponse, ScheduleRule
 from dosehearth.services import record_audit
@@ -659,6 +660,13 @@ def create_prescription_draft(
                 "missing_fields": missing,
             },
         )
+    # Two concurrent drafts for the same profile can otherwise both read the
+    # same MAX(version_number) and pick the same next number, tripping the
+    # unique (household_id, profile_id, version_number) constraint as an
+    # unhandled integrity error. Locking the profile row first serializes
+    # this read-then-insert the same way regimen creation and travel-context
+    # creation already do for their own profile-scoped races.
+    lock_profile(session, principal.household_id, document.profile_id)
     next_version = (
         session.scalar(
             select(func.max(PrescriptionVersion.version_number)).where(

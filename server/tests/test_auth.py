@@ -246,3 +246,26 @@ def test_unknown_household_slug_pays_the_same_verification_cost_as_a_wrong_passw
     )
     assert response.status_code == 401
     assert verifications, "expected the unknown-slug path to run a password verification"
+
+
+def test_setup_is_disabled_in_multi_household_mode(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before an operator provisions the first tenant, household_exists() is
+    false, so without this check /setup is unauthenticated and open: any
+    network caller could create a household and manager session themselves,
+    bypassing the supervised `dosehearth-server tenant create` path."""
+
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    response = client.post(
+        "/api/v1/setup",
+        json={
+            "household_name": "Squatter Household",
+            "default_timezone": "UTC",
+            "manager_login_name": "manager",
+            "manager_display_name": "Manager",
+            "manager_password": "correct-horse-battery",
+        },
+    )
+    assert response.status_code == 403
