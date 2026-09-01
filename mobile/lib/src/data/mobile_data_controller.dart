@@ -755,6 +755,7 @@ class MobileDataController extends ChangeNotifier {
     MobileScheduledDose dose,
     DoseResolution resolution, {
     String? note,
+    DateTime? occurredAt,
     String? sourceActionId,
     bool synchronize = true,
   }) async {
@@ -786,7 +787,12 @@ class MobileDataController extends ChangeNotifier {
         scheduledAt: dose.scheduledAt,
         expectedRevision: dose.resolutionRevision,
         resolution: resolution,
-        occurredAt: DateTime.now().toUtc(),
+        // A drained native "Taken" action carries the instant the household
+        // actually acted on the notification, not now (when this device
+        // finally got around to processing it) -- the same reasoning
+        // applyDoseConflictAsCorrection above preserves an original
+        // administration time for.
+        occurredAt: occurredAt?.toUtc() ?? DateTime.now().toUtc(),
         reason: note,
         sourceActionId: sourceActionId,
       );
@@ -878,9 +884,15 @@ class MobileDataController extends ChangeNotifier {
     );
     if (!saved) return false;
     try {
+      // The native alarm must fire at the absolute `until` deadline, not
+      // `duration` after this call: when a queued native snooze action is
+      // drained after the app was backgrounded, `moment` is the original
+      // press time, long past by the time this runs, and rescheduling from
+      // it would restart the full snooze duration instead of honoring
+      // whatever time is actually left before `until`.
       await _reminderGateway?.snoozeOccurrence(
         dose.occurrenceId,
-        until.difference(moment),
+        until.difference(DateTime.now().toUtc()),
       );
     } on Object {
       _message =
@@ -968,6 +980,7 @@ class MobileDataController extends ChangeNotifier {
       return resolveDose(
         dose,
         DoseResolution.taken,
+        occurredAt: occurredAt,
         sourceActionId: sourceActionId,
         synchronize: synchronize,
       );

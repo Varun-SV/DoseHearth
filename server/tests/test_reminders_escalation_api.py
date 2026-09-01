@@ -483,6 +483,60 @@ def test_changing_relay_cancels_pending_push_deliveries_for_the_old_relay(
         assert delivery.status == "cancelled"
 
 
+def test_removing_an_smtp_recipient_cancels_their_pending_delivery(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The delivery worker retries a pending row using its own stored
+    recipient_key, never rechecking current settings -- a recipient removed
+    from the household's SMTP list must not keep receiving mail queued
+    before the removal, while a recipient who stays configured is
+    unaffected."""
+
+    client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "smtp_enabled": True,
+            "smtp_host": "smtp.example.test",
+            "smtp_from_address": "dosehearth@example.test",
+            "smtp_recipients": ["keep@example.test", "remove@example.test"],
+        },
+    )
+    _regimen(client, household, channels=["smtp"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    with db.session_scope() as session:
+        deliveries = list(
+            session.scalars(
+                select(NotificationDelivery).where(NotificationDelivery.channel == "smtp")
+            )
+        )
+        assert {item.recipient_key for item in deliveries} == {
+            "keep@example.test",
+            "remove@example.test",
+        }
+        assert all(item.status == "pending" for item in deliveries)
+
+    updated = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={"smtp_recipients": ["keep@example.test"]},
+    )
+    assert updated.status_code == 200, updated.text
+
+    with db.session_scope() as session:
+        by_recipient = {
+            item.recipient_key: item
+            for item in session.scalars(
+                select(NotificationDelivery).where(NotificationDelivery.channel == "smtp")
+            )
+        }
+        assert by_recipient["remove@example.test"].status == "cancelled"
+        assert by_recipient["keep@example.test"].status == "pending"
+
+
 def test_webhook_requires_signing_and_smtp_password_is_not_reused_for_new_host(
     client: TestClient,
     manager: dict[str, str],

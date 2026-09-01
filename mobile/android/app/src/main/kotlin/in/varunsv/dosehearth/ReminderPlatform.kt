@@ -337,6 +337,12 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val occurrenceId = intent.getStringExtra(MainActivity.EXTRA_OCCURRENCE_ID) ?: return
         val record = ReminderStore(context).get(occurrenceId) ?: return
+        // Nothing is actually displayed once notification authorization has
+        // been revoked -- ReminderNotification.show() below already no-ops
+        // in that case -- so recording a "shown"/"re_alerted" delivery and
+        // consuming a re-alert slot here would desync the server's record
+        // of what the household actually saw from what really happened.
+        if (!ReminderNotification.notificationsAuthorized(context)) return
         val isReAlert = record.hasBeenShown
         ReminderActionStore(context).append(
             ReminderActionRecord(

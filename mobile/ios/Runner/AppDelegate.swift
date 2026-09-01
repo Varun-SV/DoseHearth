@@ -396,13 +396,24 @@ private struct NativeReminderAction {
     let hasBeenShown = (item["hasBeenShown"] as? Bool) ?? false
     let remainingReAlerts = max(0, maxReAlerts - currentCount)
     let requestCount = hasBeenShown ? remainingReAlerts : remainingReAlerts + 1
+    // Offset 0 is reserved for the "shown" notification, fired at most once
+    // per occurrence. Once it has fired, each subsequent re-alert claims
+    // the next offset that has never been used before (1 + however many
+    // re-alerts have already happened) instead of restarting from 0:
+    // rebuilding the schedule (e.g. after a server sync updates
+    // hasBeenShown/reAlertCount) must not reissue an already-delivered
+    // identifier under a different deliveryAction, or the server rejects
+    // the resulting upload as a mismatch against what it already recorded
+    // for that same event ID.
+    let startOffset = hasBeenShown ? 1 + currentCount : 0
     let scheduledDate = Date(timeIntervalSince1970: millis / 1000)
     let firstFire = max(referenceDate.addingTimeInterval(1), scheduledDate)
     var result: [(Date, UNNotificationRequest)] = []
-    for offset in 0..<requestCount {
+    for index in 0..<requestCount {
+      let offset = startOffset + index
       let identifier = "dosehearth.\(id).\(offset)"
       if excludedIdentifiers.contains(identifier) { continue }
-      let fire = firstFire.addingTimeInterval(Double(offset) * interval)
+      let fire = firstFire.addingTimeInterval(Double(index) * interval)
       let content = UNMutableNotificationContent()
       content.title = "DoseHearth reminder"
       content.body = "Open DoseHearth to resolve this dose."
@@ -410,7 +421,7 @@ private struct NativeReminderAction {
       content.categoryIdentifier = reminderCategory(for: item)
       content.userInfo = [
         "occurrenceId": id,
-        "deliveryAction": offset == 0 && !hasBeenShown ? "shown" : "re_alerted",
+        "deliveryAction": index == 0 && !hasBeenShown ? "shown" : "re_alerted",
       ]
       let trigger = UNTimeIntervalNotificationTrigger(
         timeInterval: max(1, fire.timeIntervalSinceNow),

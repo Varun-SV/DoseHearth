@@ -390,6 +390,7 @@ def update_notification_settings(
     fields = payload.model_fields_set
     previous_relay_mode = row.relay_mode
     previous_relay_url = row.relay_url
+    previous_smtp_recipients = list(row.smtp_recipients)
     relay_token_replacement = (
         _clean(payload.relay_token) if "relay_token" in fields else None
     )
@@ -536,6 +537,22 @@ def update_notification_settings(
             ):
                 delivery.status = "cancelled"
                 delivery.last_error = "push relay changed before delivery"
+    removed_smtp_recipients = set(previous_smtp_recipients) - set(row.smtp_recipients)
+    if removed_smtp_recipients:
+        # The delivery worker retries a pending row using its own stored
+        # recipient_key, never rechecking current settings -- a removed
+        # recipient (no longer wanted, or simply mistyped and corrected)
+        # would otherwise keep receiving mail indefinitely.
+        for delivery in session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.household_id == principal.household_id,
+                NotificationDelivery.channel == "smtp",
+                NotificationDelivery.status == "pending",
+                NotificationDelivery.recipient_key.in_(removed_smtp_recipients),
+            )
+        ):
+            delivery.status = "cancelled"
+            delivery.last_error = "recipient removed from SMTP settings before delivery"
     household = session.get(Household, principal.household_id)
     if household is not None:
         household.push_relay_enabled = row.relay_mode != "disabled"
