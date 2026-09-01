@@ -465,15 +465,36 @@ class MobileDataController extends ChangeNotifier {
       _snapshotPersisted = false;
       _notify();
 
+      // The cache write and the native reminder replacement are independent
+      // failure domains: the server snapshot above is already authoritative,
+      // so a cache-save failure must not also skip replacing native alarms
+      // (they would otherwise keep firing for removed/rescheduled doses,
+      // and newly returned doses would get no local reminder at all until a
+      // later cache write happened to succeed).
+      bool cacheSaveFailed = false;
       try {
         await _cache.save(session, next, stillValid: () => _valid);
         if (!_valid) return;
         _snapshotPersisted = true;
+      } on Object {
+        cacheSaveFailed = true;
+      }
+      if (!_valid) return;
+
+      bool nativeReplaceFailed = false;
+      try {
         await _replaceNativeReminderSchedule(next);
       } on Object {
-        if (!_valid) return;
-        _message =
-            'Live server data is shown, but the encrypted offline cache could not be updated.';
+        nativeReplaceFailed = true;
+      }
+      if (!_valid) return;
+
+      if (cacheSaveFailed || nativeReplaceFailed) {
+        final List<String> problems = <String>[
+          if (cacheSaveFailed) 'the encrypted offline cache could not be updated',
+          if (nativeReplaceFailed) 'this device could not refresh its local reminders',
+        ];
+        _message = 'Live server data is shown, but ${problems.join(' and ')}.';
       }
     } on AuthApiNetworkException catch (error) {
       if (!_valid) return;
@@ -701,7 +722,12 @@ class MobileDataController extends ChangeNotifier {
           scheduledAt: conflict.event.scheduledAt,
           expectedRevision: currentRevision,
           resolution: conflict.event.resolution,
-          occurredAt: DateTime.now().toUtc(),
+          // Carry forward the administration time the user actually
+          // recorded, not the moment they resolve the sync conflict: a
+          // dose taken at 08:00 and reconciled at 20:00 must not become a
+          // 20:00 administration, which would corrupt dose history and
+          // could change PRN rolling-window/minimum-interval checks.
+          occurredAt: conflict.event.occurredAt,
           reason: conflict.event.reason,
         );
         await outbox.append(replacement);
@@ -822,6 +848,11 @@ class MobileDataController extends ChangeNotifier {
         scheduledAt: dose.scheduledAt,
         expectedRevision: dose.resolutionRevision,
         resolution: resolution,
+        // A drained native "Taken" action carries the instant the household
+        // actually acted on the notification, not now (when this device
+        // finally got around to processing it) -- the same reasoning
+        // applyDoseConflictAsCorrection above preserves an original
+        // administration time for.
         occurredAt: occurredAt?.toUtc() ?? DateTime.now().toUtc(),
         reason: note,
         sourceActionId: sourceActionId,
@@ -849,12 +880,19 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
-  Future<bool> recordPrnDose(MobileRegimen regimen) async {
+  /// Records an as-needed dose for the explicitly chosen [rule]. A regimen
+  /// with more than one PRN rule has no single correct default, so the
+  /// caller (the UI, after the person picks one when there is a choice) is
+  /// responsible for selecting it -- this never falls back to "the first
+  /// rule" on its own.
+  Future<bool> recordPrnDose(
+    MobileRegimen regimen, {
+    required Map<String, Object?> rule,
+  }) async {
     if (!canResolveDoseFor(regimen.profileId) || !_valid) return false;
-    final Map<String, Object?>? rule = regimen.firstPrnRule;
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
-    if (rule == null || outbox == null || identity == null) {
+    if (outbox == null || identity == null) {
       _message = 'This as-needed regimen cannot be recorded on this device.';
       _notify();
       return false;
@@ -907,9 +945,15 @@ class MobileDataController extends ChangeNotifier {
     );
     if (!saved) return false;
     try {
+      // The native alarm must fire at the absolute `until` deadline, not
+      // `duration` after this call: when a queued native snooze action is
+      // drained after the app was backgrounded, `moment` is the original
+      // press time, long past by the time this runs, and rescheduling from
+      // it would restart the full snooze duration instead of honoring
+      // whatever time is actually left before `until`.
       await _reminderGateway?.snoozeOccurrence(
         dose.occurrenceId,
-        until.difference(moment),
+        until.difference(DateTime.now().toUtc()),
       );
     } on Object {
       _message =
@@ -1134,17 +1178,22 @@ class MobileDataController extends ChangeNotifier {
         if (!canResolveDoseFor(item.profileId) ||
             !item.pending ||
             !item.reminderPolicy.enabled ||
-            !item.scheduledAt.isAfter(earliest) ||
             _queuedOccurrenceIds.contains(item.occurrenceId)) {
           continue;
         }
         final _LocalReminderProjection projection =
             _projectLocalReminder(item);
-        if (projection.nextAlertAt == null) continue;
+        final DateTime? nextAlertAt = projection.nextAlertAt;
+        // Judge retention by the projected next alert, not the nominal
+        // scheduledAt: an active snooze or re-alert can push the next
+        // alert well past a dose that was originally scheduled more than
+        // 12 hours ago, and dropping it here would silently cancel a
+        // still-due native reminder.
+        if (nextAlertAt == null || !nextAlertAt.isAfter(earliest)) continue;
         pending.add(
           ReminderOccurrence(
             occurrenceId: item.occurrenceId,
-            scheduledAt: projection.nextAlertAt!,
+            scheduledAt: nextAlertAt,
             title: '${item.profileName} · ${item.medicationWording}',
             allowedDoseActions: const <DoseResolution>{
               DoseResolution.taken,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -16,7 +16,7 @@ from dosehearth.access import (
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Profile, Regimen, TravelContext
-from dosehearth.routers.household import _get_profile
+from dosehearth.routers.household import _get_profile, lock_profile
 from dosehearth.schemas import (
     TravelContextCreate,
     TravelContextEnd,
@@ -118,7 +118,16 @@ def create_travel_context(
     session: Session = Depends(get_db),
 ) -> TravelContext:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    if profile.archived_at is not None:
+    # Locking the profile row also serializes the overlap check below
+    # against a concurrent travel-context write for the same profile (see
+    # _lock_profile_travel_contexts), so a separate lock call is not
+    # needed once this one is taken. Reading archived_at only after the
+    # lock -- rather than trusting the value already loaded onto
+    # `profile` -- closes the same race regimen creation already guards
+    # against: archival committing between the read above and this lock
+    # must not let a travel context attach to the now-archived profile.
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
+    if locked_archived_at is not None:
         raise HTTPException(
             status_code=409,
             detail="cannot add travel context to an archived profile",
@@ -192,6 +201,11 @@ def preview_travel_context(
         )
     )
     changes: list[TravelImpactResponse] = []
+    # Both sides of the diff share one "as of" instant so a routine event
+    # logged between the two calls can't make an occurrence look changed
+    # (or unchanged) purely because time_on()'s in-the-past freeze saw a
+    # different `now` for "before" than for "after".
+    preview_now = datetime.now(UTC)
     for regimen in regimens:
         before = {
             item.occurrence_id: item
@@ -200,6 +214,7 @@ def preview_travel_context(
                 regimen,
                 generation_start,
                 generation_end,
+                now=preview_now,
             )
         }
         after = {
@@ -210,6 +225,7 @@ def preview_travel_context(
                 generation_start,
                 generation_end,
                 travel_timezone=payload.timezone,
+                now=preview_now,
             )
         }
         governed_occurrence_ids = {

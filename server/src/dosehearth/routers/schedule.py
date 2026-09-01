@@ -189,6 +189,12 @@ def preview(
         raise HTTPException(status_code=422, detail=f"window cannot exceed {MAX_WINDOW.days} days")
 
     preview_id = PREVIEW_REGIMEN_ID
+    # A stable instant, not omitted: an omitted `now` makes time_on() always
+    # fall back to the planned/override time, which would make the preview
+    # permanently blind to a same-day actual event even though the schedule
+    # retimes against it the moment it's saved and read live -- silently
+    # changing what the manager just reviewed.
+    preview_now = datetime.now(UTC)
     try:
         preview_travel_timezone = payload.travel_timezone
         if payload.timezone_behavior == "travel_local" and preview_travel_timezone is None:
@@ -197,8 +203,11 @@ def preview(
             # how a proposed context would move those occurrences.
             preview_travel_timezone = payload.home_timezone
         if payload.schedule is not None:
+            # PRN rules have no timezone behavior and generate no timed
+            # occurrences, so they are exempt here too -- matching
+            # RegimenCreate's validator, which this preview mirrors.
             if payload.timezone_behavior == "elapsed" and any(
-                rule.kind != "elapsed_interval" for rule in payload.schedule.rules
+                rule.kind not in {"elapsed_interval", "prn"} for rule in payload.schedule.rules
             ):
                 raise ValueError(
                     "elapsed timezone behavior only supports elapsed interval rules"
@@ -256,6 +265,7 @@ def preview(
                             payload.window_start,
                             payload.window_end,
                             travel_timezone=preview_travel_timezone,
+                            now=preview_now,
                         )
                     )
                 else:
@@ -293,6 +303,8 @@ def preview(
                     payload.window_start,
                     payload.window_end,
                 )
+    except ServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -327,9 +339,8 @@ def get_today(
     safely apply one travel zone to several profiles.
 
     Read-only clients may explicitly request ``omit_unresolved_travel_local``.
-    In that mode only fixed travel-local regimens lacking verified context are
-    omitted; home and elapsed schedules remain visible and no timezone is
-    inferred for the omitted regimens.
+    In that mode unresolved travel-local intervals are omitted while any
+    segments covered by persisted verified travel context remain visible.
     """
 
     now = datetime.now(UTC)

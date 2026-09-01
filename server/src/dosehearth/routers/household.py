@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import and_, func, or_, select
@@ -194,6 +195,15 @@ def create_profile(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> Profile:
+    if payload.timezone:
+        try:
+            ZoneInfo(payload.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown IANA timezone {payload.timezone!r}",
+            ) from error
+
     profile = Profile(
         household_id=principal.household_id,
         profile_type=payload.profile_type,
@@ -225,6 +235,7 @@ def archive_profile(
     household may need to keep."""
 
     profile = _get_profile(session, principal.household_id, profile_id)
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     active_regimens = list(
         session.scalars(
             select(Regimen).where(
@@ -243,7 +254,7 @@ def archive_profile(
             },
         )
 
-    if profile.archived_at is None:
+    if locked_archived_at is None:
         archived_at = datetime.now(UTC)
         for regimen in active_regimens:
             regimen.status = "stopped"
@@ -326,6 +337,28 @@ def _get_profile(session: Session, household_id: UUID, profile_id: UUID) -> Prof
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
     return profile
+
+
+def lock_profile(session: Session, household_id: UUID, profile_id: UUID) -> datetime | None:
+    """Serialize profile archival against concurrent regimen creation.
+
+    Both paths are a plain check-then-write on ``profile.archived_at``:
+    without a lock, one manager archiving a profile and another creating a
+    regimen for it can each read it as unarchived and both commit, leaving
+    an archived profile with an active regimen that still appears in
+    schedule projection. Locking the profile row makes the check-then-write
+    atomic across transactions.
+
+    Returns ``archived_at`` read *after* the lock is acquired -- a value
+    already loaded onto a ``Profile`` object before this call may be stale
+    relative to it, so callers must use this return value for the
+    archival check rather than the object's own attribute.
+    """
+    return session.execute(
+        select(Profile.archived_at)
+        .where(Profile.id == profile_id, Profile.household_id == household_id)
+        .with_for_update()
+    ).scalar_one()
 
 
 def get_medication(session: Session, household_id: UUID, medication_id: UUID) -> Medication:

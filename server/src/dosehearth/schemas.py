@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -25,6 +25,13 @@ from dosehearth.domain.scheduling import (
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+
+# A dose's recorded outcome. "taken" is the only one that consumes
+# inventory; the rest record why it was not.
+DoseResolutionAction = Literal[
+    "taken", "skipped", "refused", "held", "vomited", "missed", "other"
+]
 
 
 # --------------------------------------------------------------------------
@@ -300,7 +307,7 @@ class ElapsedScheduleRuleV2(BaseModel):
     rule_id: UUID = Field(default_factory=uuid4)
     dose_variant_id: UUID
     anchor_utc: AwareDatetime
-    every_minutes: Decimal = Field(gt=0, le=Decimal(60 * 24 * 30))
+    every_minutes: Decimal = Field(ge=1, le=Decimal(60 * 24 * 30))
 
     def to_domain(self) -> IntervalRule:
         return IntervalRule(
@@ -449,6 +456,14 @@ class RoutineAnchorCreate(BaseModel):
     label: str = Field(min_length=1, max_length=120)
     default_local_time: time
 
+    @field_validator("label")
+    @classmethod
+    def _non_blank_label(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("routine anchor label cannot be blank")
+        return stripped
+
     @field_validator("default_local_time")
     @classmethod
     def _naive_local_time(cls, value: time) -> time:
@@ -493,6 +508,19 @@ class RoutineEventCreate(BaseModel):
     device_id: UUID
     device_sequence: int = Field(ge=0)
     note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("occurred_at")
+    @classmethod
+    def _not_in_the_future(cls, value: datetime) -> datetime:
+        # A future observation is not late data entry, it is impossible: the
+        # routine has not happened yet. Live relative-schedule projection
+        # would otherwise treat it as the actual anchor time and move the
+        # corresponding medication occurrence and reminder to it. A small
+        # tolerance absorbs ordinary client/server clock drift without
+        # opening the door to a genuinely future-dated event.
+        if value > datetime.now(UTC) + timedelta(minutes=5):
+            raise ValueError("occurred_at cannot be materially in the future")
+        return value
 
 
 class RoutineEventResponse(ORMModel):
@@ -602,6 +630,10 @@ class RegimenCreate(BaseModel):
     # meant to run at once.
     supersedes_regimen_id: UUID | None = None
     acknowledge_concurrent: bool = False
+    # None (the default) permits every DoseResolutionAction, matching prior
+    # behavior. A prescriber can narrow this per regimen -- e.g. a controlled
+    # substance that should never be logged as "held" for later use.
+    allowed_actions: list[DoseResolutionAction] | None = None
 
     @field_validator("home_timezone")
     @classmethod
@@ -611,6 +643,20 @@ class RegimenCreate(BaseModel):
         except (KeyError, ValueError) as error:
             raise ValueError(f"unknown IANA timezone {value!r}") from error
         return value
+
+    @field_validator("allowed_actions")
+    @classmethod
+    def _valid_allowed_actions(
+        cls, value: list[DoseResolutionAction] | None
+    ) -> list[DoseResolutionAction] | None:
+        if value is None:
+            return None
+        if "taken" not in value:
+            # A policy that can never confirm the dose was taken makes the
+            # regimen impossible to resolve normally.
+            raise ValueError("allowed_actions must include 'taken'")
+        # De-duplicate while preserving the caller's ordering.
+        return list(dict.fromkeys(value))
 
     @model_validator(mode="after")
     def _normalize_schedule(self) -> RegimenCreate:
@@ -670,8 +716,14 @@ class RegimenCreate(BaseModel):
         default_variant = self.schedule.dose_variants[0]
         self.dose_quantity = default_variant.inventory_quantity
         self.dose_unit = default_variant.inventory_unit
+        # PRN rules generate no timed occurrences and have no timezone
+        # behavior of their own, so they are exempt from the elapsed-only
+        # check in both directions: a scheduled/PRN mix is otherwise
+        # supported (the forecast service reports it as
+        # scheduled_only_prn_excluded), and an elapsed regimen may still
+        # carry an as-needed rule alongside its interval rule.
         if self.timezone_behavior == "elapsed" and any(
-            item.kind != "elapsed_interval" for item in self.schedule.rules
+            item.kind not in {"elapsed_interval", "prn"} for item in self.schedule.rules
         ):
             raise ValueError("elapsed timezone behavior only supports elapsed interval rules")
         if self.timezone_behavior != "elapsed" and any(
@@ -703,6 +755,7 @@ class RegimenResponse(BaseModel):
     start_at: datetime
     end_at: datetime | None
     stopped_at: datetime | None
+    allowed_actions: list[DoseResolutionAction] | None
 
 
 class StockLotCreate(BaseModel):
@@ -868,9 +921,7 @@ class DoseEventCreate(BaseModel):
     dose_variant_id: UUID | None = None
     scheduled_at: AwareDatetime | None = None
     expected_revision: int = Field(default=0, ge=0)
-    action: Literal[
-        "taken", "skipped", "refused", "held", "vomited", "missed", "other"
-    ]
+    action: DoseResolutionAction
     occurred_at: AwareDatetime
     device_id: UUID
     device_sequence: int = Field(ge=0)

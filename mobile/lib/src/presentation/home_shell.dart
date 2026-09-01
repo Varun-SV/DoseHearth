@@ -217,6 +217,30 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
     }
   }
 
+  Future<void> _recordPrnDose(MobileRegimen regimen) async {
+    final List<Map<String, Object?>> rules = regimen.prnRules;
+    if (rules.isEmpty) return;
+    Map<String, Object?>? selected = rules.length == 1 ? rules.first : null;
+    if (selected == null) {
+      if (!mounted) return;
+      selected = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (BuildContext context) => SimpleDialog(
+          title: const Text('Which as-needed dose?'),
+          children: <Widget>[
+            for (final Map<String, Object?> rule in rules)
+              SimpleDialogOption(
+                onPressed: () => Navigator.of(context).pop(rule),
+                child: Text(regimen.prnRuleLabel(rule)),
+              ),
+          ],
+        ),
+      );
+      if (selected == null) return;
+    }
+    await _controller.recordPrnDose(regimen, rule: selected);
+  }
+
   void _scheduleAutomaticRefresh() {
     _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(widget.autoRefreshInterval, (Timer timer) {
@@ -557,10 +581,8 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                               regimen: regimen,
                               profile: profilesById[regimen.profileId],
                               onRecordPrn: _controller.canResolveDoseFor(regimen.profileId) &&
-                                      regimen.firstPrnRule != null
-                                  ? () async {
-                                      await _controller.recordPrnDose(regimen);
-                                    }
+                                      regimen.prnRules.isNotEmpty
+                                  ? () => _recordPrnDose(regimen)
                                   : null,
                             ),
                         ],

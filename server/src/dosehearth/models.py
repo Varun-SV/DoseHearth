@@ -341,7 +341,12 @@ class Regimen(Base):
     # Reminder delivery is administrative policy entered by the household,
     # not a clinical recommendation. Keeping it with the immutable regimen
     # version makes a historical escalation explainable.
-    reminder_policy: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
+    reminder_policy: Mapped[dict[str, Any]] = mapped_column(
+        SaJSON, nullable=False, default=dict
+    )
+    # None means every DoseResolution value is permitted, matching the
+    # historical behavior before this restriction existed.
+    allowed_actions: Mapped[list[str] | None] = mapped_column(SaJSON)
     home_timezone: Mapped[str] = mapped_column(Text, nullable=False)
     timezone_behavior: Mapped[str] = mapped_column(String(32), nullable=False, default="home")
     dose_quantity: Mapped[Decimal] = mapped_column(ExactDecimal, nullable=False)

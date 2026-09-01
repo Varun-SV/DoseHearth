@@ -92,7 +92,7 @@ export function Household({
       {tab === "members" && isManager && (
         <>
           <ProfilesPanel profiles={profiles} onChanged={onProfilesChanged} />
-          <RoutineAndTravelPanel profiles={profiles} />
+          <RoutineAndTravelPanel profiles={profiles} onChanged={onProfilesChanged} />
           <Members
             currentAccountId={accountId}
             onAccountsChanged={() => setAccessRevision((value) => value + 1)}

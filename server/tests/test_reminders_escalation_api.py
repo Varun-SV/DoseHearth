@@ -307,10 +307,15 @@ def test_removing_a_recipient_cancels_their_pending_smtp_delivery(
     household: dict[str, Any],
     monkeypatch: Any,
 ) -> None:
-    """A manager can remove an address from smtp_recipients while a delivery
-    to that address is still pending retry. It must not be sent once the
-    address is no longer configured, or a former recipient can receive an
-    alert despite having been removed."""
+    """The delivery worker itself re-checks a row's recipient against the
+    current settings before sending, independently of the settings endpoint
+    already cancelling deliveries for a removed recipient at update time
+    (see test_removing_an_smtp_recipient_cancels_their_pending_delivery).
+    A row that still reaches the worker as "pending" despite the recipient
+    no longer being configured -- for example one written before that
+    endpoint-level cancellation existed, or reinstated by a retry -- must
+    not be sent once the address is no longer configured, or a former
+    recipient can receive an alert despite having been removed."""
 
     settings = client.post(
         "/api/v1/reminders/settings",
@@ -335,6 +340,19 @@ def test_removing_a_recipient_cancels_their_pending_smtp_delivery(
     )
     assert updated.status_code == 200, updated.text
 
+    # The settings endpoint already cancelled this row; reinstate it as
+    # pending to exercise the worker's own, independent defense.
+    with db.session_scope() as session:
+        removed_delivery = session.scalar(
+            select(NotificationDelivery).where(
+                NotificationDelivery.recipient_key == "remove@example.test"
+            )
+        )
+        assert removed_delivery is not None
+        assert removed_delivery.status == "cancelled"
+        removed_delivery.status = "pending"
+        removed_delivery.last_error = None
+
     sent: list[str] = []
     monkeypatch.setattr(
         "dosehearth.notification_delivery._deliver_smtp",
@@ -353,6 +371,42 @@ def test_removing_a_recipient_cancels_their_pending_smtp_delivery(
         "keep@example.test": "delivered",
         "remove@example.test": "cancelled",
     }
+
+
+def test_advance_recovers_occurrences_missed_during_a_long_outage(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """advance_reminders looks back only 8 days by default. If the reminder
+    worker was down longer than that, an occurrence from early in the outage
+    must still be recovered on the next tick rather than silently skipped
+    forever because it fell outside every future 8-day window too."""
+
+    from dosehearth import db
+    from dosehearth.models import Household
+    from dosehearth.services import advance_reminders
+
+    now = datetime.now(UTC)
+    outage_start = now - timedelta(days=11)
+    missed_occurrence_at = now - timedelta(days=10)
+
+    with db.session_scope() as session:
+        household_row = session.scalars(select(Household)).one()
+        household_id = household_row.id
+        # Simulate a successful tick right before the outage began, so a
+        # watermark exists for the recovery tick to widen against.
+        advance_reminders(session, household_id, now=outage_start)
+        assert household_row.reminders_advanced_through == outage_start
+
+    _regimen(client, household, anchor=missed_occurrence_at)
+
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+    assert advanced.json()["alerts_created"] == 1
+
+    inbox = client.get("/api/v1/reminders/inbox", headers=household["headers"])
+    assert inbox.status_code == 200
+    assert len(inbox.json()) == 1
 
 
 def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
@@ -526,6 +580,117 @@ def test_rotating_the_relay_token_invalidates_existing_subscriptions(
     )
     assert status_after.status_code == 200
     assert status_after.json()["registration_required"] is True
+
+
+def test_changing_relay_cancels_pending_push_deliveries_for_the_old_relay(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    """A relay change disables the old relay's push subscriptions, but a
+    delivery already queued for one of those handles would otherwise still
+    be sent -- to whatever relay is now configured. That both leaks the old
+    handle to the new provider and silently drops the wake, since the new
+    relay does not recognize it. The pending delivery must be cancelled
+    along with the subscription that produced it."""
+
+    client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "hosted_opaque",
+            "relay_url": "https://relay-a.example.test/wake",
+            "relay_token": "relay-a-secret",
+        },
+    )
+    _register_subscription(
+        client,
+        household,
+        monkeypatch,
+        platform="ios",
+        handle="opaque-device-handle-relay-a",
+    )
+    _regimen(client, household, channels=["push"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    with db.session_scope() as session:
+        queued = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "push")
+        ).one()
+        assert queued.status == "pending"
+        assert queued.recipient_key == "opaque-device-handle-relay-a"
+
+    switched = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "hosted_opaque",
+            "relay_url": "https://relay-b.example.test/wake",
+            "relay_token": "relay-b-secret",
+        },
+    )
+    assert switched.status_code == 200, switched.text
+
+    with db.session_scope() as session:
+        delivery = session.scalars(
+            select(NotificationDelivery).where(NotificationDelivery.channel == "push")
+        ).one()
+        assert delivery.status == "cancelled"
+
+
+def test_removing_an_smtp_recipient_cancels_their_pending_delivery(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The delivery worker retries a pending row using its own stored
+    recipient_key, never rechecking current settings -- a recipient removed
+    from the household's SMTP list must not keep receiving mail queued
+    before the removal, while a recipient who stays configured is
+    unaffected."""
+
+    client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "smtp_enabled": True,
+            "smtp_host": "smtp.example.test",
+            "smtp_from_address": "dosehearth@example.test",
+            "smtp_recipients": ["keep@example.test", "remove@example.test"],
+        },
+    )
+    _regimen(client, household, channels=["smtp"])
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
+    assert advanced.status_code == 200, advanced.text
+
+    with db.session_scope() as session:
+        deliveries = list(
+            session.scalars(
+                select(NotificationDelivery).where(NotificationDelivery.channel == "smtp")
+            )
+        )
+        assert {item.recipient_key for item in deliveries} == {
+            "keep@example.test",
+            "remove@example.test",
+        }
+        assert all(item.status == "pending" for item in deliveries)
+
+    updated = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={"smtp_recipients": ["keep@example.test"]},
+    )
+    assert updated.status_code == 200, updated.text
+
+    with db.session_scope() as session:
+        by_recipient = {
+            item.recipient_key: item
+            for item in session.scalars(
+                select(NotificationDelivery).where(NotificationDelivery.channel == "smtp")
+            )
+        }
+        assert by_recipient["remove@example.test"].status == "cancelled"
+        assert by_recipient["keep@example.test"].status == "pending"
 
 
 def test_webhook_requires_signing_and_smtp_password_is_not_reused_for_new_host(

@@ -22,7 +22,8 @@ from dosehearth.access import (
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import Regimen, RoutineAnchor
-from dosehearth.routers.household import _get_profile, get_medication
+from dosehearth.routers.household import _get_profile, get_medication, lock_profile
+from dosehearth.routers.routines import lock_anchor
 from dosehearth.schemas import (
     CalendarScheduleRuleV2,
     ElapsedScheduleRuleV2,
@@ -59,6 +60,10 @@ def _v1_compat_schedule_rule(rule: ScheduleRuleV2) -> dict:
     if (
         isinstance(rule, CalendarScheduleRuleV2)
         and rule.recurrence.kind in {"daily", "weekly"}
+        # The V1 fixed rule has no interval field (it is implicitly every
+        # day or every week); an every-N recurrence would silently be
+        # reported to legacy clients as every single day/week.
+        and rule.recurrence.interval == 1
         and not rule.included_dates
         and not rule.excluded_dates
         and rule.active_from is None
@@ -108,6 +113,7 @@ def _to_response(regimen: Regimen) -> RegimenResponse:
         start_at=regimen.start_at,
         end_at=regimen.end_at,
         stopped_at=regimen.stopped_at,
+        allowed_actions=regimen.allowed_actions,
     )
 
 
@@ -160,8 +166,9 @@ def create_regimen_record(
     """Shared activation path for manual and reviewed-document regimens."""
 
     profile = _get_profile(session, principal.household_id, payload.profile_id)
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     medication = get_medication(session, principal.household_id, payload.medication_id)
-    if profile.archived_at is not None:
+    if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a regimen to an archived profile")
 
     if payload.end_at is not None and payload.end_at <= payload.start_at:
@@ -190,6 +197,14 @@ def create_regimen_record(
         if isinstance(rule, RelativeScheduleRuleV2)
     }
     if anchor_ids:
+        # Lock in a fixed order (sorted) so two regimens referencing an
+        # overlapping set of anchors can't deadlock against each other.
+        # Without this, one manager archiving an anchor and another
+        # creating a regimen that references it can each validate before
+        # either writes, leaving an active regimen tied to an archived
+        # anchor that is invisible to normal anchor lists.
+        for locked_anchor_id in sorted(anchor_ids):
+            lock_anchor(session, principal.household_id, locked_anchor_id)
         valid_anchor_ids = set(
             session.scalars(
                 select(RoutineAnchor.id).where(
@@ -233,6 +248,7 @@ def create_regimen_record(
         reminder_policy=payload.reminder_policy.model_dump(mode="json"),
         start_at=payload.start_at,
         end_at=payload.end_at,
+        allowed_actions=payload.allowed_actions,
     )
     session.add(regimen)
     session.flush()

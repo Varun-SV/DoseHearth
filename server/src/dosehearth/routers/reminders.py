@@ -436,6 +436,7 @@ def update_notification_settings(
     previous_relay_url = row.relay_url
     previous_relay_token = row.relay_token
     previous_webhook_url = row.webhook_url
+    previous_smtp_recipients = list(row.smtp_recipients)
     relay_token_replacement = (
         _clean(payload.relay_token) if "relay_token" in fields else None
     )
@@ -564,6 +565,7 @@ def update_notification_settings(
         # register them. Replacing or clearing the token, even with the
         # mode and URL unchanged, means wake requests signed with the new
         # token can no longer reach those handles.
+        disabled_handles = []
         for subscription in session.scalars(
             select(PushSubscription).where(
                 PushSubscription.household_id == principal.household_id,
@@ -572,6 +574,23 @@ def update_notification_settings(
         ):
             subscription.enabled = False
             subscription.updated_at = row.updated_at
+            disabled_handles.append(subscription.opaque_handle)
+        if disabled_handles:
+            # These handles were minted by the relay we just moved away
+            # from. Sending them to the newly configured relay would leak
+            # a handle to the wrong provider and, since it is no longer
+            # recognized there, silently drop the caregiver wake -- cancel
+            # them instead of letting the worker keep retrying.
+            for delivery in session.scalars(
+                select(NotificationDelivery).where(
+                    NotificationDelivery.household_id == principal.household_id,
+                    NotificationDelivery.channel == "push",
+                    NotificationDelivery.status == "pending",
+                    NotificationDelivery.recipient_key.in_(disabled_handles),
+                )
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "push relay changed before delivery"
     if previous_webhook_url is not None and row.webhook_url != previous_webhook_url:
         # _deliver_webhook always sends to the current settings.webhook_url,
         # ignoring each delivery row's own recipient_key, so a delivery
@@ -590,6 +609,22 @@ def update_notification_settings(
         ):
             delivery.status = "cancelled"
             delivery.last_error = "webhook URL changed before delivery"
+    removed_smtp_recipients = set(previous_smtp_recipients) - set(row.smtp_recipients)
+    if removed_smtp_recipients:
+        # The delivery worker retries a pending row using its own stored
+        # recipient_key, never rechecking current settings -- a removed
+        # recipient (no longer wanted, or simply mistyped and corrected)
+        # would otherwise keep receiving mail indefinitely.
+        for delivery in session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.household_id == principal.household_id,
+                NotificationDelivery.channel == "smtp",
+                NotificationDelivery.status == "pending",
+                NotificationDelivery.recipient_key.in_(removed_smtp_recipients),
+            )
+        ):
+            delivery.status = "cancelled"
+            delivery.last_error = "recipient removed from SMTP settings before delivery"
     household = session.get(Household, principal.household_id)
     if household is not None:
         household.push_relay_enabled = row.relay_mode != "disabled"

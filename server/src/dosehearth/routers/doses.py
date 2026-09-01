@@ -246,6 +246,7 @@ def prn_check(
     regimen_id: UUID,
     principal: CurrentPrincipal,
     requested_at: AwareDatetime | None = None,
+    rule_id: UUID | None = None,
     session: Session = Depends(get_db),
 ) -> PrnCheckResponse:
     """Report whether an as-needed dose is within the recorded limits.
@@ -263,7 +264,12 @@ def prn_check(
         category="doses",
     )
     try:
-        decision = check_prn(session, regimen, requested_at or datetime.now(UTC))
+        decision = check_prn(
+            session,
+            regimen,
+            requested_at or datetime.now(UTC),
+            rule_id=rule_id,
+        )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
     return PrnCheckResponse(

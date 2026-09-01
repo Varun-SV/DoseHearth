@@ -128,11 +128,24 @@ class IoDoseHearthDataApi
   @override
   Future<List<MobileScheduledDose>> today(String accessToken) async {
     final DateTime now = DateTime.now().toUtc();
+    // The past horizon must reach back far enough to still hold every
+    // occurrence a reminder policy could keep alive: due_grace_minutes and
+    // re_alert_interval_minutes each cap at 24h server-side, with up to 20
+    // re-alerts, so a policy can keep escalating an occurrence up to
+    // maxReminderPastHorizon after it was due. Once an occurrence ages out
+    // of this window, native replacement drops its outstanding alerts and
+    // an already-delivered native action can no longer be mapped back to a
+    // MobileScheduledDose. The server also caps the total window span
+    // (currently 62 days), so the forward horizon is trimmed to fit rather
+    // than requesting a span the server would reject outright.
+    const Duration maxReminderPastHorizon = Duration(hours: 24 + 20 * 24);
+    const Duration maxServerWindowSpan = Duration(days: 62);
+    final Duration futureHorizon = maxServerWindowSpan - maxReminderPastHorizon;
     final Uri uri = Uri(
       path: '/api/v1/schedule',
       queryParameters: <String, String>{
-        'window_start': now.subtract(const Duration(hours: 12)).toIso8601String(),
-        'window_end': now.add(const Duration(days: 60)).toIso8601String(),
+        'window_start': now.subtract(maxReminderPastHorizon).toIso8601String(),
+        'window_end': now.add(futureHorizon).toIso8601String(),
       },
     );
     return (await _getList(uri.toString(), accessToken))

@@ -138,8 +138,25 @@ class RoutineAnchor:
         for event in self.actual_events:
             _require_aware(event, "routine anchor actual event")
 
-    def time_on(self, candidate: date, zone: ZoneInfo | None = None) -> time | None:
-        if zone is not None:
+    def time_on(
+        self,
+        candidate: date,
+        zone: ZoneInfo | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> time | None:
+        # An actual event only retimes a day that has not concluded yet
+        # relative to `now`: a still-open day may legitimately want its
+        # not-yet-fired occurrence to follow the routine as it actually
+        # unfolds, but once a day is in the past, letting a late or
+        # backfilled event rewrite it would retroactively move an
+        # occurrence whose planned instant the household already acted on
+        # (via a resolved dose or a prior schedule read), while its
+        # identity -- anchored to `anchor_id` + `candidate` -- stays the
+        # same. Requiring both `zone` and `now` keeps that check exact:
+        # without an explicit "as of" instant there's no in-the-past to
+        # compare against, so the safe planned/override value is used.
+        if zone is not None and now is not None and candidate >= now.astimezone(zone).date():
             actual = sorted(
                 event.astimezone(zone)
                 for event in self.actual_events
@@ -349,6 +366,7 @@ def generate_relative_occurrences(
     window_end: datetime,
     *,
     travel_timezone: str | None = None,
+    now: datetime | None = None,
 ) -> list[Occurrence]:
     """Generate occurrences relative to a planned routine anchor.
 
@@ -356,6 +374,13 @@ def generate_relative_occurrences(
     important for a reminder such as "30 minutes before dinner": moving the
     planned dinner time changes delivery metadata without turning it into a
     different prescribed occurrence.
+
+    ``now`` bounds how far an actual routine event (see
+    ``RoutineAnchor.time_on``) may retime an occurrence: only a day that
+    has not concluded relative to ``now`` is eligible. Callers generating
+    a live or about-to-be-persisted view should pass their own notion of
+    "now" (or the instant the result will be attributed to); omitting it
+    disables actual-event retiming rather than risk it silently.
     """
 
     if anchor.anchor_id != rule.anchor_id:
@@ -370,9 +395,27 @@ def generate_relative_occurrences(
     for anchor_date in iter_dates(first_date, final_date):
         if not rule.includes(anchor_date):
             continue
-        anchor_time = anchor.time_on(anchor_date, zone)
+        anchor_time = anchor.time_on(anchor_date, zone, now=now)
         if anchor_time is None:
             continue
+        if now is not None:
+            # time_on()'s own in-the-past guard only compares calendar
+            # dates, which this rule's offset can defeat: an anchor planned
+            # for 08:00 with a -30min offset is already due at 07:30, so a
+            # same-day actual event recorded later (e.g. breakfast logged
+            # at 10:00) must not retime that already-due occurrence out
+            # from under a household that may have already acted on it.
+            # Freeze to the planned (override/default, non-actual) time
+            # whenever ITS OWN offset-adjusted instant has already passed,
+            # regardless of what a later actual event on the same day says.
+            planned_time = anchor.time_on(anchor_date)
+            if planned_time is not None:
+                planned_nominal = datetime.combine(anchor_date, planned_time) + rule.offset
+                planned_aware = _resolve_local_time(
+                    planned_nominal, zone, rule.ambiguous_time_policy
+                )
+                if planned_aware.astimezone(UTC) <= now:
+                    anchor_time = planned_time
         nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
         aware = _resolve_local_time(nominal, zone, rule.ambiguous_time_policy)
         scheduled_utc = aware.astimezone(UTC)
@@ -440,27 +483,58 @@ def evaluate_prn_policy(
     confirmed_doses: Iterable[datetime],
     requested_at: datetime,
 ) -> PrnDecision:
-    """Enforce clinician-entered PRN limits without making a clinical recommendation."""
+    """Enforce clinician-entered PRN limits without making a clinical recommendation.
+
+    Checked against confirmed doses on both sides of ``requested_at``, not
+    only those recorded before it: an offline sync or a correction can
+    insert a dose earlier than doses that are already confirmed, and that
+    backdated insertion must not be allowed to violate the interval or
+    rolling-window limits against doses that already exist after it.
+    """
 
     _require_aware(requested_at, "requested_at")
     requested_utc = requested_at.astimezone(UTC)
-    prior = sorted(
-        dose.astimezone(UTC)
-        for dose in confirmed_doses
-        if _is_aware(dose) and dose.astimezone(UTC) <= requested_utc
-    )
+    doses = sorted(dose.astimezone(UTC) for dose in confirmed_doses if _is_aware(dose))
+    prior = [dose for dose in doses if dose <= requested_utc]
+    later = [dose for dose in doses if dose > requested_utc]
 
     candidates: list[tuple[datetime, str]] = []
-    if policy.minimum_interval and prior:
-        interval_ready = prior[-1] + policy.minimum_interval
-        if requested_utc < interval_ready:
-            candidates.append((interval_ready, "minimum_interval"))
+    if policy.minimum_interval:
+        if prior:
+            interval_ready = prior[-1] + policy.minimum_interval
+            if requested_utc < interval_ready:
+                candidates.append((interval_ready, "minimum_interval"))
+        if later and later[0] - requested_utc < policy.minimum_interval:
+            # A confirmed dose already exists too soon after the requested
+            # time. There is no future instant at which this exact
+            # (possibly backdated) request becomes valid, so no meaningful
+            # next_permitted_at exists for this branch.
+            candidates.append((later[0], "minimum_interval"))
 
-    window_start = requested_utc - policy.rolling_window
-    in_window = [dose for dose in prior if dose > window_start]
-    if len(in_window) >= policy.max_doses:
+    def _window_exceeded(window_end: datetime) -> bool:
+        window_start = window_end - policy.rolling_window
+        count = sum(1 for dose in doses if window_start < dose <= window_end)
+        return count + 1 > policy.max_doses
+
+    if _window_exceeded(requested_utc):
+        window_start = requested_utc - policy.rolling_window
+        in_window = [dose for dose in prior if dose > window_start]
         limit_ready = in_window[-policy.max_doses] + policy.rolling_window
         candidates.append((limit_ready, "rolling_limit"))
+    elif violated_later := next(
+        (
+            dose
+            for dose in later
+            if dose - requested_utc < policy.rolling_window and _window_exceeded(dose)
+        ),
+        None,
+    ):
+        # Inserting requested_utc would overflow a rolling window that ends
+        # at an already-confirmed later dose. No amount of shifting this
+        # request forward changes that dose's own history, so the reported
+        # instant is that dose's own timestamp rather than a genuine
+        # next_permitted_at.
+        candidates.append((violated_later, "rolling_limit"))
 
     if not candidates:
         return PrnDecision(permitted=True, next_permitted_at=None, reason=None)

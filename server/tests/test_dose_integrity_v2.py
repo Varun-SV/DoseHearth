@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from dosehearth import db
+from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity import (
+    _legacy_fixed_id,
+)
 from dosehearth.models import InventoryTransaction, StockLot
 
 
@@ -85,6 +88,53 @@ def test_two_devices_cannot_consume_the_same_occurrence_twice(
         )
     assert lot.quantity == Decimal("2.9")
     assert len(consumes) == 1
+
+
+def test_dose_log_accepts_a_pre_upgrade_v1_occurrence_identity(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """A client that queued a dose offline before this household's schedule
+    was migrated from V1 to V2 replays it, once it reconnects, carrying the
+    occurrence identity V1 would have derived and no scheduled_at (a V1
+    client never sent one). The current V2-derived occurrence_id will never
+    match that legacy identity, so the server must recognize it as a legacy
+    identity for one of today's candidates rather than always 422 it."""
+
+    target = _target(client, household, fixed_regimen["id"])
+    legacy_id = _legacy_fixed_id(
+        UUID(target["regimen_id"]),
+        datetime.fromisoformat(target["nominal_local"]),
+        target["timezone"],
+        datetime.fromisoformat(target["scheduled_at"]),
+    )
+    assert str(legacy_id) != target["occurrence_id"]
+
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": str(legacy_id),
+            "action": "taken",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "device_id": "30000000-0000-0000-0000-000000000003",
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    # The client-supplied identity (the legacy ID here, matching how any
+    # other client-supplied occurrence_id is persisted verbatim) is kept as
+    # the event's own occurrence_id, but the schedule metadata is the
+    # server's own re-derivation for the matched slot, not anything trusted
+    # from the client.
+    assert body["occurrence_id"] == str(legacy_id)
+    assert body["rule_id"] == target["rule_id"]
+    assert body["dose_variant_id"] == target["dose_variant_id"]
+    assert body["scheduled_at"] == target["scheduled_at"]
+    assert body["nominal_slot"] == target["nominal_local"]
 
 
 def test_taken_to_skipped_is_append_only_and_compensates_stock(
@@ -408,3 +458,87 @@ def test_prescribed_strength_and_inventory_consumption_are_independent(
     assert resolved.status_code == 201, resolved.text
     with db.session_scope() as session:
         assert session.scalars(select(StockLot)).one().quantity == Decimal("2.8")
+
+
+def test_lot_expiry_is_checked_against_the_active_travel_context(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """A taken dose near a date boundary must check lot expiry against the
+    profile's verified travel context, not its stored/home timezone. The
+    profile here is Asia/Kolkata (UTC+5:30); at the chosen instant that
+    local date is still the lot's expiry date, but a travel context in a
+    zone further ahead of UTC has already rolled over to the next day.
+    Before the fix this consumed already-expired stock; after the fix it
+    must be flagged for reconciliation instead."""
+
+    medication = client.post(
+        "/api/v1/medications",
+        headers=household["headers"],
+        json={
+            "exact_wording": "Boundary med 100mg tablet",
+            "canonical_unit": "tablet",
+            "dose_form": "tablet",
+        },
+    ).json()
+    client.post(
+        "/api/v1/inventory/lots",
+        headers=household["headers"],
+        json={
+            "medication_id": medication["id"],
+            "quantity": "5",
+            "canonical_unit": "tablet",
+            "expires_on": "2026-03-01",
+        },
+    )
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": medication["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": "2026-02-01T00:00:00Z",
+        },
+    ).json()
+    target = _target(client, household, regimen["id"])
+
+    # 2026-03-01T17:00:00Z is still 2026-03-01 in Asia/Kolkata (UTC+5:30),
+    # the lot's expiry date, but already 2026-03-02 in a zone eight hours
+    # ahead of UTC.
+    occurred_at = datetime(2026, 3, 1, 17, 0, tzinfo=UTC)
+    travel = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Etc/GMT-8",
+            "effective_from": (occurred_at - timedelta(days=1)).isoformat(),
+            "effective_until": (occurred_at + timedelta(days=1)).isoformat(),
+            "note": "Verified before travel",
+        },
+    )
+    assert travel.status_code == 201, travel.text
+
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "expected_revision": 0,
+            "action": "taken",
+            "occurred_at": occurred_at.isoformat(),
+            "device_id": "70000000-0000-0000-0000-000000000007",
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["inventory_status"] == "needs_stock_reconciliation"

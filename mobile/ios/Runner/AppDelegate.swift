@@ -190,6 +190,9 @@ private struct NativeReminderAction {
   private let actionPrefix = "native-reminder-action/"
   private let deliveredMarkerPrefix = "delivered-reminder/"
   private let deliveredLock = NSLock()
+  // iOS never queues more than this many pending local notification
+  // requests per app; anything beyond it is silently dropped when added.
+  private let maxPendingNotifications = 64
 
   override func application(
     _ application: UIApplication,
@@ -350,35 +353,11 @@ private struct NativeReminderAction {
       var requests: [(Date, UNNotificationRequest)] = []
       for item in values {
         guard let id = item["occurrenceId"] as? String,
-              let millis = (item["scheduledAtMillis"] as? NSNumber)?.doubleValue else { continue }
+              (item["scheduledAtMillis"] as? NSNumber)?.doubleValue != nil else { continue }
         try secureStore.put("\(reminderPrefix)\(id)", String(data: try JSONSerialization.data(withJSONObject: item), encoding: .utf8)!)
-        let interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? 900
-        let maxReAlerts = (item["maxReAlerts"] as? NSNumber)?.intValue ?? 2
-        let currentCount = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
-        let hasBeenShown = (item["hasBeenShown"] as? Bool) ?? false
-        let remainingReAlerts = max(0, maxReAlerts - currentCount)
-        let requestCount = hasBeenShown ? remainingReAlerts : remainingReAlerts + 1
-        let scheduledDate = Date(timeIntervalSince1970: millis / 1000)
-        let firstFire = max(Date().addingTimeInterval(1), scheduledDate)
-        for offset in 0..<requestCount {
-          let fire = firstFire.addingTimeInterval(Double(offset) * interval)
-          let content = UNMutableNotificationContent()
-          content.title = "DoseHearth reminder"
-          content.body = "Open DoseHearth to resolve this dose."
-          content.sound = .default
-          content.categoryIdentifier = reminderCategory(for: item)
-          content.userInfo = [
-            "occurrenceId": id,
-            "deliveryAction": offset == 0 && !hasBeenShown ? "shown" : "re_alerted",
-          ]
-          let trigger = UNTimeIntervalNotificationTrigger(
-            timeInterval: max(1, fire.timeIntervalSinceNow),
-            repeats: false
-          )
-          requests.append((fire, UNNotificationRequest(identifier: "dosehearth.\(id).\(offset)", content: content, trigger: trigger)))
-        }
+        requests.append(contentsOf: notificationRequests(for: item, excluding: []))
       }
-      let selected = requests.sorted { $0.0 < $1.0 }.prefix(64)
+      let selected = requests.sorted { $0.0 < $1.0 }.prefix(maxPendingNotifications)
       let group = DispatchGroup()
       let errorLock = NSLock()
       var firstError: Error?
@@ -401,9 +380,105 @@ private struct NativeReminderAction {
     }
   }
 
+  /// Builds the notification requests a persisted reminder item still owes,
+  /// skipping any identifier already present in `excludedIdentifiers` (already
+  /// pending, or already delivered and recorded under `deliveredMarkerPrefix`).
+  private func notificationRequests(
+    for item: [String: Any],
+    excluding excludedIdentifiers: Set<String>,
+    referenceDate: Date = Date()
+  ) -> [(Date, UNNotificationRequest)] {
+    guard let id = item["occurrenceId"] as? String,
+          let millis = (item["scheduledAtMillis"] as? NSNumber)?.doubleValue else { return [] }
+    let interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? 900
+    let maxReAlerts = (item["maxReAlerts"] as? NSNumber)?.intValue ?? 2
+    let currentCount = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
+    let hasBeenShown = (item["hasBeenShown"] as? Bool) ?? false
+    let remainingReAlerts = max(0, maxReAlerts - currentCount)
+    let requestCount = hasBeenShown ? remainingReAlerts : remainingReAlerts + 1
+    // Offset 0 is reserved for the "shown" notification, fired at most once
+    // per occurrence. Once it has fired, each subsequent re-alert claims
+    // the next offset that has never been used before (1 + however many
+    // re-alerts have already happened) instead of restarting from 0:
+    // rebuilding the schedule (e.g. after a server sync updates
+    // hasBeenShown/reAlertCount) must not reissue an already-delivered
+    // identifier under a different deliveryAction, or the server rejects
+    // the resulting upload as a mismatch against what it already recorded
+    // for that same event ID.
+    let startOffset = hasBeenShown ? 1 + currentCount : 0
+    let scheduledDate = Date(timeIntervalSince1970: millis / 1000)
+    let firstFire = max(referenceDate.addingTimeInterval(1), scheduledDate)
+    var result: [(Date, UNNotificationRequest)] = []
+    for index in 0..<requestCount {
+      let offset = startOffset + index
+      let identifier = "dosehearth.\(id).\(offset)"
+      if excludedIdentifiers.contains(identifier) { continue }
+      let fire = firstFire.addingTimeInterval(Double(index) * interval)
+      let content = UNMutableNotificationContent()
+      content.title = "DoseHearth reminder"
+      content.body = "Open DoseHearth to resolve this dose."
+      content.sound = .default
+      content.categoryIdentifier = reminderCategory(for: item)
+      content.userInfo = [
+        "occurrenceId": id,
+        "deliveryAction": index == 0 && !hasBeenShown ? "shown" : "re_alerted",
+      ]
+      let trigger = UNTimeIntervalNotificationTrigger(
+        timeInterval: max(1, fire.timeIntervalSinceNow),
+        repeats: false
+      )
+      result.append((fire, UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)))
+    }
+    return result
+  }
+
+  /// iOS caps pending local notifications at `maxPendingNotifications`; a
+  /// household with more outstanding reminders than that only has its
+  /// soonest-due ones scheduled by `performReplaceSchedule`; the rest stay
+  /// persisted but unscheduled. Call this whenever a notification is
+  /// consumed (delivered, or cancelled because a dose was resolved) to top
+  /// the pending horizon back up from that backlog, nearest-due first.
+  private func refillScheduleIfNeeded() {
+    let center = UNUserNotificationCenter.current()
+    center.getPendingNotificationRequests { [weak self] pending in
+      guard let self else { return }
+      let capacity = self.maxPendingNotifications - pending.count
+      guard capacity > 0 else { return }
+      let scheduledIdentifiers = Set(pending.map(\.identifier))
+      self.refill(capacity: capacity, scheduledIdentifiers: scheduledIdentifiers)
+    }
+  }
+
+  private func refill(capacity: Int, scheduledIdentifiers: Set<String>) {
+    do {
+      let deliveredIdentifiers = Set(
+        try secureStore.keys(prefix: deliveredMarkerPrefix).map {
+          String($0.dropFirst(deliveredMarkerPrefix.count))
+        }
+      )
+      let excludedIdentifiers = scheduledIdentifiers.union(deliveredIdentifiers)
+      var candidates: [(Date, UNNotificationRequest)] = []
+      for key in try secureStore.keys(prefix: reminderPrefix) {
+        guard let raw = try secureStore.get(key),
+              let data = raw.data(using: .utf8),
+              let item = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+        candidates.append(contentsOf: notificationRequests(for: item, excluding: excludedIdentifiers))
+      }
+      let selected = candidates.sorted { $0.0 < $1.0 }.prefix(capacity)
+      for (_, request) in selected {
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+      }
+    } catch {
+      // Best effort: if persisted reminder state can't be read, the
+      // currently pending notifications are left as they are rather than
+      // failing whatever triggered this refill.
+    }
+  }
+
   private func cancelOccurrence(_ id: String, completion: @escaping () -> Void) {
     cancelPendingRequests(id) {
       try? self.secureStore.delete("\(self.reminderPrefix)\(id)")
+      self.refillScheduleIfNeeded()
       completion()
     }
   }
@@ -452,6 +527,24 @@ private struct NativeReminderAction {
   }
 
   private func snoozeOccurrence(_ id: String, duration: TimeInterval) {
+    // The persisted item's `reAlertCount` only reflects what Dart knew as of
+    // the last `replaceSchedule` sync. Re-alerts iOS has since delivered
+    // natively (while the app was backgrounded, or simply not yet synced
+    // back) are not in that count yet, so they must be counted here too --
+    // otherwise a snooze could reissue re-alerts beyond the regimen's
+    // configured maximum.
+    UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] delivered in
+      let deliveredReAlerts = delivered.filter { notification in
+        notification.request.identifier.hasPrefix("dosehearth.\(id).") &&
+          (notification.request.content.userInfo["deliveryAction"] as? String) == "re_alerted"
+      }.count
+      DispatchQueue.main.async {
+        self?.performSnooze(id, duration: duration, deliveredReAlerts: deliveredReAlerts)
+      }
+    }
+  }
+
+  private func performSnooze(_ id: String, duration: TimeInterval, deliveredReAlerts: Int) {
     var interval: TimeInterval = 900
     var remainingReAlerts = 2
     var categoryIdentifier = "DOSEHEARTH_DOSE"
@@ -461,7 +554,8 @@ private struct NativeReminderAction {
          let item = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
         interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? interval
         let maximum = (item["maxReAlerts"] as? NSNumber)?.intValue ?? remainingReAlerts
-        let completed = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
+        let syncedCompleted = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
+        let completed = max(syncedCompleted, deliveredReAlerts)
         remainingReAlerts = max(0, maximum - completed)
         categoryIdentifier = reminderCategory(for: item)
       }
@@ -494,6 +588,7 @@ private struct NativeReminderAction {
           )
         )
       }
+      self.refillScheduleIfNeeded()
     }
   }
 
@@ -544,6 +639,9 @@ private struct NativeReminderAction {
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
     persistDeliveredNotification(notification, emit: true)
+    // This notification firing just freed a slot in the 64-request cap;
+    // top the schedule back up from any backlog that didn't fit earlier.
+    refillScheduleIfNeeded()
     completionHandler([.banner, .list, .sound])
   }
 

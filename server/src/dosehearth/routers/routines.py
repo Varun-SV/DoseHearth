@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -17,12 +18,13 @@ from dosehearth.access import (
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import (
+    Household,
     Regimen,
     RoutineAnchor,
     RoutineAnchorOverride,
     RoutineEvent,
 )
-from dosehearth.routers.household import _get_profile
+from dosehearth.routers.household import _get_profile, lock_profile
 from dosehearth.schemas import (
     RelativeScheduleRuleV2,
     RoutineAnchorCreate,
@@ -47,6 +49,26 @@ def _get_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> Routin
     if anchor is None:
         raise HTTPException(status_code=404, detail="routine anchor not found")
     return anchor
+
+
+def lock_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> None:
+    """Serialize writes that depend on an anchor's current state.
+
+    Used both for override upserts (a plain SELECT-then-INSERT/UPDATE:
+    without a lock, two concurrent requests for the same anchor and date
+    can each see no existing override and both try to INSERT, hitting the
+    unique constraint) and for archival vs. relative-regimen creation (one
+    manager archiving the anchor and another creating a regimen that
+    references it can each validate their precondition before either
+    writes, leaving an active regimen tied to an archived anchor). Locking
+    the anchor row makes each of those check-then-write sequences atomic
+    across transactions.
+    """
+    session.execute(
+        select(RoutineAnchor.id)
+        .where(RoutineAnchor.id == anchor_id, RoutineAnchor.household_id == household_id)
+        .with_for_update()
+    ).first()
 
 
 @router.get("/anchors", response_model=list[RoutineAnchorResponse])
@@ -92,7 +114,8 @@ def create_anchor(
     session: Session = Depends(get_db),
 ) -> RoutineAnchor:
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    if profile.archived_at is not None:
+    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
+    if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a routine to an archived profile")
     anchor = RoutineAnchor(
         household_id=principal.household_id,
@@ -155,6 +178,24 @@ def upsert_override(
     session: Session = Depends(get_db),
 ) -> RoutineAnchorOverride:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
+    lock_anchor(session, principal.household_id, anchor.id)
+    # A relative rule's occurrence identity stays anchored to anchor_id +
+    # date while time_on() recomputes scheduled_at from this override on
+    # every read. Backdating one for a day that has already concluded --
+    # rather than one planned ahead and only later falling into the past
+    # -- would retroactively move or (with local_time=None) erase an
+    # occurrence from schedule projection even if a dose was already
+    # resolved against its stable ID.
+    profile = _get_profile(session, principal.household_id, anchor.profile_id)
+    household = session.get(Household, principal.household_id)
+    assert household is not None
+    zone = ZoneInfo(profile.timezone or household.default_timezone)
+    today = datetime.now(UTC).astimezone(zone).date()
+    if payload.local_date < today:
+        raise HTTPException(
+            status_code=422,
+            detail="cannot create or edit a routine override for a date that has already concluded",
+        )
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,
@@ -200,6 +241,7 @@ def archive_anchor(
     session: Session = Depends(get_db),
 ) -> None:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
+    lock_anchor(session, principal.household_id, anchor.id)
     active_regimens = session.scalars(
         select(Regimen).where(
             Regimen.household_id == principal.household_id,
