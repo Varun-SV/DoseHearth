@@ -42,9 +42,9 @@ mobile/.packages
 Thumbs.db
 
 # Runtime data and local AI models
-data/
-backups/
-models/
+/data/
+/backups/
+/models/
 *.db
 *.sqlite
 .venv/

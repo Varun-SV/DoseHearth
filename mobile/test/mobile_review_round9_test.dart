@@ -14,9 +14,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'test_support.dart';
 
 class _ConflictingWriteApi implements DoseHearthDataApi, DoseHearthWriteApi {
-  _ConflictingWriteApi({required this.today, required this.conflictingEventId});
+  _ConflictingWriteApi({
+    required this.todayDoses,
+    required this.conflictingEventId,
+  });
 
-  final List<MobileScheduledDose> today;
+  final List<MobileScheduledDose> todayDoses;
   final String conflictingEventId;
 
   @override
@@ -35,7 +38,8 @@ class _ConflictingWriteApi implements DoseHearthDataApi, DoseHearthWriteApi {
       const <MobileRegimen>[];
 
   @override
-  Future<List<MobileScheduledDose>> today(String accessToken) async => today;
+  Future<List<MobileScheduledDose>> today(String accessToken) async =>
+      todayDoses;
 
   @override
   Future<List<MobileDoseRecord>> doseHistory(String accessToken) async =>
@@ -159,7 +163,7 @@ void main() {
 
     final _ConflictingWriteApi api = _ConflictingWriteApi(
       conflictingEventId: conflictingEventId,
-      today: <MobileScheduledDose>[
+      todayDoses: <MobileScheduledDose>[
         MobileScheduledDose(
           occurrenceId: occurrenceId,
           regimenId: 'regimen-1',
@@ -264,7 +268,7 @@ void main() {
       cache: cache,
       apiFactory: (_) => _ConflictingWriteApi(
         conflictingEventId: 'unused',
-        today: const <MobileScheduledDose>[],
+        todayDoses: const <MobileScheduledDose>[],
       ),
       authorizationOffline: true,
       authorizationIsCurrent: (_) => true,
