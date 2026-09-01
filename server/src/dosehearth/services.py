@@ -38,6 +38,10 @@ from dosehearth.domain.scheduling import (
     generate_relative_occurrences,
 )
 from dosehearth.domain.scheduling import RoutineAnchor as DomainRoutineAnchor
+from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity import (
+    _legacy_fixed_id,
+    _legacy_interval_id,
+)
 from dosehearth.models import (
     AuditEvent,
     DoseEvent,
@@ -479,6 +483,49 @@ def _effective_taken_times(
     return list(session.scalars(statement))
 
 
+def _match_legacy_occurrence_id(
+    regimen: Regimen, candidates: list[Occurrence], occurrence_id: UUID
+) -> Occurrence | None:
+    """Resolve a dose action carrying the pre-upgrade V1 occurrence identity.
+
+    A client that queued a dose offline before this household's schedule
+    was migrated from V1 to V2 replays it, when it finally reconnects,
+    against the identity V1 would have derived -- the migration never
+    rewrites it, since the action was never recorded server-side to begin
+    with. Recomputing what that legacy identity would be for each of
+    today's freshly generated candidates (using the same derivation the
+    migration itself uses to recover history, see
+    ``f6c2d8a9b410_schedule_v2_and_dose_integrity``) lets a late replay
+    still resolve instead of a permanent 422.
+
+    Travel-local regimens are skipped: V1 never persisted which IANA zone
+    was actually in effect for a given dose, so there is nothing reliable
+    to recompute a fixed-time legacy identity against (the migration
+    refuses the same case for the same reason).
+    """
+
+    if regimen.timezone_behavior == "travel_local":
+        return None
+    for occurrence in candidates:
+        if occurrence.nominal_local is not None:
+            legacy_id = _legacy_fixed_id(
+                regimen.id,
+                occurrence.nominal_local,
+                occurrence.timezone or regimen.home_timezone,
+                occurrence.scheduled_at,
+            )
+        elif occurrence.nominal_slot is not None and occurrence.nominal_slot.startswith(
+            "interval:"
+        ):
+            index = int(occurrence.nominal_slot.removeprefix("interval:"))
+            legacy_id = _legacy_interval_id(regimen.id, index, occurrence.scheduled_at)
+        else:
+            continue
+        if legacy_id == occurrence_id:
+            return occurrence
+    return None
+
+
 def _resolve_dose_occurrence(
     session: Session,
     regimen: Regimen,
@@ -537,6 +584,8 @@ def _resolve_dose_occurrence(
         (item for item in candidates if item.occurrence_id == occurrence_id),
         None,
     )
+    if occurrence is None:
+        occurrence = _match_legacy_occurrence_id(regimen, candidates, occurrence_id)
     if occurrence is None:
         raise ServiceError(
             "occurrence_id is not a generated occurrence for this regimen; "
@@ -953,6 +1002,11 @@ def _compensate_for_dose(
 _FORECAST_HORIZON_DAYS = 90
 
 
+def _elapsed_days(delta: timedelta) -> Decimal:
+    microseconds = ((delta.days * 86_400) + delta.seconds) * 1_000_000 + delta.microseconds
+    return Decimal(microseconds) / Decimal(86_400_000_000)
+
+
 def _regimen_consumption_events(
     session: Session,
     regimen: Regimen,
@@ -1030,11 +1084,26 @@ def projected_daily_use(
     total = Decimal(0)
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
-        for _, quantity in _regimen_consumption_events(
+        events = _regimen_consumption_events(
             session, regimen, plan, graph, medication.canonical_unit, now, window_end
-        ):
-            total += quantity
-    return total / Decimal(_FORECAST_HORIZON_DAYS)
+        )
+        if not events:
+            continue
+        quantity = sum((amount for _, amount in events), start=Decimal(0))
+        # Rate the regimen's own consumption over its own overlap with the
+        # horizon, not the full horizon: a regimen that only starts (or
+        # ends) partway through it would otherwise have its steady-state
+        # rate diluted by the idle days outside its validity period --
+        # exactly the same clamping occurrences_for_regimen already applies
+        # before generating anything, so this window can never be empty
+        # here.
+        effective_start = max(now, regimen.start_at)
+        effective_end = window_end
+        for boundary in (regimen.end_at, regimen.stopped_at):
+            if boundary is not None:
+                effective_end = min(effective_end, boundary)
+        total += quantity / _elapsed_days(effective_end - effective_start)
+    return total
 
 
 def _calendar_rule_reaches(

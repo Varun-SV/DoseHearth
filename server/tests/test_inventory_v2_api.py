@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from fastapi.testclient import TestClient
 
@@ -94,3 +95,46 @@ def test_forecast_excludes_a_prn_regimen_whose_end_at_has_already_passed(
     )
     assert forecast.status_code == 200, forecast.text
     assert forecast.json()["forecastability"] == "no_scheduled_consumption"
+
+
+def test_forecast_rate_excludes_idle_time_before_a_late_starting_regimen(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """A regimen that only starts partway through the 90-day forecast
+    horizon must not have its steady-state daily rate diluted by the idle
+    days before it begins."""
+
+    now = datetime.now(UTC)
+    start_at = now + timedelta(days=80)
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {
+                "kind": "interval",
+                "anchor_utc": start_at.isoformat(),
+                "every_hours": "24",
+            },
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "timezone_behavior": "elapsed",
+            "start_at": start_at.isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text
+    # A daily dose that has only been running for the last ~10 days of the
+    # 90-day horizon must project at close to its own steady-state rate of
+    # 1/day, not diluted down toward 10/90 (~0.11/day) by the ~80 idle days
+    # before the regimen started.
+    rate = Decimal(forecast.json()["projected_daily_use"])
+    assert rate > Decimal("0.5"), rate

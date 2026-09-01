@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo as TzInfo
 from decimal import Decimal
 from uuid import UUID
 
@@ -236,7 +236,7 @@ def forecast_runout(
             runout_at = None
         else:
             days_remaining = _flat_rate_elapsed_days(
-                lots, projected_daily_use, unit, conversions, as_of
+                lots, projected_daily_use, unit, conversions, as_of, zone=as_of.tzinfo
             )
             runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
     else:
@@ -290,7 +290,7 @@ def forecast_runout(
                 if remaining[lot.lot_id] > 0
             ]
             tail_elapsed = _flat_rate_elapsed_days(
-                tail_lots, projected_daily_use, unit, conversions, tail_start
+                tail_lots, projected_daily_use, unit, conversions, tail_start, zone=as_of.tzinfo
             )
             offset = _timedelta_days(tail_start.astimezone(UTC) - as_of.astimezone(UTC))
             days_remaining = offset + tail_elapsed
@@ -313,16 +313,22 @@ def _flat_rate_elapsed_days(
     unit: str,
     conversions: ConversionGraph,
     start: datetime,
+    *,
+    zone: TzInfo,
 ) -> Decimal:
     """Days from ``start`` to consume all usable stock at a constant rate.
 
     Consumes continuously in FEFO order. A dated lot remains usable only
-    until the end of its expiry date in the forecast's local timezone: a
-    whole-day calculation would accidentally give a lot expiring today
-    another 24 hours when the forecast is run at noon.
+    until the end of its expiry date in the household's own local timezone
+    (``zone``), not ``start``'s: ``start`` may be a UTC dose-event instant
+    (the tail of a nonuniform schedule resumes from the last known event,
+    which carries whatever timezone it was recorded in) rather than the
+    household-local instant the top-level forecast is anchored to, and a
+    whole-day calculation in the wrong zone would give a lot expiring today
+    hours more or less than it actually has.
     """
 
-    current_date = start.date()
+    current_date = start.astimezone(zone).date()
     elapsed = Decimal(0)
     for lot in sorted(
         (item for item in lots if item.is_usable_on(current_date)),
@@ -338,7 +344,7 @@ def _flat_rate_elapsed_days(
         expiry_boundary = datetime.combine(
             lot.expires_on + timedelta(days=1),
             time.min,
-            tzinfo=start.tzinfo,
+            tzinfo=zone,
         )
         remaining_until_expiry = expiry_boundary.astimezone(UTC) - start.astimezone(UTC)
         usable_days = max(Decimal(0), _timedelta_days(remaining_until_expiry))

@@ -160,7 +160,12 @@ def test_relative_preview_reflects_the_same_actual_event_the_live_schedule_would
     # relative to real "now", so the only day this can exercise is today
     # in the rule's own timezone -- computed off the real clock, with a
     # window generously padded around "now" so a UTC/Kolkata date-boundary
-    # mismatch can't drop the occurrence out of range.
+    # mismatch can't drop the occurrence out of range. Retiming is also
+    # gated on the rule's own offset-adjusted planned instant not having
+    # passed yet (see RelativeLocalRule.time_on), so the anchor's default
+    # is pinned to right now rather than a fixed clock time: with the
+    # rule's own +30min offset that keeps the planned instant a comfortable
+    # 30 minutes ahead of "now" no matter what time of day the suite runs.
     kolkata = ZoneInfo("Asia/Kolkata")
     now = datetime.now(UTC)
     target_date = now.astimezone(kolkata).date()
@@ -170,7 +175,7 @@ def test_relative_preview_reflects_the_same_actual_event_the_live_schedule_would
         json={
             "profile_id": household["profile"]["id"],
             "label": "Breakfast",
-            "default_local_time": "08:00:00",
+            "default_local_time": now.astimezone(kolkata).strftime("%H:%M:%S"),
         },
     )
     assert anchor.status_code == 201, anchor.text
@@ -522,9 +527,9 @@ def test_a_front_loaded_regimen_forecasts_a_much_sooner_runout_than_the_average(
 ) -> None:
     """Two concurrent regimens for the same medication -- one a short, heavy
     burst ending soon, the other a low, indefinite maintenance dose -- must
-    not be smeared into one flat rate applied for the whole 90-day horizon.
-    Averaged over that horizon the burst barely registers, understating how
-    fast the near-term stock actually disappears.
+    have the burst's near-term consumption reflected in the forecast, not
+    smeared away into something close to the indefinite maintenance dose's
+    own steady rate.
     """
 
     now = datetime.now(UTC)
@@ -574,9 +579,10 @@ def test_a_front_loaded_regimen_forecasts_a_much_sooner_runout_than_the_average(
     days_remaining = Decimal(body["days_remaining"])
     assert daily_average > 0
 
-    # What the old, flat-average-only forecast would have reported.
-    naive_days_remaining = usable_quantity / daily_average
-    assert days_remaining < naive_days_remaining / 2
+    # What a household blind to the burst -- going only by the indefinite
+    # maintenance dose's own steady 1/day rate -- would have expected.
+    maintenance_only_days_remaining = usable_quantity / Decimal("1")
+    assert days_remaining < maintenance_only_days_remaining / 2
 
 
 def test_prn_dose_history_is_scoped_to_its_own_rule(

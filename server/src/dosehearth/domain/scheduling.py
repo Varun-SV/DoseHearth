@@ -398,6 +398,22 @@ def generate_relative_occurrences(
         anchor_time = anchor.time_on(anchor_date, zone, now=now)
         if anchor_time is None:
             continue
+        if now is not None:
+            # time_on()'s own in-the-past guard only compares calendar
+            # dates, which this rule's offset can defeat: an anchor planned
+            # for 08:00 with a -30min offset is already due at 07:30, so a
+            # same-day actual event recorded later (e.g. breakfast logged
+            # at 10:00) must not retime that already-due occurrence out
+            # from under a household that may have already acted on it.
+            # Freeze to the planned (override/default, non-actual) time
+            # whenever ITS OWN offset-adjusted instant has already passed,
+            # regardless of what a later actual event on the same day says.
+            planned_time = anchor.time_on(anchor_date)
+            if planned_time is not None:
+                planned_nominal = datetime.combine(anchor_date, planned_time) + rule.offset
+                planned_aware = _resolve_local_time(planned_nominal, zone, rule.ambiguous_time_policy)
+                if planned_aware.astimezone(UTC) <= now:
+                    anchor_time = planned_time
         nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
         aware = _resolve_local_time(nominal, zone, rule.ambiguous_time_policy)
         scheduled_utc = aware.astimezone(UTC)

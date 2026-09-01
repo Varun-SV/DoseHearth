@@ -164,6 +164,12 @@ def test_relative_rule_uses_planned_override_and_can_cancel_one_date() -> None:
 
 
 def test_actual_routine_event_retimes_but_does_not_reidentify_occurrence() -> None:
+    """A same-day actual event may still retime a rule's occurrence, but
+    only while the rule's own (offset-adjusted) planned instant has not
+    yet passed -- an early breakfast, caught before the planned 08:30
+    reminder would otherwise have fired, legitimately moves the dose
+    earlier alongside it."""
+
     rule = RelativeLocalRule(
         rule_id=RULE_ID,
         anchor_id=ANCHOR_ID,
@@ -184,11 +190,15 @@ def test_actual_routine_event_retimes_but_does_not_reidentify_occurrence() -> No
         anchor_id=ANCHOR_ID,
         label="Breakfast",
         default_local_time=time(8),
-        actual_events=(datetime(2026, 8, 21, 3, 30, tzinfo=UTC),),
+        # 07:00 IST -- earlier than the 08:00 default, recorded before the
+        # planned 08:30 dose reminder (default + offset) would have fired.
+        actual_events=(datetime(2026, 8, 21, 1, 30, tzinfo=UTC),),
     )
     window_start = datetime(2026, 8, 21, tzinfo=UTC)
     window_end = datetime(2026, 8, 22, tzinfo=UTC)
-    same_day_now = datetime(2026, 8, 21, 12, tzinfo=UTC)
+    # 07:15 IST: after the actual breakfast (07:00) but still ahead of the
+    # planned reminder (08:30), so the retiming is genuinely prospective.
+    same_day_now = datetime(2026, 8, 21, 1, 45, tzinfo=UTC)
 
     planned_occurrence = generate_relative_occurrences(
         REGIMEN_ID, rule, planned, window_start, window_end, now=same_day_now
@@ -198,7 +208,7 @@ def test_actual_routine_event_retimes_but_does_not_reidentify_occurrence() -> No
     )[0]
 
     assert planned_occurrence.nominal_local == datetime(2026, 8, 21, 8, 30)
-    assert observed_occurrence.nominal_local == datetime(2026, 8, 21, 9, 30)
+    assert observed_occurrence.nominal_local == datetime(2026, 8, 21, 7, 30)
     assert planned_occurrence.occurrence_id == observed_occurrence.occurrence_id
 
 
@@ -235,6 +245,48 @@ def test_actual_routine_event_cannot_retime_a_day_that_has_already_passed() -> N
     )[0]
 
     assert occurrence.nominal_local == datetime(2026, 8, 21, 8, 30)
+
+
+def test_actual_routine_event_cannot_retime_an_already_due_same_day_occurrence() -> None:
+    """A same-day actual event must not retime an occurrence whose own
+    (offset-adjusted) instant has already passed, even though the calendar
+    date itself has not: a dose planned for 07:30 (30 minutes before an
+    08:00 breakfast anchor) is already due by the time breakfast is
+    actually recorded at 10:00 that same day, and the household may
+    already have acted on the 07:30 reminder. Only an anchor event that is
+    itself still prospective relative to `now` may retime this rule's
+    occurrence, regardless of what calendar day it falls on."""
+
+    rule = RelativeLocalRule(
+        rule_id=RULE_ID,
+        anchor_id=ANCHOR_ID,
+        offset=timedelta(minutes=-30),
+        recurrence=CalendarRecurrence(
+            kind=CalendarRecurrenceKind.DAILY,
+            anchor_date=date(2026, 8, 21),
+        ),
+        home_timezone="Asia/Kolkata",
+        dose_variant="before-breakfast",
+    )
+    observed = RoutineAnchor(
+        anchor_id=ANCHOR_ID,
+        label="Breakfast",
+        default_local_time=time(8),
+        # 10:00 IST -- recorded well after the rule's own 07:30 IST due time.
+        actual_events=(datetime(2026, 8, 21, 4, 30, tzinfo=UTC),),
+    )
+    window_start = datetime(2026, 8, 21, tzinfo=UTC)
+    window_end = datetime(2026, 8, 22, tzinfo=UTC)
+    # 10:30 IST: same day as both the planned and actual times, and after
+    # both -- the naive "is the day still open" guard alone would allow
+    # retiming here.
+    same_day_now = datetime(2026, 8, 21, 5, 0, tzinfo=UTC)
+
+    occurrence = generate_relative_occurrences(
+        REGIMEN_ID, rule, observed, window_start, window_end, now=same_day_now
+    )[0]
+
+    assert occurrence.nominal_local == datetime(2026, 8, 21, 7, 30)
 
 
 def test_actual_routine_event_is_ignored_without_an_explicit_now() -> None:

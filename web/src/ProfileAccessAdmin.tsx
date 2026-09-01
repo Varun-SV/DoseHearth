@@ -9,6 +9,7 @@ import {
   type TravelImpact,
 } from "./api";
 import { AddProfileDialog, Dialog } from "./forms";
+import { zonedDateTimeToIso } from "./RegimenForm";
 
 function profileTypeLabel(profile: Profile): string {
   return profile.profile_type.replace("_", " ");
@@ -317,21 +318,34 @@ function TravelContextDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   function payload() {
+    const zone = timezone.trim();
     return {
       profile_id: profileId,
-      timezone: timezone.trim(),
-      effective_from: new Date(effectiveFrom).toISOString(),
-      effective_until: effectiveUntil ? new Date(effectiveUntil).toISOString() : null,
+      timezone: zone,
+      // The datetime-local inputs are the destination timezone the manager
+      // is entering, not the browser's own -- interpreting them in the
+      // browser's local timezone would silently shift trip boundaries
+      // whenever the two differ (e.g. setting up a London trip from a
+      // browser running in Asia/Kolkata).
+      effective_from: zonedDateTimeToIso(effectiveFrom, zone),
+      effective_until: effectiveUntil ? zonedDateTimeToIso(effectiveUntil, zone) : null,
       note: note.trim() || null,
     };
   }
   async function preview() {
     setBusy(true);
     setError(null);
-    const requestSignature = JSON.stringify(payload());
-    const isStale = () => JSON.stringify(payload()) !== requestSignature;
+    // isStale stays "never stale" until a request is actually built below;
+    // a synchronous failure to build it (e.g. an incomplete date/time, or a
+    // local time that does not exist at a DST jump in the chosen timezone)
+    // has nothing in flight to be stale against, so the error it raises
+    // must always reach setError.
+    let isStale = () => false;
     try {
-      const result = await api.previewTravelContext(payload());
+      const request = payload();
+      const requestSignature = JSON.stringify(request);
+      isStale = () => JSON.stringify(payload()) !== requestSignature;
+      const result = await api.previewTravelContext(request);
       // Inputs may have changed while the request was in flight; the field
       // handlers already set reviewed=false for that edit, so a stale
       // response must not overwrite that back to true for a payload it
@@ -341,7 +355,7 @@ function TravelContextDialog({
       setReviewed(true);
     } catch (caught) {
       if (isStale()) return;
-      setError(caught instanceof ApiError ? caught.message : "Could not preview travel impact.");
+      setError(caught instanceof Error ? caught.message : "Could not preview travel impact.");
       setReviewed(false);
     } finally {
       setBusy(false);
@@ -354,7 +368,7 @@ function TravelContextDialog({
       await api.createTravelContext(payload());
       onDone();
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : "Could not save travel context.");
+      setError(caught instanceof Error ? caught.message : "Could not save travel context.");
     } finally {
       setBusy(false);
     }

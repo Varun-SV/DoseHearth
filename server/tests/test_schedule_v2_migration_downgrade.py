@@ -615,7 +615,14 @@ def test_unmappable_legacy_occurrence_id_is_quarantined_not_fatal(
                     v2_dose_events.c.inventory_status,
                 ).where(v2_dose_events.c.id == dose_event_id)
             ).one()
-            assert migrated.occurrence_id == unmappable_occurrence_id
+            # Regimen-scoped, not the raw client-supplied ID: the raw ID is
+            # only ever guaranteed unique within its own regimen's V1
+            # schedule, so it is not safe to store verbatim as the V2
+            # occurrence_id (see the cross-regimen-collision test below).
+            # It stays recoverable verbatim from nominal_slot for downgrade.
+            assert migrated.occurrence_id == _derived_id(
+                regimen_id, f"legacy_unmapped:{unmappable_occurrence_id}"
+            )
             assert migrated.occurrence_kind == "scheduled"
             assert migrated.scheduled_at is None
             assert migrated.nominal_slot == f"legacy_unmapped:{unmappable_occurrence_id}"
@@ -623,6 +630,150 @@ def test_unmappable_legacy_occurrence_id_is_quarantined_not_fatal(
             # exists: the occurrence identity itself is unverified, so the
             # existing "applied" transaction cannot be trusted either.
             assert migrated.inventory_status == "needs_stock_reconciliation"
+    finally:
+        engine.dispose()
+
+
+def test_quarantined_occurrence_ids_stay_scoped_to_their_own_regimen(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A V1 occurrence_id was only ever unique within its own regimen's
+    schedule, never verified against any other regimen's. Two different
+    regimens that happen to reuse the same client-supplied (here,
+    unmappable) UUID must not have their dose histories merged together
+    just because the raw quarantined identity collides."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            schedule_rule = {
+                "kind": "fixed",
+                "local_times": ["08:00"],
+                "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                "ambiguous_time_policy": "earlier",
+            }
+            regimen_a_id = uuid.uuid4()
+            regimen_b_id = uuid.uuid4()
+            for regimen_id in (regimen_a_id, regimen_b_id):
+                connection.execute(
+                    tables["regimens"].insert().values(
+                        id=regimen_id,
+                        household_id=household_id,
+                        profile_id=profile_id,
+                        medication_id=medication_id,
+                        status="active",
+                        schedule_rule=schedule_rule,
+                        home_timezone="Asia/Kolkata",
+                        timezone_behavior="home",
+                        dose_quantity=Decimal("1"),
+                        dose_unit="tablet",
+                        start_at=start_at,
+                        created_at=start_at,
+                    )
+                )
+
+            # Never produced by either regimen's own schedule projection,
+            # yet reused by both -- exactly the collision the fix must not
+            # let corrupt either regimen's own history.
+            shared_occurrence_id = uuid.uuid4()
+            dose_event_a_id = uuid.uuid4()
+            dose_event_b_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=dose_event_a_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_a_id,
+                    occurrence_id=shared_occurrence_id,
+                    action="taken",
+                    occurred_at=datetime(2026, 1, 2, 2, 30, tzinfo=UTC),
+                    recorded_at=datetime(2026, 1, 2, 2, 30, tzinfo=UTC),
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=dose_event_b_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_b_id,
+                    occurrence_id=shared_occurrence_id,
+                    action="taken",
+                    occurred_at=datetime(2026, 1, 3, 2, 30, tzinfo=UTC),
+                    recorded_at=datetime(2026, 1, 3, 2, 30, tzinfo=UTC),
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+
+        # Must not raise: the (household_id, occurrence_id, revision) unique
+        # constraint the V2 schema enforces would reject two regimens'
+        # quarantined rows sharing one unscoped raw ID as revision 1 twins.
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("revision", sa.Integer()),
+            )
+            rows_by_id = {
+                row.id: row
+                for row in connection.execute(
+                    sa.select(
+                        v2_dose_events.c.id,
+                        v2_dose_events.c.occurrence_id,
+                        v2_dose_events.c.nominal_slot,
+                        v2_dose_events.c.revision,
+                    ).where(v2_dose_events.c.id.in_([dose_event_a_id, dose_event_b_id]))
+                )
+            }
+            row_a = rows_by_id[dose_event_a_id]
+            row_b = rows_by_id[dose_event_b_id]
+            assert row_a.nominal_slot == f"legacy_unmapped:{shared_occurrence_id}"
+            assert row_b.nominal_slot == f"legacy_unmapped:{shared_occurrence_id}"
+            # Each regimen's quarantined identity is derived from its own
+            # regimen_id, so the shared raw ID no longer collides.
+            assert row_a.occurrence_id == _derived_id(
+                regimen_a_id, f"legacy_unmapped:{shared_occurrence_id}"
+            )
+            assert row_b.occurrence_id == _derived_id(
+                regimen_b_id, f"legacy_unmapped:{shared_occurrence_id}"
+            )
+            assert row_a.occurrence_id != row_b.occurrence_id
+            # Each row is the only dose event its own regimen has ever
+            # recorded against its own derived identity, so each must be
+            # revision 1. Grouping the two regimens' histories together
+            # under the shared raw ID would instead number them 1 and 2.
+            assert row_a.revision == 1
+            assert row_b.revision == 1
+
+        # Downgrading must restore both rows to the original shared raw ID
+        # -- recoverable verbatim from nominal_slot -- without raising, even
+        # though upgrade() stored two different derived identities for them.
+        command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+        with engine.begin() as connection:
+            v1_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+            )
+            downgraded = {
+                row.id: row.occurrence_id
+                for row in connection.execute(
+                    sa.select(v1_dose_events.c.id, v1_dose_events.c.occurrence_id).where(
+                        v1_dose_events.c.id.in_([dose_event_a_id, dose_event_b_id])
+                    )
+                )
+            }
+            assert downgraded[dose_event_a_id] == shared_occurrence_id
+            assert downgraded[dose_event_b_id] == shared_occurrence_id
     finally:
         engine.dispose()
 
