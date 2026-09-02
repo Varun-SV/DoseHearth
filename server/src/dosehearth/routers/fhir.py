@@ -448,13 +448,24 @@ def import_fhir_bundle(
     return _import_response(item)
 
 
-def _get_import(session: Session, household_id: UUID, import_id: UUID) -> InteropImport:
-    item = session.scalar(
-        select(InteropImport).where(
-            InteropImport.id == import_id,
-            InteropImport.household_id == household_id,
-        )
+def _get_import(
+    session: Session,
+    household_id: UUID,
+    import_id: UUID,
+    *,
+    for_update: bool = False,
+) -> InteropImport:
+    statement = select(InteropImport).where(
+        InteropImport.id == import_id,
+        InteropImport.household_id == household_id,
     )
+    if for_update:
+        # populate_existing matters as much as the lock: with_for_update()
+        # locks the row in the database, but SQLAlchemy would still hand back
+        # attribute values already cached in this session's identity map, so
+        # a status read after the lock could be the pre-lock value.
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    item = session.scalar(statement)
     if item is None:
         raise HTTPException(status_code=404, detail="FHIR import not found")
     return item
@@ -527,7 +538,13 @@ def activate_fhir_import(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RegimenResponse:
-    item = _get_import(session, principal.household_id, import_id)
+    # Lock the import row before reading its status: the regimen this
+    # creates is not uniquely linked back to the import, so two concurrent
+    # activations could both read "reviewed", both create a regimen, and
+    # both commit -- leaving one reviewed source with two active schedules.
+    # Holding the row lock across the check and the status write makes the
+    # second request observe "activated" and fall into the 409 above.
+    item = _get_import(session, principal.household_id, import_id, for_update=True)
     if item.status != "reviewed":
         raise HTTPException(status_code=409, detail="FHIR import must be reviewed first")
     if payload.regimen.profile_id != item.profile_id:

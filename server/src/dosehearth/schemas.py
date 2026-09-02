@@ -756,6 +756,11 @@ class RegimenResponse(BaseModel):
     end_at: datetime | None
     stopped_at: datetime | None
     allowed_actions: list[DoseResolutionAction] | None
+    # True only for an active travel_local regimen with no verified travel
+    # context covering right now. Offline-first clients need this stated
+    # rather than inferred from an empty occurrence list, which is equally
+    # true of a PRN-only or not-yet-due rule that needs no travel context.
+    travel_context_unresolved: bool = False
 
 
 class StockLotCreate(BaseModel):

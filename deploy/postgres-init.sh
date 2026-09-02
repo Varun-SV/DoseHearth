@@ -12,9 +12,51 @@ set -eu
 : "${DOSEHEARTH_RESTORE_DATABASE_USER:?restore database user is required}"
 : "${DOSEHEARTH_RESTORE_DATABASE_PASSWORD:?restore database password is required}"
 
-psql --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" --set=ON_ERROR_STOP=1 \
+# Which role this script connects and reassigns ownership as.
+#
+# On a fresh volume that is POSTGRES_USER: the official postgres image makes
+# it the cluster's initdb bootstrap superuser, and it owns everything.
+#
+# On a volume carried over from a compose.yaml that predates the split roles,
+# the bootstrap superuser is whatever POSTGRES_USER was back then (the old
+# default was "dosehearth"), and the image *ignores* a changed POSTGRES_USER
+# on an already-initialized volume -- so the role this script is configured
+# to connect as does not exist, authentication fails, and the roles it is
+# supposed to provision are never created. The server then cannot start
+# either, because its runtime/migration roles are missing too.
+#
+# So when connecting over the network (the compose `postgres-roles` service
+# sets PGHOST; the initdb-time mount does not) and the configured admin
+# cannot connect, fall back to the legacy admin credentials the operator
+# still has in their .env. Ownership is reassigned from that role as well,
+# since on such a volume it is the legacy admin -- not POSTGRES_USER -- that
+# actually owns the existing tables.
+ADMIN_USER="$POSTGRES_USER"
+LEGACY_ADMIN_USER="${DOSEHEARTH_POSTGRES_LEGACY_ADMIN_USER:-}"
+
+if [ -n "${PGHOST:-}" ] && [ -n "$LEGACY_ADMIN_USER" ]; then
+  if ! psql --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      --set=ON_ERROR_STOP=1 -tAc 'SELECT 1' >/dev/null 2>&1; then
+    if PGPASSWORD="${DOSEHEARTH_POSTGRES_LEGACY_ADMIN_PASSWORD:-}" \
+      psql --username "$LEGACY_ADMIN_USER" --dbname "$POSTGRES_DB" \
+        --set=ON_ERROR_STOP=1 -tAc 'SELECT 1' >/dev/null 2>&1; then
+      echo "dosehearth: '$POSTGRES_USER' cannot connect; bootstrapping roles as" \
+        "the pre-existing '$LEGACY_ADMIN_USER' admin on this retained volume." >&2
+      ADMIN_USER="$LEGACY_ADMIN_USER"
+      PGPASSWORD="${DOSEHEARTH_POSTGRES_LEGACY_ADMIN_PASSWORD:-}"
+      export PGPASSWORD
+    fi
+  fi
+fi
+
+# Ownership is reassigned from both names so a volume whose tables are still
+# owned by the legacy admin is repaired even when the configured admin role
+# does exist and connects. When no legacy admin is configured this collapses
+# to the connecting role alone.
+psql --username "$ADMIN_USER" --dbname "$POSTGRES_DB" --set=ON_ERROR_STOP=1 \
   --set=database_name="$POSTGRES_DB" \
-  --set=admin_user="$POSTGRES_USER" \
+  --set=admin_user="$ADMIN_USER" \
+  --set=legacy_admin_user="${LEGACY_ADMIN_USER:-$ADMIN_USER}" \
   --set=runtime_user="$DOSEHEARTH_RUNTIME_DATABASE_USER" \
   --set=runtime_password="$DOSEHEARTH_RUNTIME_DATABASE_PASSWORD" \
   --set=migration_user="$DOSEHEARTH_MIGRATION_DATABASE_USER" \
@@ -79,11 +121,13 @@ SELECT format('ALTER SCHEMA public OWNER TO %I', :'migration_user')
 WHERE EXISTS (
   SELECT FROM pg_namespace n
   JOIN pg_roles r ON r.oid = n.nspowner
-  WHERE n.nspname = 'public' AND r.rolname = :'admin_user'
+  WHERE n.nspname = 'public'
+    AND r.rolname IN (:'admin_user', :'legacy_admin_user')
 ) \gexec
 SELECT format('ALTER TABLE %I.%I OWNER TO %I', schemaname, tablename, :'migration_user')
 FROM pg_tables
-WHERE schemaname = 'public' AND tableowner = :'admin_user' \gexec
+WHERE schemaname = 'public'
+  AND tableowner IN (:'admin_user', :'legacy_admin_user') \gexec
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SELECT format(

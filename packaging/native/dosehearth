@@ -23,6 +23,7 @@ runtime_dir=${DOSEHEARTH_RUNTIME_DIR:-$runtime_default}
 data_dir=${DOSEHEARTH_DATA_DIR:-$data_default}
 admin_url_file=${DOSEHEARTH_ADMIN_URL_FILE:-$admin_url_file_default}
 server="$runtime_dir/dosehearth-server"
+service_plist=${DOSEHEARTH_SERVICE_PLIST:-/Library/LaunchDaemons/in.varunsv.dosehearth.server.plist}
 
 fail() {
   printf 'DoseHearth error: %s\n' "$*" >&2
@@ -49,6 +50,48 @@ service() {
       logs) systemctl status "$service_label" --no-pager; journalctl -u "$service_label" -f ;;
       *) systemctl "$action" "$service_label" ;;
     esac
+  fi
+}
+
+# Take the service fully offline for a destructive maintenance operation.
+#
+# `service stop` is not enough on macOS: it maps to `launchctl kill SIGTERM`,
+# which only signals the process, and the daemon's plist sets KeepAlive, so
+# launchd relaunches it immediately. A restore would then be replacing the
+# database, the document store and the master key underneath a live server --
+# risking writes against a half-swapped installation, or a restore that fails
+# outright on files the running server still holds open. `bootout` unloads the
+# job so KeepAlive cannot bring it back, and the wait makes sure it has really
+# exited before the caller touches any data.
+#
+# systemd needs none of this: `systemctl stop` is synchronous and suppresses
+# Restart= for an explicit stop.
+maintenance_stop() {
+  if [ "$system_name" = "Darwin" ]; then
+    launchctl bootout "system/$service_label" 2>/dev/null || true
+    waited=0
+    while launchctl print "system/$service_label" >/dev/null 2>&1; do
+      if [ "$waited" -ge 30 ]; then
+        fail "timed out waiting for $service_label to stop before maintenance"
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+  else
+    service stop
+  fi
+}
+
+maintenance_start() {
+  if [ "$system_name" = "Darwin" ]; then
+    if [ -f "$service_plist" ]; then
+      launchctl bootstrap system "$service_plist" 2>/dev/null ||
+        launchctl kickstart "system/$service_label"
+    else
+      launchctl kickstart "system/$service_label"
+    fi
+  else
+    service start
   fi
 }
 
@@ -93,12 +136,12 @@ case "$command_name" in
     ;;
   restore)
     require_runtime
-    service stop
+    maintenance_stop
     if "$server" restore "$@" --data-dir "$data_dir"; then
-      service start
+      maintenance_start
     else
       result=$?
-      service start || true
+      maintenance_start || true
       exit "$result"
     fi
     ;;

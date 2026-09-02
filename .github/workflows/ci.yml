@@ -403,6 +403,37 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Provision statically-linked OpenSSL for the x64 Rust build (cryptography wheel)
+        # cryptography publishes no macOS x86_64 wheel for this pin, so pip's
+        # "Collecting cryptography==50.0.0" falls through to downloading
+        # cryptography-50.0.0.tar.gz and building it from source on this leg
+        # (confirmed in CI logs: a two-minute "Building wheel for
+        # cryptography" run, absent on arm64, which installs the official
+        # prebuilt wheel and needs no OpenSSL of its own — hook-cryptography
+        # reports "does not seem to be using dynamically linked OpenSSL"
+        # there). A from-source build here links the Rust extension
+        # dynamically against whatever Homebrew's openssl@3 exposes at
+        # /usr/local/opt/openssl@3, and PyInstaller's hook-cryptography then
+        # bundles that same libssl.3.dylib into the frozen executable. On
+        # this runner image the bundled dylib is missing symbols the
+        # freshly-built _rust.abi3.so resolves against (e.g.
+        # _SSL_get0_group_name, added in OpenSSL 3.2), so the packaged binary
+        # fails to import at first launch. Homebrew's openssl@3 formula also
+        # installs static archives (libssl.a/libcrypto.a); linking against
+        # those instead embeds OpenSSL directly into the Rust extension —
+        # matching how the official arm64 wheel already behaves — so there is
+        # no OpenSSL dylib for PyInstaller to bundle and no build-time versus
+        # bundle-time version to fall out of sync.
+        if: matrix.architecture == 'x64'
+        run: |
+          set -euo pipefail
+          prefix=$(brew --prefix openssl@3)
+          test -f "$prefix/lib/libssl.a" || {
+            echo "Homebrew openssl@3 has no static libssl.a at $prefix" >&2
+            exit 1
+          }
+          echo "OPENSSL_DIR=$prefix" >> "$GITHUB_ENV"
+          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
       - name: Build and smoke-test the real native server runtime
         run: |
           python -m pip install -e './server[packaging]'

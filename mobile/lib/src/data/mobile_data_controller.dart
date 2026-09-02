@@ -346,17 +346,15 @@ class MobileDataController extends ChangeNotifier {
         await _requestForSync<List<MobileScheduledDose>>(api.today(token));
     // The server omits travel-local occurrences from the schedule until a
     // verified travel context exists for the relevant window, rather than
-    // guessing from the phone's own transient timezone. An active
-    // travel-local regimen with no occurrence in today's window means this
-    // silent omission is happening right now, which the household should be
-    // told about instead of just seeing a shorter Today list.
-    final Set<String> scheduledRegimenIds =
-        today.map((MobileScheduledDose item) => item.regimenId).toSet();
+    // guessing from the phone's own transient timezone, and says so
+    // explicitly per regimen. Take that statement rather than inferring it
+    // from an empty Today list: a PRN-only rule, a future-dated
+    // specific-date rule and a routine-relative rule with no anchor event
+    // yet all legitimately produce no occurrence in this horizon, so the
+    // old absence test told people to add a travel timezone they had
+    // already verified.
     final bool hasUnverifiedTravelLocal = regimens.any(
-      (MobileRegimen item) =>
-          item.status == 'active' &&
-          item.timezoneBehavior == 'travel_local' &&
-          !scheduledRegimenIds.contains(item.id),
+      (MobileRegimen item) => item.travelContextUnresolved,
     );
     // `is` type promotion only narrows within a subtype hierarchy: it does
     // not carry across sibling interfaces implemented by the same class,

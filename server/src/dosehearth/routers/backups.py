@@ -326,14 +326,22 @@ def download_backup(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> FileResponse:
+    # Eligibility follows the local archive's own evidence, not the run's
+    # overall status. run_backup() marks the whole run "failed" when a
+    # configured WebDAV or S3 upload fails, but by then the local file has
+    # already been created, hashed, and proven restorable
+    # (restore_verified_at is set). Keying the download off status alone
+    # turned a perfectly good recovery artifact into a 404 purely because a
+    # remote destination was unreachable -- exactly when an operator is most
+    # likely to want the local copy in hand.
     row = session.scalar(
         select(BackupRun).where(
             BackupRun.id == run_id,
             BackupRun.household_id == principal.household_id,
-            BackupRun.status == "succeeded",
+            BackupRun.restore_verified_at.is_not(None),
         )
     )
-    if row is None or not row.local_path or not row.backup_name:
+    if row is None or not row.local_path or not row.backup_name or not row.sha256:
         raise HTTPException(status_code=404, detail="verified backup file not found")
     path = Path(row.local_path)
     if path.name != row.backup_name or path.suffix != ".dhbackup" or not path.is_file():

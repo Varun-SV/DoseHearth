@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from dosehearth import db
+from dosehearth.access_models import ProfileAccessGrant
 from dosehearth.models import InventoryTransaction
 
 STRONG = "a-sufficiently-long-password"
@@ -156,12 +157,13 @@ def test_caregiver_granted_manage_inventory_can_create_and_adjust_lots(
     assert adjusted.json()["quantity"] == "4"
 
 
-def test_guest_cannot_manage_inventory_even_if_explicitly_granted(
+def test_granting_a_guest_manage_inventory_is_rejected(
     client: TestClient, manager: dict[str, str], household: dict
 ) -> None:
-    """Guests stay read-only structurally, the same way `POST /doses`
-    keeps them out via `RequireCaregiver` -- not merely because the
-    default grant omits `manage_inventory`, so this grants it explicitly."""
+    """`manage_inventory` sits behind `RequireCaregiver`, which rejects a
+    guest before the per-profile capability is ever consulted, so such a
+    grant could never be exercised. The grant API refuses it up front
+    instead of letting the manager believe it took effect."""
 
     account = _invite(client, manager, "guest", "guest")
     granted = client.post(
@@ -173,9 +175,52 @@ def test_guest_cannot_manage_inventory_even_if_explicitly_granted(
             "record_categories": ["inventory"],
         },
     )
-    assert granted.status_code == 200, granted.text
-    guest = _activate(client, "guest")
+    assert granted.status_code == 422, granted.text
+    assert "manage_inventory" in granted.json()["detail"]
 
+    # The read-only part of the same grant is still accepted on its own.
+    allowed = client.post(
+        f"/api/v1/members/{account['account_id']}/profile-grants",
+        headers=manager,
+        json={
+            "profile_id": household["profile"]["id"],
+            "actions": ["view_inventory"],
+            "record_categories": ["inventory"],
+        },
+    )
+    assert allowed.status_code == 200, allowed.text
+
+
+def test_guest_cannot_manage_inventory_even_if_a_grant_carries_it(
+    client: TestClient, manager: dict[str, str], household: dict
+) -> None:
+    """Defence in depth. The grant API now refuses to create this state, so
+    write it straight to the database the way a grant stored by an older
+    build would look, and confirm the endpoint itself still keeps guests
+    out via `RequireCaregiver` rather than relying on the grant being
+    well-formed."""
+
+    account = _invite(client, manager, "guest", "guest")
+    granted = client.post(
+        f"/api/v1/members/{account['account_id']}/profile-grants",
+        headers=manager,
+        json={
+            "profile_id": household["profile"]["id"],
+            "actions": ["view_inventory"],
+            "record_categories": ["inventory"],
+        },
+    )
+    assert granted.status_code == 200, granted.text
+    with db.get_session_factory()() as session, session.begin():
+        grant = session.scalar(
+            select(ProfileAccessGrant).where(
+                ProfileAccessGrant.account_id == UUID(account["account_id"]),
+            )
+        )
+        assert grant is not None
+        grant.actions = ["view_inventory", "manage_inventory"]
+
+    guest = _activate(client, "guest")
     created = client.post(
         "/api/v1/inventory/lots",
         headers=guest,

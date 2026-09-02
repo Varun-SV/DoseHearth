@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from dosehearth.access import (
@@ -50,6 +50,14 @@ from dosehearth.tenancy import deployment_mode
 from dosehearth.url_validation import normalize_http_url, unsafe_tenant_host_reason
 
 router = APIRouter(prefix="/api/v1/reminders", tags=["reminders and escalation"])
+
+# Registration bounds. A real installation registers once, and again only when
+# the platform rotates its provider token, so these are far above normal use
+# while still keeping one account from spending the household's shared relay
+# budget in a loop.
+PUSH_REGISTRATION_MIN_INTERVAL = timedelta(seconds=30)
+PUSH_REGISTRATION_WINDOW = timedelta(minutes=10)
+PUSH_REGISTRATION_WINDOW_LIMIT = 20
 
 
 @router.post(
@@ -264,6 +272,63 @@ def register_push_subscription(
     settings = session.get(NotificationSettings, principal.household_id)
     if settings is None or settings.relay_mode == "disabled" or not settings.relay_url:
         raise HTTPException(status_code=409, detail="push relay is not configured")
+
+    # A wake is only ever delivered to a manager, or to a caregiver holding a
+    # current view_attention + doses grant -- see _subscription_can_receive()
+    # in services.py, which applies exactly this test at delivery time. An
+    # account without one can never receive anything it registers for, yet
+    # every registration still forwards a provider token to the shared relay
+    # and spends the household's per-client request budget there, which
+    # legitimate wakes need. Refuse up front rather than registering a
+    # subscription that delivery will always skip.
+    attention_profiles = accessible_profile_ids_for_capability(
+        session, principal, action="view_attention", category="doses"
+    )
+    if attention_profiles is not None and not attention_profiles:
+        raise HTTPException(
+            status_code=403,
+            detail="push registration requires an attention capability on at least one profile",
+        )
+
+    now = datetime.now(UTC)
+    row = session.scalar(
+        select(PushSubscription).where(
+            PushSubscription.household_id == principal.household_id,
+            PushSubscription.account_id == principal.account_id,
+            PushSubscription.device_id == payload.device_id,
+        )
+    )
+    # Bound how much relay budget one account can spend. The per-device
+    # minimum interval stops a client retry loop from re-registering the same
+    # installation continuously; the per-account window bounds the same abuse
+    # spread across freshly-invented device ids. Both are far above what a
+    # real installation needs -- a device registers once and again only when
+    # the platform rotates its provider token.
+    if row is not None and row.updated_at > now - PUSH_REGISTRATION_MIN_INTERVAL:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="this device registered for push too recently; try again shortly",
+            headers={"Retry-After": str(int(PUSH_REGISTRATION_MIN_INTERVAL.total_seconds()))},
+        )
+    recent_registrations = (
+        session.scalar(
+            select(func.count())
+            .select_from(PushSubscription)
+            .where(
+                PushSubscription.household_id == principal.household_id,
+                PushSubscription.account_id == principal.account_id,
+                PushSubscription.updated_at > now - PUSH_REGISTRATION_WINDOW,
+            )
+        )
+        or 0
+    )
+    if recent_registrations >= PUSH_REGISTRATION_WINDOW_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many push registrations; try again later",
+            headers={"Retry-After": str(int(PUSH_REGISTRATION_WINDOW.total_seconds()))},
+        )
+
     try:
         handle = register_push_provider_token(
             settings,
@@ -276,13 +341,6 @@ def register_push_subscription(
             detail="push relay registration failed",
         ) from error
 
-    row = session.scalar(
-        select(PushSubscription).where(
-            PushSubscription.household_id == principal.household_id,
-            PushSubscription.account_id == principal.account_id,
-            PushSubscription.device_id == payload.device_id,
-        )
-    )
     if row is None:
         row = PushSubscription(
             household_id=principal.household_id,
@@ -293,10 +351,32 @@ def register_push_subscription(
         )
         session.add(row)
     else:
+        previous_handle = row.opaque_handle
         row.platform = payload.platform
         row.opaque_handle = handle
         row.enabled = True
-        row.updated_at = datetime.now(UTC)
+        row.updated_at = now
+        if previous_handle and previous_handle != handle:
+            # The relay issues a new handle per registration, so a provider
+            # token rotation leaves the previous handle live at the relay with
+            # this device's old encrypted provider token still attached.
+            # Overwriting the only local reference to it would strand that
+            # material until the relay's own retention pruning removes it, and
+            # a later disable would only retire the new handle. Retire it now,
+            # best effort, on the same terms as disable_push_subscription.
+            try:
+                unregister_push_subscription(settings, opaque_handle=previous_handle)
+            except Exception as error:
+                record_audit(
+                    session,
+                    principal.household_id,
+                    principal.account_id,
+                    "notification.push_subscription_cleanup_deferred",
+                    "push_subscription",
+                    row.id,
+                    {"error_type": type(error).__name__},
+                    security_mandatory=True,
+                )
     session.flush()
     record_audit(
         session,

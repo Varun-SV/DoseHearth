@@ -10,7 +10,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
-from dosehearth.access import accessible_medication_ids, require_medication_access
+from dosehearth.access import (
+    accessible_medication_ids,
+    accessible_profile_ids_for_capability,
+    require_medication_access,
+)
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver
 from dosehearth.db import get_db
 from dosehearth.models import Account, InventoryTransaction, StockLot
@@ -318,6 +322,19 @@ def forecast(
             principal.household_id,
             medication,
             expiry_warning_days=expiry_warning_days,
+            # A household medication record can back regimens for several
+            # profiles. require_medication_access() only proves the caller
+            # reaches this medication through *some* authorized profile, so
+            # without this scope a caregiver granted view_inventory on one
+            # profile would get daily consumption, forecastability and a
+            # run-out date computed over other profiles' regimens too --
+            # aggregate treatment information they cannot otherwise see, and
+            # a number that depends on schedules they cannot view. Managers
+            # get None here, which forecast_medication treats as
+            # household-wide.
+            profile_ids=accessible_profile_ids_for_capability(
+                session, principal, action="view_inventory", category="inventory"
+            ),
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error

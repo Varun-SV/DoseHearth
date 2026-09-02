@@ -43,6 +43,42 @@ MEMBER_ACTIONS = PROFILE_GRANT_ACTIONS - {
 }
 MEMBER_CATEGORIES = PROFILE_RECORD_CATEGORIES
 
+# Which actions each delegated role can actually exercise.
+#
+# Several capability-gated endpoints also sit behind a *role* dependency
+# (RequireCaregiver, RequireManager) that runs before the per-profile
+# capability check ever happens. Granting one of those actions to a role the
+# dependency rejects produces a grant the account can never use, while the
+# manager who granted it sees it succeed and appear in the UI. These sets
+# keep the grant API honest about what a grant will actually buy.
+#
+# Guests are rejected by RequireCaregiver, so every write-ish or
+# attention action is dead for them; they keep the read-only actions whose
+# endpoints take CurrentPrincipal. upload_documents stays grantable because
+# the upload endpoint itself takes CurrentPrincipal.
+GUEST_ACTIONS = frozenset(
+    {
+        "view_schedule",
+        "view_inventory",
+        "view_documents",
+        "upload_documents",
+        "view_records",
+    }
+)
+# Caregivers pass RequireCaregiver but not RequireManager, and creating an
+# emergency share is manager-only.
+CAREGIVER_ACTIONS = PROFILE_GRANT_ACTIONS - {"create_emergency_share"}
+
+
+def grantable_actions(role: str) -> frozenset[str]:
+    """Actions a delegated grant can usefully carry for ``role``."""
+
+    if role == "guest":
+        return GUEST_ACTIONS
+    if role == "caregiver":
+        return CAREGIVER_ACTIONS
+    return PROFILE_GRANT_ACTIONS
+
 
 def profile_scope_for_account(
     session: Session,

@@ -10,7 +10,11 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import PROFILE_GRANT_ACTIONS, PROFILE_RECORD_CATEGORIES
+from dosehearth.access import (
+    PROFILE_GRANT_ACTIONS,
+    PROFILE_RECORD_CATEGORIES,
+    grantable_actions,
+)
 from dosehearth.access_models import AccountProfileLink, ProfileAccessGrant
 from dosehearth.auth import RequireManager
 from dosehearth.db import get_db
@@ -272,6 +276,23 @@ def grant_profile(
         else ["view_schedule", "view_inventory", "view_documents"]
     )
     default_categories = ["medications", "doses", "inventory", "documents"]
+    # Reject explicitly requested actions this role can never exercise. Several
+    # capability-gated endpoints also sit behind a role dependency that runs
+    # before the per-profile capability check, so e.g. a guest granted log_dose
+    # is rejected by RequireCaregiver long before the grant is consulted: the
+    # manager sees a grant that succeeded and is displayed in the editor, while
+    # the account it was granted to gets 403 on every attempt to use it.
+    if payload.actions is not None:
+        usable = grantable_actions(membership.role)
+        unusable = sorted(set(payload.actions) - usable)
+        if unusable:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"a {membership.role} account cannot exercise these actions: "
+                    f"{', '.join(unusable)}"
+                ),
+            )
     valid_from = payload.valid_from or datetime.now(UTC)
     if payload.expires_at is not None and payload.expires_at <= datetime.now(UTC):
         raise HTTPException(status_code=422, detail="expires_at must be in the future")

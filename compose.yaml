@@ -31,6 +31,15 @@ services:
   # already initialized. This runs the same idempotent role script over the
   # network on every `up` instead, so an existing volume gets the roles it
   # is still missing; it is a fast no-op once they already exist.
+  #
+  # On such a retained volume the admin role is still the one that volume was
+  # initialized with (the previous default was "dosehearth"), because the
+  # official image ignores a changed POSTGRES_USER once the data directory
+  # exists. The legacy credentials below let this job authenticate as that
+  # pre-existing admin and provision the split roles anyway; they default to
+  # the variable names the previous compose.yaml used, so an operator
+  # upgrading with their existing .env needs no new configuration. They are
+  # unused on a fresh volume.
   postgres-roles:
     image: postgres:16-alpine
     restart: "no"
@@ -41,6 +50,8 @@ services:
       POSTGRES_DB: ${DOSEHEARTH_POSTGRES_DB:-dosehearth}
       POSTGRES_USER: ${DOSEHEARTH_POSTGRES_ADMIN_USER:-dosehearth_admin}
       PGPASSWORD: ${DOSEHEARTH_POSTGRES_ADMIN_PASSWORD:?set the PostgreSQL admin password in .env}
+      DOSEHEARTH_POSTGRES_LEGACY_ADMIN_USER: ${DOSEHEARTH_POSTGRES_USER:-dosehearth}
+      DOSEHEARTH_POSTGRES_LEGACY_ADMIN_PASSWORD: ${DOSEHEARTH_POSTGRES_PASSWORD:-}
       DOSEHEARTH_RUNTIME_DATABASE_USER: ${DOSEHEARTH_RUNTIME_DATABASE_USER:-dosehearth_runtime}
       DOSEHEARTH_RUNTIME_DATABASE_PASSWORD: ${DOSEHEARTH_RUNTIME_DATABASE_PASSWORD:?set the runtime database password in .env}
       DOSEHEARTH_MIGRATION_DATABASE_USER: ${DOSEHEARTH_MIGRATION_DATABASE_USER:-dosehearth_migrator}

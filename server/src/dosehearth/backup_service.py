@@ -20,6 +20,7 @@ from dosehearth.backup import (
     upload_webdav,
 )
 from dosehearth.models import BackupRun, BackupSettings, OperationalAlert
+from dosehearth.tenancy import deployment_mode
 
 
 def default_backup_directory() -> Path:
@@ -186,6 +187,25 @@ def process_due_backups(
     *,
     household_id: UUID | None = None,
 ) -> int:
+    if deployment_mode() == "multi_household":
+        # A backup is installation-scoped: create_verified_backup() snapshots
+        # the whole database through the read-all backup role, not one
+        # household's rows. In multi-household mode that snapshot spans every
+        # tenant, while the BackupSettings row driving it belongs to a single
+        # household and carries that household's WebDAV/S3 destination and
+        # passphrase -- so running it would deliver every tenant's data to one
+        # tenant's storage.
+        #
+        # The settings API already refuses to configure backups in this mode
+        # (routers/backups.py `_supported`), but a row enabled *before* the
+        # operator switched an existing installation to multi-household
+        # survives that change and stays eligible here. Skip those rows
+        # rather than disabling them: the operator's original configuration
+        # is preserved if they switch back, and the settings response already
+        # reports `deployment_supported: false` so the household UI does not
+        # claim backups are running. Installation backups in this mode are
+        # the operator's own responsibility (`dosehearth-server backup`).
+        return 0
     now = datetime.now(UTC)
     statement = select(BackupSettings).where(
         BackupSettings.enabled.is_(True),

@@ -276,14 +276,28 @@ async def upload_document(
     except DocumentStorageError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     digest = hashlib.sha256(data).hexdigest()
+    # Deduplicate within the profile the document is being filed under, not
+    # across the whole household. A Document carries exactly one profile_id
+    # and there is no way to re-file or share one afterwards, so a
+    # household-wide digest match permanently blocked two legitimate cases:
+    # the same source page applying to two people (a prescription covering
+    # siblings, one scanned insurance letter), and re-uploading against the
+    # right profile after a manager first filed it under the wrong one.
+    # Each copy is stored as its own encrypted blob, which it has to be:
+    # store_document() keys the ciphertext by document_id and binds that id
+    # into the AES-GCM associated data, so two documents cannot share a file.
     existing = session.scalar(
         select(Document.id).where(
             Document.household_id == principal.household_id,
+            Document.profile_id == profile_id,
             Document.sha256 == digest,
         )
     )
     if existing is not None:
-        raise HTTPException(status_code=409, detail="this exact document is already stored")
+        raise HTTPException(
+            status_code=409,
+            detail="this exact document is already stored for this profile",
+        )
 
     document_id = uuid4()
     relative_key = ""
@@ -700,14 +714,23 @@ def create_prescription_draft(
 
 
 def _get_prescription(
-    session: Session, household_id: UUID, prescription_id: UUID
+    session: Session,
+    household_id: UUID,
+    prescription_id: UUID,
+    *,
+    for_update: bool = False,
 ) -> PrescriptionVersion:
-    version = session.scalar(
-        select(PrescriptionVersion).where(
-            PrescriptionVersion.id == prescription_id,
-            PrescriptionVersion.household_id == household_id,
-        )
+    statement = select(PrescriptionVersion).where(
+        PrescriptionVersion.id == prescription_id,
+        PrescriptionVersion.household_id == household_id,
     )
+    if for_update:
+        # populate_existing matters as much as the lock: with_for_update()
+        # locks the row in the database, but SQLAlchemy would still hand back
+        # attribute values already cached in this session's identity map, so
+        # a status read after the lock could be the pre-lock value.
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    version = session.scalar(statement)
     if version is None:
         raise HTTPException(status_code=404, detail="prescription version not found")
     return version
@@ -786,7 +809,17 @@ def activate_prescription(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RegimenResponse:
-    version = _get_prescription(session, principal.household_id, prescription_id)
+    # Lock the version row before reading its status: nothing links the
+    # regimen this creates back to the prescription uniquely, so two
+    # concurrent activations could both read "approved", both call
+    # create_regimen_record(), and both commit -- leaving one reviewed
+    # prescription with two active regimens, duplicate scheduled doses and
+    # duplicate inventory consumption. Holding the row lock across the
+    # check and the status write makes the second request observe
+    # "activated" and fall into the 409 below.
+    version = _get_prescription(
+        session, principal.household_id, prescription_id, for_update=True
+    )
     if version.status != "approved":
         raise HTTPException(
             status_code=409,
