@@ -226,6 +226,39 @@ def occurrences_for_regimen(
                     existing = by_id.get(occurrence.occurrence_id)
                     if existing is None or occurrence.scheduled_at < existing.scheduled_at:
                         by_id[occurrence.occurrence_id] = occurrence
+            # Travelling east compresses the day, and a slot can fall through
+            # every segment. Each segment only keeps occurrences landing
+            # inside its own [start, end) window, so when the travel zone is
+            # ahead of home, a slot's travel-zone instant can land *before*
+            # the context boundary while its home-zone instant lands *after*
+            # it: the home segment ends too early to claim it and the travel
+            # segment starts too late. Neither claims it, and the dose
+            # disappears outright -- no occurrence id, so no reminder, no
+            # missed marker, and no way to record it, because
+            # _resolve_dose_occurrence regenerates candidates from here too.
+            # (Travelling west is the mirror image and produces a duplicate
+            # instead, which the earliest-wins merge above already settles.)
+            #
+            # Fall back to the regimen's home zone for any slot no segment
+            # claimed. That is the same baseline this projection already uses
+            # wherever no persisted context covers the time, it is
+            # deterministic, and it keeps the dose live and reminder-able
+            # rather than silently dropping it. Callers that would rather see
+            # nothing than a home-zone reading ask for
+            # omit_unresolved_travel_local instead. setdefault means this only
+            # ever fills genuine gaps: occurrence ids are derived from the
+            # nominal local slot, not the instant, so a slot any segment
+            # already resolved keeps that resolution untouched.
+            for occurrence in _generate_plan_occurrences(
+                session,
+                regimen,
+                plan,
+                effective_start - padding,
+                effective_end + padding,
+                travel_timezone=regimen.home_timezone,
+                now=now,
+            ):
+                by_id.setdefault(occurrence.occurrence_id, occurrence)
             return sorted(
                 (
                     occurrence
