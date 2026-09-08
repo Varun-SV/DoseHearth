@@ -6,6 +6,7 @@ from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -90,51 +91,40 @@ def test_multiple_calendar_rules_can_alternate_dose_variants(
     assert [row["dose_quantity"] for row in rows] == ["5", "10", "5", "10"]
 
 
+@pytest.mark.parametrize("hour, retimes", [(12, True), (17, False)])
 def test_relative_schedule_uses_planned_override_then_actual_event(
     client: TestClient,
     household: dict,
+    monkeypatch,
+    hour: int,
+    retimes: bool,
 ) -> None:
-    # This test needs one local calendar day that straddles "now": a past
-    # instant for the observed routine event (schemas.py rejects a future
-    # occurred_at) and a still-future planned slot, because an observation
-    # recorded after its planned instant has already passed deliberately
-    # does NOT retime the occurrence (generate_relative_occurrences'
-    # `recorded_at >= planned_utc` guard -- it must not move a slot the
-    # household may already have acted on).
-    #
-    # Pinning the zone made that straddle a property of the wall clock: with
-    # Asia/Kolkata and a hardcoded 21:30 slot the test only passed when the
-    # suite happened to run before 16:00 UTC, and CI went red the first time
-    # it ran in the evening. Choose the zone from the clock instead, so local
-    # "now" is always mid-morning and both instants exist on the same local
-    # day whenever the suite runs. Etc/GMT zones are whole-hour and DST-free,
-    # which keeps the arithmetic below exact (their sign is inverted: UTC+5
-    # is "Etc/GMT-5").
-    now = datetime.now(UTC)
-    offset_hours = (10 - now.hour) % 24
-    if offset_hours > 14:  # keep within the Etc/GMT-14..Etc/GMT+12 range
-        offset_hours -= 24
-    zone = ZoneInfo(f"Etc/GMT{-offset_hours:+d}")
-    local_now = now.astimezone(zone)
-    assert 10 <= local_now.hour < 11, local_now  # mid-morning, by construction
+    # Exercise both sides of the planned 21:30 IST dose without depending
+    # on the wall clock of the machine running this test.
+    now = datetime(2026, 8, 21, hour, tzinfo=UTC)
 
-    target_date = local_now.date()
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    for module in (
+        "models", "schemas", "services", "schedule_context",
+        "routers.routines", "routers.schedule", "routers.regimens",
+    ):
+        monkeypatch.setattr(f"dosehearth.{module}.datetime", Clock)
+    kolkata = ZoneInfo("Asia/Kolkata")
+    target_date = now.astimezone(kolkata).date()
     target = target_date.isoformat()
     previous_day = (target_date - timedelta(days=1)).isoformat()
-    # The query window must cover the full zone-local target day, not the UTC
-    # calendar day sharing its date string: at a non-zero offset a local
-    # instant can fall on the neighbouring UTC day, which a naive
-    # f"{target}T00:00:00Z" boundary would exclude.
-    window_start = datetime.combine(target_date, time.min, tzinfo=zone).astimezone(UTC)
+    # The query window below must cover the full Kolkata-local target day,
+    # not the UTC calendar day sharing its date string: IST is UTC+5:30, so
+    # an early-morning IST instant (before 05:30) falls on the *previous*
+    # UTC day, which a naive f"{target}T00:00:00Z" boundary would exclude.
+    window_start = datetime.combine(target_date, time.min, tzinfo=kolkata).astimezone(UTC)
     window_end = datetime.combine(
-        target_date + timedelta(days=1), time.min, tzinfo=zone
+        target_date + timedelta(days=1), time.min, tzinfo=kolkata
     ).astimezone(UTC)
-    # Two hours out, so the planned slot (override + 30min offset) is still
-    # ahead of the observation recorded below and stays on the target day.
-    override_time = (local_now + timedelta(hours=2)).time().replace(
-        microsecond=0, second=0
-    )
-    planned_local = datetime.combine(target_date, override_time) + timedelta(minutes=30)
 
     anchor = client.post(
         "/api/v1/routines/anchors",
@@ -150,7 +140,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     override = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": target, "local_time": override_time.isoformat()},
+        json={"local_date": target, "local_time": "21:00:00"},
     )
     assert override.status_code == 200, override.text
 
@@ -186,7 +176,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
                     }
                 ],
             },
-            "home_timezone": str(zone),
+            "home_timezone": "Asia/Kolkata",
             "start_at": f"{previous_day}T00:00:00Z",
         },
     )
@@ -200,7 +190,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
     assert len(planned) == 1
-    assert planned[0]["nominal_local"] == planned_local.isoformat()
+    assert planned[0]["nominal_local"] == f"{target}T21:30:00"
     occurrence_id = planned[0]["occurrence_id"]
 
     # Just now (minus a small buffer so it is unambiguously in the past)
@@ -208,7 +198,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     # timestamp, so it must be derived from the same `now` as target_date.
     actual_utc = now - timedelta(minutes=1)
     expected_actual_local = (
-        actual_utc.astimezone(zone) + timedelta(minutes=30)
+        actual_utc.astimezone(kolkata) + timedelta(minutes=30)
     ).replace(tzinfo=None)
     routine_device_id = str(uuid4())
     event_payload = {
@@ -244,7 +234,10 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     actual = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
-    assert actual[0]["nominal_local"] == expected_actual_local.isoformat()
+    expected_nominal = (
+        expected_actual_local.isoformat() if retimes else planned[0]["nominal_local"]
+    )
+    assert actual[0]["nominal_local"] == expected_nominal
     assert actual[0]["occurrence_id"] == occurrence_id
 
 
