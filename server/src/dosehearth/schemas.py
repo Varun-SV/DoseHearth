@@ -700,6 +700,8 @@ class RegimenResponse(BaseModel):
     stopped_at: datetime | None
     allowed_actions: list[DoseResolutionAction] | None
 
+    travel_context_unresolved: bool = False
+
 
 class StockLotCreate(BaseModel):
     medication_id: UUID

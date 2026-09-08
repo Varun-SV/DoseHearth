@@ -48,6 +48,11 @@ class _TravelLocalApi implements DoseHearthDataApi {
           doseUnit: 'tablet',
           homeTimezone: 'Asia/Kolkata',
           timezoneBehavior: 'travel_local',
+          // The server states this explicitly per regimen. The client must
+          // not re-derive it from "this regimen has no occurrence in the
+          // horizon", which is equally true of a PRN-only or not-yet-due
+          // rule that needs no travel context at all.
+          travelContextUnresolved: true,
           startAt: DateTime.utc(2026, 8, 1),
         ),
         MobileRegimen(
@@ -169,6 +174,62 @@ Widget _travelHome({required _TravelLocalApi api, required FakeSecureStore store
   );
 }
 
+/// A travel_local regimen that is PRN-only, with a travel context the server
+/// has already verified (travel_context_unresolved: false). It produces no
+/// occurrence in the horizon -- as any PRN rule does -- so the old
+/// "no occurrence means unresolved" inference flagged it and told the person
+/// to add a travel timezone they had already confirmed.
+class _VerifiedPrnTravelApi implements DoseHearthDataApi {
+  @override
+  Future<int> dataRevision(String accessToken) async => 13;
+
+  @override
+  Future<List<MobileProfile>> profiles(String accessToken) async =>
+      const <MobileProfile>[
+        MobileProfile(id: 'profile-1', displayName: 'Traveller', profileType: 'adult'),
+      ];
+
+  @override
+  Future<List<MobileMedication>> medications(String accessToken) async =>
+      const <MobileMedication>[
+        MobileMedication(
+          id: 'med-1',
+          exactWording: 'As-needed medicine',
+          canonicalUnit: 'tablet',
+        ),
+      ];
+
+  @override
+  Future<List<MobileRegimen>> regimens(String accessToken) async => <MobileRegimen>[
+        MobileRegimen(
+          id: 'regimen-prn-travel',
+          profileId: 'profile-1',
+          medicationId: 'med-1',
+          medicationWording: 'As-needed medicine',
+          status: 'active',
+          scheduleRule: const <String, Object?>{'kind': 'prn'},
+          doseQuantity: 1,
+          doseUnit: 'tablet',
+          homeTimezone: 'Asia/Kolkata',
+          timezoneBehavior: 'travel_local',
+          travelContextUnresolved: false,
+          startAt: DateTime.utc(2026, 8, 1),
+        ),
+      ];
+
+  @override
+  Future<List<MobileScheduledDose>> today(String accessToken) async =>
+      const <MobileScheduledDose>[];
+
+  @override
+  Future<List<MobileDoseRecord>> doseHistory(String accessToken) async =>
+      const <MobileDoseRecord>[];
+
+  @override
+  Future<List<MobileStockLot>> stockLots(String accessToken) async =>
+      const <MobileStockLot>[];
+}
+
 void main() {
   test(
       'travel-local regimen keeps unaffected Today data and persists unavailable-travel state',
@@ -253,5 +314,27 @@ void main() {
     expect(controller.message, contains('last live server data loaded in this session'));
     expect(controller.message, contains('was not saved to the encrypted offline cache'));
     expect(controller.message, isNot(contains('last successful encrypted sync')));
+  });
+
+  test(
+      'a PRN-only travel-local regimen with a verified context is not reported '
+      'as needing a travel timezone', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final session = sessionFor();
+    final MobileDataController controller = MobileDataController(
+      session: session,
+      authorizationGeneration: 1,
+      cache: MobileSnapshotCache(store),
+      apiFactory: (_) => _VerifiedPrnTravelApi(),
+      authorizationOffline: false,
+      authorizationIsCurrent: (_) => true,
+    );
+
+    await controller.refresh();
+
+    // Today is legitimately empty: a PRN rule has no scheduled occurrence.
+    // That must not be read as a missing travel context.
+    expect(controller.snapshot?.today, isEmpty);
+    expect(controller.snapshot?.todayUnavailableReason, isNull);
   });
 }

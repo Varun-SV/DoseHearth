@@ -30,8 +30,8 @@ class MobileMedication {
 }
 
 class MobileRegimen {
-  const MobileRegimen({required this.id, required this.profileId, required this.medicationId, required this.medicationWording, required this.status, required this.scheduleRule, required this.doseQuantity, required this.doseUnit, required this.homeTimezone, required this.timezoneBehavior, this.instructionsAsWritten, this.startAt, this.endAt});
-  factory MobileRegimen.fromJson(Map<String, Object?> json) => MobileRegimen(id: requiredText(json, 'id'), profileId: requiredText(json, 'profile_id'), medicationId: requiredText(json, 'medication_id'), medicationWording: requiredText(json, 'medication_wording'), status: requiredText(json, 'status'), scheduleRule: requiredObjectMap(json, 'schedule_rule'), doseQuantity: requiredDouble(json, 'dose_quantity'), doseUnit: requiredText(json, 'dose_unit'), homeTimezone: requiredText(json, 'home_timezone'), timezoneBehavior: requiredText(json, 'timezone_behavior'), instructionsAsWritten: json['instructions_as_written']?.toString(), startAt: requiredDate(json, 'start_at'), endAt: optionalDate(json['end_at']));
+  const MobileRegimen({required this.id, required this.profileId, required this.medicationId, required this.medicationWording, required this.status, required this.scheduleRule, required this.doseQuantity, required this.doseUnit, required this.homeTimezone, required this.timezoneBehavior, this.travelContextUnresolved = false, this.instructionsAsWritten, this.startAt, this.endAt});
+  factory MobileRegimen.fromJson(Map<String, Object?> json) => MobileRegimen(id: requiredText(json, 'id'), profileId: requiredText(json, 'profile_id'), medicationId: requiredText(json, 'medication_id'), medicationWording: requiredText(json, 'medication_wording'), status: requiredText(json, 'status'), scheduleRule: requiredObjectMap(json, 'schedule_rule'), doseQuantity: requiredDouble(json, 'dose_quantity'), doseUnit: requiredText(json, 'dose_unit'), homeTimezone: requiredText(json, 'home_timezone'), timezoneBehavior: requiredText(json, 'timezone_behavior'), travelContextUnresolved: json['travel_context_unresolved'] == true, instructionsAsWritten: json['instructions_as_written']?.toString(), startAt: requiredDate(json, 'start_at'), endAt: optionalDate(json['end_at']));
   final String id;
   final String profileId;
   final String medicationId;
@@ -42,6 +42,7 @@ class MobileRegimen {
   final String doseUnit;
   final String homeTimezone;
   final String timezoneBehavior;
+  final bool travelContextUnresolved;
   final String? instructionsAsWritten;
   final DateTime? startAt;
   final DateTime? endAt;
@@ -89,7 +90,7 @@ class MobileRegimen {
     return 'Scheduled · $homeTimezone · $behavior';
   }
 
-  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'profile_id': profileId, 'medication_id': medicationId, 'medication_wording': medicationWording, 'status': status, 'schedule_rule': scheduleRule, 'dose_quantity': doseQuantity, 'dose_unit': doseUnit, 'home_timezone': homeTimezone, 'timezone_behavior': timezoneBehavior, 'instructions_as_written': instructionsAsWritten, 'start_at': startAt?.toUtc().toIso8601String(), 'end_at': endAt?.toUtc().toIso8601String()};
+  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'profile_id': profileId, 'medication_id': medicationId, 'medication_wording': medicationWording, 'status': status, 'schedule_rule': scheduleRule, 'dose_quantity': doseQuantity, 'dose_unit': doseUnit, 'home_timezone': homeTimezone, 'timezone_behavior': timezoneBehavior, 'travel_context_unresolved': travelContextUnresolved, 'instructions_as_written': instructionsAsWritten, 'start_at': startAt?.toUtc().toIso8601String(), 'end_at': endAt?.toUtc().toIso8601String()};
 }
 
 const List<String> _weekdayNames = <String>[
