@@ -12,6 +12,22 @@ import {
 import { AddProfileDialog, Dialog } from "./forms";
 import { zonedDateTimeToIso } from "./RegimenForm";
 
+/// "Now" as a YYYY-MM-DDTHH:MM wall clock in `timezone`, which is what the
+/// travel-context prompts ask for and what zonedDateTimeToIso reads back.
+export function nowInTimezone(timezone: string, instant: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).formatToParts(instant);
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}T${part("hour")}:${part("minute")}`;
+}
+
 function profileTypeLabel(profile: Profile): string {
   return profile.profile_type.replace("_", " ");
 }
@@ -139,29 +155,30 @@ export function RoutineAndTravelPanel({
     profiles.find((profile) => profile.id === id)?.display_name ?? "Unknown profile";
 
   async function endTravelContext(context: TravelContext) {
-    const now = new Date();
-    // toISOString() reports the UTC clock reading. Slicing it and offering
-    // that as a "local date and time" default, then re-parsing the prompt's
-    // answer with `new Date(input)` (which reads a bare string as browser-
-    // local time), shifts the default by the browser's UTC offset -- outside
-    // UTC, "now" is offered as a time in the past. Shifting by the offset
-    // first makes the sliced digits match the local wall clock instead.
-    const localDefault = new Date(now.getTime() - now.getTimezoneOffset() * 60_000)
-      .toISOString()
-      .slice(0, 16);
+    // Both halves of this prompt belong to the travel context's own zone,
+    // not the browser's. Offering the default in browser-local time asks
+    // the manager to end a trip at a wall clock they are not living on, and
+    // `new Date(input)` reads their bare answer back as browser-local too:
+    // entering noon for a London context from Asia/Kolkata stored 06:30 UTC
+    // instead of noon, moving the boundary and every occurrence around it.
+    // Context creation already converts through zonedDateTimeToIso; do the
+    // same here in both directions.
+    const localDefault = nowInTimezone(context.timezone);
     const input = window.prompt(
-      "End this travel context at what local date and time? (YYYY-MM-DDTHH:MM)",
+      `End this travel context at what local date and time in ${context.timezone}? (YYYY-MM-DDTHH:MM)`,
       localDefault,
     );
     if (input === null) return;
-    const parsed = new Date(input);
-    if (Number.isNaN(parsed.getTime())) {
+    let effectiveUntil: string;
+    try {
+      effectiveUntil = zonedDateTimeToIso(input.trim(), context.timezone);
+    } catch {
       setError("Enter a valid date and time to end this travel context.");
       return;
     }
     if (!window.confirm(`End the ${context.timezone} travel context now?`)) return;
     try {
-      await api.endTravelContext(context.id, { effective_until: parsed.toISOString() });
+      await api.endTravelContext(context.id, { effective_until: effectiveUntil });
       setError(null);
       await load();
       onChanged();
