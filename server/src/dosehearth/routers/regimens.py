@@ -97,6 +97,15 @@ def _to_response(
     regimen: Regimen, *, travel_context_unresolved: bool = False
 ) -> RegimenResponse:
     schedule = parse_schedule_plan(regimen.schedule_rule)
+    # regimen.dose_quantity/dose_unit are the V1 compatibility columns, and
+    # RegimenCreate populates them from the default variant's *inventory*
+    # amount. Echoing them here reported "2 tablets" for a variant that
+    # prescribes 10 mg and consumes two tablets, while /schedule aliases the
+    # same fields to the prescribed values -- so the mobile regimen card and
+    # the dose list disagreed about the same regimen. Report the prescribed
+    # dose, which is what these fields mean to a reader. The columns
+    # themselves are untouched: inventory decrementing still needs them.
+    default_variant = schedule.dose_variants[0]
     return RegimenResponse(
         travel_context_unresolved=travel_context_unresolved,
         id=regimen.id,
@@ -107,8 +116,8 @@ def _to_response(
         status=regimen.status,
         schedule=schedule,
         schedule_rule=_v1_compat_schedule_rule(schedule.rules[0]),
-        dose_quantity=regimen.dose_quantity,
-        dose_unit=regimen.dose_unit,
+        dose_quantity=default_variant.prescribed_quantity,
+        dose_unit=default_variant.prescribed_unit,
         home_timezone=regimen.home_timezone,
         timezone_behavior=regimen.timezone_behavior,
         instructions_as_written=regimen.instructions_as_written,

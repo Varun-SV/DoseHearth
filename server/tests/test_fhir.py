@@ -131,10 +131,11 @@ def test_fhir_export_reports_the_prescribed_dose_not_inventory_consumption(
     client: TestClient,
     household: dict,
 ) -> None:
-    """regimen.dose_quantity/dose_unit hold the first dose variant's
-    inventory consumption (RegimenCreate._normalize_schedule stores it there
-    for legacy compatibility), not the prescribed dose. A MedicationRequest
-    must report what the patient was actually prescribed.
+    """The regimen row's dose_quantity/dose_unit columns hold the first dose
+    variant's inventory consumption (RegimenCreate._normalize_schedule stores
+    it there for legacy compatibility), not the prescribed dose. A
+    MedicationRequest must report what the patient was actually prescribed,
+    reading it from the variant rather than those columns.
     """
 
     variant_id = str(uuid4())
@@ -174,8 +175,11 @@ def test_fhir_export_reports_the_prescribed_dose_not_inventory_consumption(
         },
     )
     assert created.status_code == 201, created.text
-    assert created.json()["dose_quantity"] == "0.2"
-    assert created.json()["dose_unit"] == "strip"
+    # The API response reports the prescribed dose, same as /schedule does;
+    # only the persisted compatibility columns hold the inventory amount,
+    # which is exactly why the export below cannot read them.
+    assert created.json()["dose_quantity"] == "2"
+    assert created.json()["dose_unit"] == "tablet"
 
     bundle = client.get(
         f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/export",

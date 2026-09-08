@@ -1890,8 +1890,30 @@ def _regimen_consumption_events(
     occurrences = occurrences_for_regimen(
         session, regimen, window_start, window_end, now=window_start
     )
+    # The dashboard lets a household resolve an occurrence before its
+    # scheduled instant, so a window that starts at "now" can still contain
+    # occurrences that are already decided. Projecting those as future
+    # consumption counts a taken dose twice -- it already reduced the stock
+    # this forecast starts from -- and subtracts a skipped dose that consumes
+    # nothing at all, in both cases predicting an early runout. Anything with
+    # an authoritative OccurrenceState is settled: its effect on stock is
+    # already recorded, or explicitly flagged for a human, and it will never
+    # be consumed again.
+    resolved_ids: set[UUID] = set()
+    projected_ids = [occurrence.occurrence_id for occurrence in occurrences]
+    if projected_ids:
+        resolved_ids = set(
+            session.scalars(
+                select(OccurrenceState.occurrence_id).where(
+                    OccurrenceState.household_id == regimen.household_id,
+                    OccurrenceState.occurrence_id.in_(projected_ids),
+                )
+            )
+        )
     events: list[tuple[datetime, Decimal]] = []
     for occurrence in occurrences:
+        if occurrence.occurrence_id in resolved_ids:
+            continue
         variant = plan.variant(occurrence.dose_variant)
         try:
             quantity = graph.convert(

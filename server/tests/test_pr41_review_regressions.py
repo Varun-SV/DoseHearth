@@ -1484,3 +1484,81 @@ def test_anchor_archival_ignores_a_regimen_whose_course_has_already_ended(
         f"/api/v1/routines/anchors/{ended_anchor_id}", headers=household["headers"]
     )
     assert archived.status_code == 204, archived.text
+
+
+def test_regimen_response_reports_the_prescribed_dose_not_the_inventory_dose(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A V2 variant can separate what is prescribed from what is consumed:
+    10 mg prescribed, two tablets drawn from stock. RegimenCreate fills the
+    V1 compatibility columns from the *inventory* side, so echoing those
+    columns made the regimen endpoint report "2 tablet" as the dose while
+    /schedule reported "10 mg" for the very same regimen. The prescribed
+    amount is what these fields mean to a reader."""
+
+    variant_id = str(uuid4())
+    created = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "Half strength",
+                        "prescribed_quantity": "10",
+                        "prescribed_unit": "mg",
+                        "inventory_quantity": "2",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "dose_variant_id": variant_id,
+                        "local_times": ["08:00"],
+                        "recurrence": {
+                            "kind": "daily",
+                            "anchor_date": (
+                                datetime.now(UTC) - timedelta(days=1)
+                            ).date().isoformat(),
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["dose_quantity"] == "10"
+    assert created.json()["dose_unit"] == "mg"
+
+    listed = client.get("/api/v1/regimens", headers=household["headers"])
+    assert listed.status_code == 200, listed.text
+    row = next(item for item in listed.json() if item["id"] == created.json()["id"])
+    assert row["dose_quantity"] == "10"
+    assert row["dose_unit"] == "mg"
+
+    # The same regimen as the schedule endpoint reports it -- these two must
+    # not disagree, which is the whole point.
+    window_start = datetime.now(UTC) - timedelta(days=1)
+    schedule = client.get(
+        "/api/v1/schedule",
+        headers=household["headers"],
+        params={
+            "window_start": window_start.isoformat(),
+            "window_end": (window_start + timedelta(days=3)).isoformat(),
+        },
+    )
+    assert schedule.status_code == 200, schedule.text
+    scheduled = [
+        item for item in schedule.json() if item["regimen_id"] == created.json()["id"]
+    ]
+    assert scheduled, schedule.text
+    assert scheduled[0]["dose_quantity"] == "10"
+    assert scheduled[0]["dose_unit"] == "mg"

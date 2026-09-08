@@ -187,3 +187,91 @@ def test_forecast_rate_excludes_idle_time_before_a_late_starting_regimen(
     # before the regimen started.
     rate = Decimal(forecast.json()["projected_daily_use"])
     assert rate > Decimal("0.5"), rate
+
+
+def test_forecast_ignores_an_occurrence_already_resolved_ahead_of_its_slot(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """The dashboard lets a household resolve an occurrence before its
+    scheduled instant, so a forecast window starting at "now" can still
+    contain occurrences that are already decided. Projecting a taken dose
+    counts it twice -- the stock this forecast starts from already reflects
+    it -- and projecting a skipped dose subtracts stock nothing consumed. In
+    both cases the runout comes out earlier than the truth."""
+
+    now = datetime.now(UTC)
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["08:00", "20:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+    regimen_id = regimen.json()["id"]
+
+    window_end = now + timedelta(days=2)
+    schedule = client.get(
+        "/api/v1/schedule",
+        headers=household["headers"],
+        params={
+            "window_start": now.isoformat(),
+            "window_end": window_end.isoformat(),
+        },
+    )
+    assert schedule.status_code == 200, schedule.text
+    upcoming = [
+        item for item in schedule.json() if item["regimen_id"] == regimen_id
+    ]
+    assert upcoming, schedule.text
+    target = upcoming[0]
+
+    baseline = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert baseline.status_code == 200, baseline.text
+
+    # Resolve the next occurrence early as "skipped": it consumes nothing,
+    # so it must simply drop out of the projected consumption timeline.
+    skipped = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": regimen_id,
+            "occurrence_id": target["occurrence_id"],
+            "scheduled_at": target["scheduled_at"],
+            "action": "skipped",
+            "occurred_at": now.isoformat(),
+            "device_id": "22222222-2222-4222-8222-222222222222",
+            "device_sequence": 1,
+        },
+    )
+    assert skipped.status_code in (200, 201), skipped.text
+
+    after = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert after.status_code == 200, after.text
+
+    # A skipped dose consumes nothing, so dropping it from the projected
+    # timeline must push the runout strictly later -- by one dose's worth of
+    # supply. Before this fix both numbers came back byte-identical to the
+    # baseline, because the skipped occurrence was still being subtracted.
+    assert baseline.json()["projected_runout_at"] is not None, baseline.text
+    assert after.json()["projected_runout_at"] is not None, after.text
+    assert (
+        after.json()["projected_runout_at"]
+        > baseline.json()["projected_runout_at"]
+    ), (baseline.text, after.text)
+    assert Decimal(after.json()["projected_daily_use"]) < Decimal(
+        baseline.json()["projected_daily_use"]
+    )
