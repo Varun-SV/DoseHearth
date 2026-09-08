@@ -94,25 +94,47 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     client: TestClient,
     household: dict,
 ) -> None:
-    # A logged actual routine event must be now-or-past (schemas.py rejects
-    # a future occurred_at) and only retimes a day that has not concluded
-    # relative to real "now" (RoutineAnchor.time_on's in-the-past freeze),
-    # so the one relevant calendar day here can only be today in the
-    # regimen's own timezone -- computed off the real clock rather than
-    # hardcoded, so it stays valid as the suite ages.
-    kolkata = ZoneInfo("Asia/Kolkata")
+    # This test needs one local calendar day that straddles "now": a past
+    # instant for the observed routine event (schemas.py rejects a future
+    # occurred_at) and a still-future planned slot, because an observation
+    # recorded after its planned instant has already passed deliberately
+    # does NOT retime the occurrence (generate_relative_occurrences'
+    # `recorded_at >= planned_utc` guard -- it must not move a slot the
+    # household may already have acted on).
+    #
+    # Pinning the zone made that straddle a property of the wall clock: with
+    # Asia/Kolkata and a hardcoded 21:30 slot the test only passed when the
+    # suite happened to run before 16:00 UTC, and CI went red the first time
+    # it ran in the evening. Choose the zone from the clock instead, so local
+    # "now" is always mid-morning and both instants exist on the same local
+    # day whenever the suite runs. Etc/GMT zones are whole-hour and DST-free,
+    # which keeps the arithmetic below exact (their sign is inverted: UTC+5
+    # is "Etc/GMT-5").
     now = datetime.now(UTC)
-    target_date = now.astimezone(kolkata).date()
+    offset_hours = (10 - now.hour) % 24
+    if offset_hours > 14:  # keep within the Etc/GMT-14..Etc/GMT+12 range
+        offset_hours -= 24
+    zone = ZoneInfo(f"Etc/GMT{-offset_hours:+d}")
+    local_now = now.astimezone(zone)
+    assert 10 <= local_now.hour < 11, local_now  # mid-morning, by construction
+
+    target_date = local_now.date()
     target = target_date.isoformat()
     previous_day = (target_date - timedelta(days=1)).isoformat()
-    # The query window below must cover the full Kolkata-local target day,
-    # not the UTC calendar day sharing its date string: IST is UTC+5:30, so
-    # an early-morning IST instant (before 05:30) falls on the *previous*
-    # UTC day, which a naive f"{target}T00:00:00Z" boundary would exclude.
-    window_start = datetime.combine(target_date, time.min, tzinfo=kolkata).astimezone(UTC)
+    # The query window must cover the full zone-local target day, not the UTC
+    # calendar day sharing its date string: at a non-zero offset a local
+    # instant can fall on the neighbouring UTC day, which a naive
+    # f"{target}T00:00:00Z" boundary would exclude.
+    window_start = datetime.combine(target_date, time.min, tzinfo=zone).astimezone(UTC)
     window_end = datetime.combine(
-        target_date + timedelta(days=1), time.min, tzinfo=kolkata
+        target_date + timedelta(days=1), time.min, tzinfo=zone
     ).astimezone(UTC)
+    # Two hours out, so the planned slot (override + 30min offset) is still
+    # ahead of the observation recorded below and stays on the target day.
+    override_time = (local_now + timedelta(hours=2)).time().replace(
+        microsecond=0, second=0
+    )
+    planned_local = datetime.combine(target_date, override_time) + timedelta(minutes=30)
 
     anchor = client.post(
         "/api/v1/routines/anchors",
@@ -128,7 +150,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     override = client.post(
         f"/api/v1/routines/anchors/{anchor_id}/overrides",
         headers=household["headers"],
-        json={"local_date": target, "local_time": "21:00:00"},
+        json={"local_date": target, "local_time": override_time.isoformat()},
     )
     assert override.status_code == 200, override.text
 
@@ -164,7 +186,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
                     }
                 ],
             },
-            "home_timezone": "Asia/Kolkata",
+            "home_timezone": str(zone),
             "start_at": f"{previous_day}T00:00:00Z",
         },
     )
@@ -178,7 +200,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
     assert len(planned) == 1
-    assert planned[0]["nominal_local"] == f"{target}T21:30:00"
+    assert planned[0]["nominal_local"] == planned_local.isoformat()
     occurrence_id = planned[0]["occurrence_id"]
 
     # Just now (minus a small buffer so it is unambiguously in the past)
@@ -186,7 +208,7 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     # timestamp, so it must be derived from the same `now` as target_date.
     actual_utc = now - timedelta(minutes=1)
     expected_actual_local = (
-        actual_utc.astimezone(kolkata) + timedelta(minutes=30)
+        actual_utc.astimezone(zone) + timedelta(minutes=30)
     ).replace(tzinfo=None)
     routine_device_id = str(uuid4())
     event_payload = {

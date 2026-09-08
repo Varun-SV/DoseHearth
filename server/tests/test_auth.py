@@ -248,6 +248,42 @@ def test_unknown_household_slug_pays_the_same_verification_cost_as_a_wrong_passw
     assert verifications, "expected the unknown-slug path to run a password verification"
 
 
+def test_unknown_household_slug_is_indistinguishable_from_a_wrong_password(
+    client: TestClient, manager: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Equal timing is not enough. If the unknown-slug rejection differs from
+    the wrong-password rejection in its body or its headers, a caller can
+    enumerate every household slug on the installation by reading the
+    response -- no timing measurement needed, which defeats the point of
+    equalising the cost in the first place."""
+
+    del manager
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    unknown_slug = client.post(
+        "/api/v1/auth/login",
+        json={
+            "household_slug": "no-such-household",
+            "login_name": "manager",
+            "password": "irrelevant-password",
+        },
+    )
+    known_slug_wrong_password = client.post(
+        "/api/v1/auth/login",
+        json={
+            "household_slug": "test-household",
+            "login_name": "manager",
+            "password": "definitely-not-the-password",
+        },
+    )
+
+    assert unknown_slug.status_code == known_slug_wrong_password.status_code == 401
+    assert unknown_slug.json() == known_slug_wrong_password.json()
+    assert unknown_slug.headers.get("WWW-Authenticate") == (
+        known_slug_wrong_password.headers.get("WWW-Authenticate")
+    )
+
+
 def test_setup_is_disabled_in_multi_household_mode(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

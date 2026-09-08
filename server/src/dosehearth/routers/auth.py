@@ -18,6 +18,7 @@ from dosehearth.access import profile_capabilities_for_account, profile_scope_fo
 from dosehearth.auth import (
     BROWSER_CSRF_COOKIE,
     BROWSER_SESSION_COOKIE,
+    INVALID_CREDENTIALS,
     AnyPrincipal,
     authenticate,
     household_exists,
@@ -310,13 +311,19 @@ def login(
             select(TenantDirectory).where(TenantDirectory.slug == payload.household_slug)
         )
         if directory is None:
-            # Do not reveal whether the slug or credential was wrong, in
-            # response text or timing: a valid slug with an unknown login
-            # or wrong password reaches authenticate()'s own dummy-digest
-            # verification below, so an unknown slug must pay that same
-            # scrypt cost rather than returning immediately -- otherwise a
-            # caller can enumerate valid household slugs from response time
-            # alone, even though the error text is identical either way.
+            # Do not reveal whether the slug or the credential was wrong, in
+            # response text, headers, or timing. A valid slug with an unknown
+            # login or wrong password reaches authenticate()'s own
+            # dummy-digest verification below, so an unknown slug must pay
+            # that same scrypt cost rather than returning immediately.
+            #
+            # Timing alone is not enough: raise the exact same exception
+            # authenticate() raises, rather than a separately worded 401.
+            # A distinct detail string ("invalid household, ...") or a
+            # missing WWW-Authenticate header is a far easier oracle than
+            # timing -- the caller just reads the response body and can
+            # enumerate every household slug on the installation, which is
+            # precisely what equalising the timing was meant to prevent.
             verify_password(payload.password, "scrypt$32768$8$1$00$00")
             throttle.record(
                 session,
@@ -326,10 +333,7 @@ def login(
                 scope_key=throttle_scope,
             )
             session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="invalid household, login name, or password",
-            )
+            raise INVALID_CREDENTIALS
         selected_household_id = directory.household_id
     else:
         if payload.household_slug:

@@ -31,11 +31,16 @@ BROWSER_SESSION_COOKIE = "dosehearth_session"
 BROWSER_CSRF_COOKIE = "dosehearth_csrf"
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
-_INVALID_CREDENTIALS = HTTPException(
+# The single sign-in rejection. Every failed-login path must raise exactly
+# this object -- same status, same detail, same headers. A second, separately
+# worded 401 elsewhere is an enumeration oracle even when the timing matches,
+# because the caller can simply read which message came back.
+INVALID_CREDENTIALS = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="invalid login name or password",
     headers={"WWW-Authenticate": "Bearer"},
 )
+_INVALID_CREDENTIALS = INVALID_CREDENTIALS
 _NOT_AUTHENTICATED = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="authentication required",
