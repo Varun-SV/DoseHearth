@@ -138,6 +138,8 @@ def test_persisted_travel_context_drives_schedule_without_request_timezone(
     household: dict[str, Any],
 ) -> None:
     _create_travel_local_regimen(client, household)
+    regimens = client.get("/api/v1/regimens", headers=household["headers"]).json()
+    assert regimens[0]["travel_context_unresolved"] is True
     now = datetime.now(UTC)
     payload = {
         "profile_id": household["profile"]["id"],
@@ -168,6 +170,8 @@ def test_persisted_travel_context_drives_schedule_without_request_timezone(
         json=payload,
     )
     assert context.status_code == 201, context.text
+    regimens = client.get("/api/v1/regimens", headers=household["headers"]).json()
+    assert regimens[0]["travel_context_unresolved"] is False
 
     response = client.get(
         "/api/v1/schedule/today",

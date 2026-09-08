@@ -270,6 +270,17 @@ class MobileDataController extends ChangeNotifier {
     if (wasOffline && !value) await refresh();
   }
 
+  bool _needsVerifiedTravelTimezone(List<MobileRegimen> regimens) {
+    final Set<String>? allowed = session.profileScope.householdWide
+        ? null
+        : session.profileScope.profileIdSet;
+    return regimens.any(
+      (MobileRegimen item) =>
+          item.travelContextUnresolved &&
+          (allowed == null || allowed.contains(item.profileId)),
+    );
+  }
+
   Future<_SyncCandidate> _readCandidate(
     DoseHearthDataApi api,
     String token,
@@ -306,7 +317,10 @@ class MobileDataController extends ChangeNotifier {
       doseHistory: base[3] as List<MobileDoseRecord>,
       stockLots: base[4] as List<MobileStockLot>,
       caregiverInbox: caregiverInbox,
-      todayUnavailableReason: null,
+      todayUnavailableReason: _needsVerifiedTravelTimezone(regimens)
+          ? 'Some travel-local doses require a verified travel timezone before '
+              'they can be shown here. Add a travel timezone to see them.'
+          : null,
     );
   }
 

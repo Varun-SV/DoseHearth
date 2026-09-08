@@ -122,6 +122,7 @@ class IoDoseHearthDataApi implements DoseHearthDataApi, DoseHearthWriteApi {
       queryParameters: <String, String>{
         'window_start': now.subtract(maxReminderPastHorizon).toIso8601String(),
         'window_end': now.add(futureHorizon).toIso8601String(),
+        'omit_unresolved_travel_local': 'true',
       },
     );
     return (await _getList(uri.toString(), accessToken))

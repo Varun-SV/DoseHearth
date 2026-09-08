@@ -12,13 +12,13 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Regimen, RoutineAnchor
+from dosehearth.models import Regimen, RoutineAnchor, TravelContext
 from dosehearth.routers.household import _get_profile, get_medication, lock_profile
 from dosehearth.routers.routines import lock_anchor
 from dosehearth.schemas import (
@@ -90,9 +90,12 @@ def _v1_compat_schedule_rule(rule: ScheduleRuleV2) -> dict:
     return rule.model_dump(mode="json")
 
 
-def _to_response(regimen: Regimen) -> RegimenResponse:
+def _to_response(
+    regimen: Regimen, *, travel_context_unresolved: bool = False
+) -> RegimenResponse:
     schedule = parse_schedule_plan(regimen.schedule_rule)
     return RegimenResponse(
+        travel_context_unresolved=travel_context_unresolved,
         id=regimen.id,
         profile_id=regimen.profile_id,
         medication_id=regimen.medication_id,
@@ -132,7 +135,48 @@ def list_regimens(
             statement = statement.where(Regimen.profile_id.in_(scope))
     if not include_stopped:
         statement = statement.where(Regimen.status == "active")
-    return [_to_response(item) for item in session.scalars(statement.order_by(Regimen.start_at))]
+    regimens = list(session.scalars(statement.order_by(Regimen.start_at)))
+
+    # Tell the client explicitly which active travel-local regimens currently
+    # have no verified travel context, instead of leaving it to infer that
+    # from an empty occurrence list. The mobile client used to conclude
+    # "unresolved" whenever an active travel_local regimen produced no
+    # occurrence in the fetched horizon, which is also true of a PRN-only
+    # rule, a future-dated specific-date rule, and a routine-relative rule
+    # with no anchor event yet -- so it told people to add a travel timezone
+    # they had already verified.
+    now = datetime.now(UTC)
+    unresolved_candidates = {
+        item.profile_id
+        for item in regimens
+        if item.timezone_behavior == "travel_local" and item.status == "active"
+    }
+    covered_profiles: set[UUID] = set()
+    if unresolved_candidates:
+        covered_profiles = set(
+            session.scalars(
+                select(TravelContext.profile_id).where(
+                    TravelContext.household_id == principal.household_id,
+                    TravelContext.profile_id.in_(unresolved_candidates),
+                    TravelContext.effective_from <= now,
+                    or_(
+                        TravelContext.effective_until.is_(None),
+                        TravelContext.effective_until > now,
+                    ),
+                )
+            )
+        )
+    return [
+        _to_response(
+            item,
+            travel_context_unresolved=(
+                item.timezone_behavior == "travel_local"
+                and item.status == "active"
+                and item.profile_id not in covered_profiles
+            ),
+        )
+        for item in regimens
+    ]
 
 
 @router.post("", response_model=RegimenResponse, status_code=status.HTTP_201_CREATED)

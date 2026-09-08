@@ -42,6 +42,7 @@ class MobileRegimen {
     required this.doseUnit,
     required this.homeTimezone,
     required this.timezoneBehavior,
+    this.travelContextUnresolved = false,
     this.schedule = const <String, Object?>{},
     this.reminderPolicy = const MobileReminderPolicy(),
     this.instructionsAsWritten,
@@ -67,6 +68,7 @@ class MobileRegimen {
       doseUnit: requiredText(json, 'dose_unit'),
       homeTimezone: requiredText(json, 'home_timezone'),
       timezoneBehavior: requiredText(json, 'timezone_behavior'),
+      travelContextUnresolved: json['travel_context_unresolved'] == true,
       reminderPolicy: rawPolicy is Map<Object?, Object?>
           ? MobileReminderPolicy.fromJson(Map<String, Object?>.from(rawPolicy))
           : const MobileReminderPolicy(),
@@ -87,6 +89,7 @@ class MobileRegimen {
   final String doseUnit;
   final String homeTimezone;
   final String timezoneBehavior;
+  final bool travelContextUnresolved;
   final MobileReminderPolicy reminderPolicy;
   final String? instructionsAsWritten;
   final DateTime? startAt;
@@ -165,6 +168,7 @@ class MobileRegimen {
         'dose_unit': doseUnit,
         'home_timezone': homeTimezone,
         'timezone_behavior': timezoneBehavior,
+        'travel_context_unresolved': travelContextUnresolved,
         'reminder_policy': reminderPolicy.toJson(),
         'instructions_as_written': instructionsAsWritten,
         'start_at': startAt?.toUtc().toIso8601String(),

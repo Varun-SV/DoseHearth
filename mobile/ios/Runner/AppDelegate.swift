@@ -551,13 +551,31 @@ private struct NativeReminderAction {
     do {
       if let raw = try secureStore.get("\(reminderPrefix)\(id)"),
          let data = raw.data(using: .utf8),
-         let item = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+         var item = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
         interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? interval
         let maximum = (item["maxReAlerts"] as? NSNumber)?.intValue ?? remainingReAlerts
         let syncedCompleted = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
         let completed = max(syncedCompleted, deliveredReAlerts)
         remainingReAlerts = max(0, maximum - completed)
         categoryIdentifier = reminderCategory(for: item)
+
+        // refillScheduleIfNeeded() below rebuilds candidates from this same
+        // persisted record via notificationRequests(), which fires relative
+        // to the record's scheduledAtMillis -- still the occurrence's
+        // original (already past) due time, since nothing here has updated
+        // it. Left unpatched, that refill would re-add the original
+        // re-alert sequence at an almost-immediate fire time alongside the
+        // snooze sequence scheduled below, exceeding the regimen's re-alert
+        // policy. Persist reAlertCount as fully consumed so
+        // notificationRequests() computes zero further requests for this
+        // occurrence until the next real replaceSchedule sync from Dart
+        // -- which already reflects post-snooze state -- takes over again.
+        item["reAlertCount"] = maximum
+        item["hasBeenShown"] = true
+        if let updated = try? JSONSerialization.data(withJSONObject: item),
+           let encoded = String(data: updated, encoding: .utf8) {
+          try? secureStore.put("\(reminderPrefix)\(id)", encoded)
+        }
       }
     } catch {
       // A generic snooze remains available if the persisted policy is unreadable.
