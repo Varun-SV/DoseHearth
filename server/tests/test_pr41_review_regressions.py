@@ -1349,3 +1349,138 @@ def test_dose_log_rejects_an_action_outside_the_regimens_allowed_actions(
         },
     )
     assert permitted.status_code == 201, permitted.text
+
+
+def test_anchor_archival_ignores_a_regimen_whose_course_has_already_ended(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A finite course keeps status "active" once its end_at passes: nothing
+    rewrites the row, and the UI offers no stop control. Matching on status
+    alone therefore left the anchor permanently un-archivable behind a
+    regimen that stopped generating occurrences months ago. A course that
+    has not ended -- including one that has not started yet -- must still
+    block it."""
+
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Dinner",
+            "default_local_time": "20:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    def _relative_regimen(start_at: datetime, end_at: datetime) -> str:
+        variant_id = str(uuid4())
+        created = client.post(
+            "/api/v1/regimens",
+            headers=household["headers"],
+            json={
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "schedule": {
+                    "version": 2,
+                    "dose_variants": [
+                        {
+                            "variant_id": variant_id,
+                            "label": "After dinner",
+                            "prescribed_quantity": "1",
+                            "prescribed_unit": "tablet",
+                            "inventory_quantity": "1",
+                            "inventory_unit": "tablet",
+                        }
+                    ],
+                    "rules": [
+                        {
+                            "kind": "relative",
+                            "dose_variant_id": variant_id,
+                            "routine_anchor_id": anchor_id,
+                            "offset_minutes": 30,
+                            "recurrence": {
+                                "kind": "daily",
+                                "anchor_date": start_at.date().isoformat(),
+                            },
+                        }
+                    ],
+                },
+                "home_timezone": "Asia/Kolkata",
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+            },
+        )
+        assert created.status_code == 201, created.text
+        return created.json()["id"]
+
+    now = datetime.now(UTC)
+    # A course that is still ahead of us must keep blocking archival.
+    _relative_regimen(now + timedelta(days=7), now + timedelta(days=14))
+    blocked = client.delete(
+        f"/api/v1/routines/anchors/{anchor_id}", headers=household["headers"]
+    )
+    assert blocked.status_code == 409, blocked.text
+
+    # Ending that course leaves the anchor archivable.
+    with_ended = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Breakfast",
+            "default_local_time": "08:00:00",
+        },
+    )
+    assert with_ended.status_code == 201, with_ended.text
+    ended_anchor_id = with_ended.json()["id"]
+    variant_id = str(uuid4())
+    created = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "After breakfast",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "relative",
+                        "dose_variant_id": variant_id,
+                        "routine_anchor_id": ended_anchor_id,
+                        "offset_minutes": 30,
+                        "recurrence": {
+                            "kind": "daily",
+                            "anchor_date": (now - timedelta(days=30)).date().isoformat(),
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(days=30)).isoformat(),
+            "end_at": (now - timedelta(days=1)).isoformat(),
+            # The still-upcoming course above covers the same profile and
+            # medication; running both deliberately is the point here.
+            "acknowledge_concurrent": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    # Nothing ever rewrites status when end_at simply passes -- which is
+    # exactly the state that used to block archival forever.
+    assert created.json()["status"] == "active"
+
+    archived = client.delete(
+        f"/api/v1/routines/anchors/{ended_anchor_id}", headers=household["headers"]
+    )
+    assert archived.status_code == 204, archived.text

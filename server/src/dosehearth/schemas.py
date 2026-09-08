@@ -1056,7 +1056,13 @@ class NotificationSettingsUpdate(BaseModel):
     smtp_from_address: str | None = Field(default=None, max_length=320)
     smtp_recipients: list[str] | None = Field(default=None, max_length=100)
     webhook_enabled: bool | None = None
-    webhook_url: str | None = Field(default=None, max_length=2048)
+    # Escalation copies this verbatim into NotificationDelivery.recipient_key,
+    # which is String(512) and part of the deliveries' unique target key. A
+    # longer URL passed validation and saved fine, then raised a length error
+    # inside advance_reminders on PostgreSQL -- rolling back that worker tick
+    # and re-raising on every later one, so the alert was never queued at all.
+    # 512 matches recipient_key and PushSubscription.opaque_handle beside it.
+    webhook_url: str | None = Field(default=None, max_length=512)
     webhook_secret: str | None = Field(default=None, max_length=8192)
     clear_webhook_secret: bool = False
 

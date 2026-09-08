@@ -1431,3 +1431,47 @@ def test_a_caregivers_default_grant_can_read_and_acknowledge_the_attention_inbox
     )
     assert acknowledged.status_code == 200, acknowledged.text
     assert acknowledged.json()["status"] == "acknowledged"
+
+
+def test_webhook_url_is_rejected_beyond_the_delivery_recipient_column(
+    client: TestClient,
+    manager: dict[str, str],
+) -> None:
+    """Escalation copies webhook_url verbatim into
+    NotificationDelivery.recipient_key, which is String(512). A longer URL
+    used to pass validation and save, then raise a length error inside
+    advance_reminders on PostgreSQL -- rolling back that worker tick and
+    doing the same on every later one, so the alert was never queued and no
+    caregiver was ever told. Rejecting it at the settings endpoint keeps
+    what is accepted and what is storable the same thing."""
+
+    too_long = "https://hooks.example.test/" + ("a" * 512)
+    assert len(too_long) > 512
+    response = client.post(
+        "/api/v1/reminders/settings",
+        headers=manager,
+        json={
+            "webhook_enabled": True,
+            "webhook_url": too_long,
+            "webhook_secret": "webhook-secret",
+        },
+    )
+    assert response.status_code == 422
+    assert any(
+        item["loc"][-1] == "webhook_url" for item in response.json()["detail"]
+    ), response.text
+
+    # A URL that fits the column is still accepted unchanged.
+    fits = "https://hooks.example.test/" + ("a" * 400)
+    assert len(fits) <= 512
+    accepted = client.post(
+        "/api/v1/reminders/settings",
+        headers=manager,
+        json={
+            "webhook_enabled": True,
+            "webhook_url": fits,
+            "webhook_secret": "webhook-secret",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["webhook_url"] == fits

@@ -7,7 +7,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -242,11 +242,24 @@ def archive_anchor(
 ) -> None:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
     lock_anchor(session, principal.household_id, anchor.id)
+    # A finite course keeps status "active" once its end_at passes -- nothing
+    # rewrites the row, and the UI offers no stop control -- so matching on
+    # status alone left the anchor permanently un-archivable behind a regimen
+    # that stopped generating occurrences months ago. The schedule service
+    # already reads the effective interval rather than the status (see the
+    # same end_at clause in build_schedule), so read it the same way here.
+    #
+    # Deliberately not Regimen.is_active_at(now): that also excludes a
+    # regimen whose start_at is still ahead, and a course starting next week
+    # genuinely does still need this anchor.
+    moment = datetime.now(UTC)
     active_regimens = session.scalars(
         select(Regimen).where(
             Regimen.household_id == principal.household_id,
             Regimen.profile_id == anchor.profile_id,
             Regimen.status == "active",
+            Regimen.stopped_at.is_(None),
+            or_(Regimen.end_at.is_(None), Regimen.end_at > moment),
         )
     )
     referenced = [
