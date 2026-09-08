@@ -77,6 +77,40 @@ class _PermanentlyRejectingWriteApi
     ReminderInteractionEvent event,
   ) async =>
       <String, Object?>{};
+
+  @override
+  Future<List<MobileCaregiverAlert>> caregiverInbox(String accessToken) async =>
+      const <MobileCaregiverAlert>[];
+
+  @override
+  Future<void> acknowledgeCaregiverAlert(
+    String accessToken,
+    String alertId,
+  ) async {}
+
+  @override
+  Future<MobilePushRegistrationStatus> pushRegistrationStatus(
+    String accessToken, {
+    required String deviceId,
+  }) async =>
+      const MobilePushRegistrationStatus(
+        enabled: false,
+        registrationRequired: false,
+      );
+
+  @override
+  Future<void> registerPushProviderToken(
+    String accessToken, {
+    required String deviceId,
+    required String platform,
+    required String providerToken,
+  }) async {}
+
+  @override
+  Future<void> disablePushSubscription(
+    String accessToken, {
+    required String deviceId,
+  }) async {}
 }
 
 void main() {
