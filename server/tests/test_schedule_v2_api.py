@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -90,18 +91,29 @@ def test_multiple_calendar_rules_can_alternate_dose_variants(
     assert [row["dose_quantity"] for row in rows] == ["5", "10", "5", "10"]
 
 
+@pytest.mark.parametrize("hour, retimes", [(12, True), (17, False)])
 def test_relative_schedule_uses_planned_override_then_actual_event(
     client: TestClient,
     household: dict,
+    monkeypatch,
+    hour: int,
+    retimes: bool,
 ) -> None:
-    # A logged actual routine event must be now-or-past (schemas.py rejects
-    # a future occurred_at) and only retimes a day that has not concluded
-    # relative to real "now" (RoutineAnchor.time_on's in-the-past freeze),
-    # so the one relevant calendar day here can only be today in the
-    # regimen's own timezone -- computed off the real clock rather than
-    # hardcoded, so it stays valid as the suite ages.
+    # Exercise both sides of the planned 21:30 IST dose without depending
+    # on the wall clock of the machine running this test.
+    now = datetime(2026, 8, 21, hour, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    for module in (
+        "models", "schemas", "services", "schedule_context",
+        "routers.routines", "routers.schedule", "routers.regimens",
+    ):
+        monkeypatch.setattr(f"dosehearth.{module}.datetime", Clock)
     kolkata = ZoneInfo("Asia/Kolkata")
-    now = datetime.now(UTC)
     target_date = now.astimezone(kolkata).date()
     target = target_date.isoformat()
     previous_day = (target_date - timedelta(days=1)).isoformat()
@@ -215,7 +227,10 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     actual = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params
     ).json()
-    assert actual[0]["nominal_local"] == expected_actual_local.isoformat()
+    expected_nominal = (
+        expected_actual_local.isoformat() if retimes else planned[0]["nominal_local"]
+    )
+    assert actual[0]["nominal_local"] == expected_nominal
     assert actual[0]["occurrence_id"] == occurrence_id
 
 
