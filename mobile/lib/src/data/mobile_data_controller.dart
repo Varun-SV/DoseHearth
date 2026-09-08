@@ -634,13 +634,14 @@ class MobileDataController extends ChangeNotifier {
             _queuedOccurrenceIds.remove(command.occurrenceId);
           }
         } on AuthApiHttpException catch (error) {
-          if (error.statusCode == 409) {
+          if (_isPermanentRejection(error.statusCode)) {
             _doseConflicts[command.eventId] = MobileDoseSyncConflict(
               event: command,
               message: error.message,
             );
-            _message =
-                'A dose changed on another device. The encrypted action is retained; refresh and review before retrying.';
+            _message = error.statusCode == 409
+                ? 'A dose changed on another device. The encrypted action is retained; refresh and review before retrying.'
+                : 'The server permanently rejected a saved dose action. It is retained for review -- retrying cannot clear it.';
             break;
           }
           rethrow;
@@ -658,13 +659,14 @@ class MobileDataController extends ChangeNotifier {
           _reminderConflicts.remove(command.eventId);
           _forgetPendingReminderEvent(command);
         } on AuthApiHttpException catch (error) {
-          if (error.statusCode == 409) {
+          if (_isPermanentRejection(error.statusCode)) {
             _reminderConflicts[command.eventId] = MobileReminderSyncConflict(
               event: command,
               message: error.message,
             );
-            _message =
-                'A reminder changed on another device. The encrypted action is retained for review.';
+            _message = error.statusCode == 409
+                ? 'A reminder changed on another device. The encrypted action is retained for review.'
+                : 'The server permanently rejected a saved reminder action. It is retained for review -- retrying cannot clear it.';
             break;
           }
           rethrow;
@@ -672,6 +674,27 @@ class MobileDataController extends ChangeNotifier {
       }
     }
   }
+
+  /// A 4xx the server will keep returning for this exact request. Retrying
+  /// cannot clear it, so the queued action has to become reviewable instead
+  /// of sitting at the head of the outbox forever.
+  ///
+  /// A cached action replayed after its regimen was stopped or superseded
+  /// gets 422, because the occurrence is no longer generated at all. Only
+  /// 409 used to be caught here and everything else was rethrown out of
+  /// refresh(), which aborts before any current data is read -- so one such
+  /// action blocked every later dose and reminder command indefinitely, and
+  /// left no way to see or discard it.
+  ///
+  /// 401 and 403 stay excluded because the authorization path handles them.
+  /// 408 and 429 are the two 4xx codes that explicitly mean "try again".
+  static bool _isPermanentRejection(int statusCode) =>
+      statusCode >= 400 &&
+      statusCode < 500 &&
+      statusCode != 401 &&
+      statusCode != 403 &&
+      statusCode != 408 &&
+      statusCode != 429;
 
   Future<void> keepServerDoseResult(String eventId) async {
     final MobileDoseSyncConflict? conflict = _doseConflicts[eventId];
