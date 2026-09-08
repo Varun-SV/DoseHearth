@@ -39,7 +39,10 @@ def test_mobile_data_revision_changes_after_a_routine_anchor_mutation(
     profile = client.post(
         "/api/v1/profiles",
         headers=manager,
-        json={"display_name": "Revision anchor profile", "profile_type": "adult", "timezone": "Asia/Kolkata"},
+        json={
+            "display_name": "Revision anchor profile", "profile_type": "adult",
+            "timezone": "Asia/Kolkata",
+        },
     )
     assert profile.status_code == 201, profile.text
 
@@ -69,7 +72,10 @@ def test_scoped_caregiver_revision_changes_after_a_travel_context_mutation(
     profile = client.post(
         "/api/v1/profiles",
         headers=manager,
-        json={"display_name": "Scoped travel profile", "profile_type": "adult", "timezone": "Asia/Kolkata"},
+        json={
+            "display_name": "Scoped travel profile", "profile_type": "adult",
+            "timezone": "Asia/Kolkata",
+        },
     )
     assert profile.status_code == 201, profile.text
     profile_id = profile.json()["id"]

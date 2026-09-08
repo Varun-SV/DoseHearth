@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time, timedelta, tzinfo as TzInfo
+from datetime import UTC, date, datetime, time, timedelta
+from datetime import tzinfo as TzInfo
 from decimal import Decimal
 from uuid import UUID
 

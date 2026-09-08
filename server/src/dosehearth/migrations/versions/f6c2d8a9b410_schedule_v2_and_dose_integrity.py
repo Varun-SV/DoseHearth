@@ -5,7 +5,8 @@ Revises: d31a7b2c4e90
 Create Date: 2026-08-21 14:10:00.000000
 """
 
-from __future__ import annotations
+# Alembic can execute revisions without registering them in sys.modules.
+# Keep dataclass annotations eager so Python does not need that module lookup.
 
 import uuid
 from collections import defaultdict

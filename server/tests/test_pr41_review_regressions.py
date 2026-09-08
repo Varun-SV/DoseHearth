@@ -445,7 +445,9 @@ def test_nonuniform_schedule_events_check_expiry_against_local_not_utc_date() ->
 
     zone = timezone(timedelta(hours=10))
     as_of = datetime(2026, 1, 1, 0, 0, tzinfo=zone)
-    lot = StockLot(lot_id=uuid4(), quantity=Decimal("10"), unit="tablet", expires_on=date(2026, 1, 1))
+    lot = StockLot(
+        lot_id=uuid4(), quantity=Decimal("10"), unit="tablet", expires_on=date(2026, 1, 1)
+    )
     # 14:30 UTC on Jan 1 is 00:30 on Jan 2 in UTC+10 -- local Jan 2, even
     # though the raw UTC date is still Jan 1. A day later, both the UTC and
     # local dates already agree the lot is well past its Jan-1 expiry, so

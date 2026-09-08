@@ -153,7 +153,15 @@ def test_persisted_travel_context_drives_schedule_without_request_timezone(
     )
     assert preview.status_code == 200, preview.text
     assert preview.json()
-    assert {item["after_timezone"] for item in preview.json()} == {"Europe/London"}
+    # A shift can move a boundary occurrence outside the preview window.
+    # Such a before-only row has no after timestamp or timezone.
+    moved = [item for item in preview.json() if item["after_scheduled_at"] is not None]
+    assert moved
+    assert {item["after_timezone"] for item in moved} == {"Europe/London"}
+    for item in preview.json():
+        if item["after_scheduled_at"] is None:
+            assert item["after_timezone"] is None
+            assert item["before_scheduled_at"] is not None
     context = client.post(
         "/api/v1/travel-contexts",
         headers=household["headers"],
