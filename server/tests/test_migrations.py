@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
@@ -128,6 +129,60 @@ def test_there_is_exactly_one_head(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert len(script.get_heads()) == 1, script.get_heads()
+
+
+def test_document_scope_migration_preserves_references_and_refuses_lossy_downgrade() -> None:
+    engine = create_db_engine("sqlite://")
+    metadata = sa.MetaData()
+    documents = sa.Table(
+        "documents", metadata,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("household_id", sa.Integer, nullable=False),
+        sa.Column("profile_id", sa.Integer, nullable=False),
+        sa.Column("sha256", sa.String, nullable=False),
+        sa.UniqueConstraint("household_id", "sha256", name="documents_household_hash_key"),
+    )
+    references = sa.Table(
+        "document_references", metadata,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("document_id", sa.ForeignKey("documents.id", ondelete="CASCADE")),
+    )
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        config = migrate.alembic_config(connection=connection)
+        command.stamp(config, "b49d78fc19c3")
+        connection.execute(documents.insert().values(
+            id=1, household_id=1, profile_id=1, sha256="same-document",
+        ))
+        connection.execute(references.insert().values(id=1, document_id=1))
+        connection.commit()
+        command.upgrade(config, "head")
+        connection.commit()
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+        assert connection.execute(sa.select(references.c.document_id)).all() == [(1,)]
+        connection.execute(documents.insert().values(
+            id=2, household_id=1, profile_id=2, sha256="same-document",
+        ))
+        connection.commit()
+        with pytest.raises(sa.exc.IntegrityError), connection.begin_nested():
+            connection.execute(documents.insert().values(
+                id=3, household_id=1, profile_id=2, sha256="same-document",
+            ))
+        connection.commit()
+        with pytest.raises(RuntimeError, match="Cannot downgrade"):
+            command.downgrade(config, "b49d78fc19c3")
+        connection.rollback()
+        assert connection.execute(sa.select(documents.c.id).order_by(documents.c.id)).all() == [
+            (1,), (2,),
+        ]
+        connection.execute(documents.delete().where(documents.c.id == 2))
+        connection.commit()
+        command.downgrade(config, "b49d78fc19c3")
+        connection.commit()
+        assert connection.execute(sa.select(references.c.document_id)).all() == [(1,)]
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    engine.dispose()
 
 
 def test_a_url_encoded_credential_does_not_break_config(tmp_path: Path) -> None:

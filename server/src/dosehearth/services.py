@@ -7,6 +7,7 @@ functions, and persists the results.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -128,6 +129,7 @@ class ReminderAdvanceResult:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedDoseOccurrence:
+    occurrence_id: UUID
     kind: str
     rule_id: UUID
     variant: DoseVariantInput
@@ -398,19 +400,20 @@ def load_routine_anchor(
         )
         .order_by(RoutineAnchorOverride.local_date)
     )
-    actual_events = session.scalars(
-        select(RoutineEvent.occurred_at).where(
+    actual_events = list(session.scalars(
+        select(RoutineEvent).where(
             RoutineEvent.household_id == household_id,
             RoutineEvent.profile_id == profile_id,
             RoutineEvent.routine_anchor_id == anchor.id,
         )
-    )
+    ))
     return DomainRoutineAnchor(
         anchor_id=anchor.id,
         label=anchor.label,
         default_local_time=anchor.default_local_time,
         overrides=tuple((item.local_date, item.local_time) for item in overrides),
-        actual_events=tuple(actual_events),
+        actual_events=tuple(event.occurred_at for event in actual_events),
+        actual_event_recorded_at=tuple(event.created_at for event in actual_events),
     )
 
 
@@ -659,6 +662,7 @@ def _resolve_dose_occurrence(
         if current_event.regimen_id != regimen.id:
             raise ServiceError("occurrence belongs to a different regimen", status_code=409)
         return ResolvedDoseOccurrence(
+            occurrence_id=current_event.occurrence_id,
             kind=current_event.occurrence_kind,
             rule_id=current_event.rule_id,
             variant=plan.variant(current_event.dose_variant_id),
@@ -680,6 +684,7 @@ def _resolve_dose_occurrence(
         if dose_variant_id is not None and dose_variant_id != prn_rule.dose_variant_id:
             raise ServiceError("dose_variant_id does not match the selected PRN rule")
         return ResolvedDoseOccurrence(
+            occurrence_id=occurrence_id,
             kind="prn",
             rule_id=prn_rule.rule_id,
             variant=plan.variant(prn_rule.dose_variant_id),
@@ -712,6 +717,7 @@ def _resolve_dose_occurrence(
     if dose_variant_id is not None and str(dose_variant_id) != occurrence.dose_variant:
         raise ServiceError("dose_variant_id does not match the generated occurrence")
     return ResolvedDoseOccurrence(
+        occurrence_id=occurrence.occurrence_id,
         kind="scheduled",
         rule_id=occurrence.rule_id,
         variant=plan.variant(occurrence.dose_variant),
@@ -795,6 +801,17 @@ def record_dose(
         )
     )
     if existing is not None:
+        if existing.regimen_id == regimen.id and existing.occurrence_id != occurrence_id:
+            # A replay may still carry its pre-upgrade alias. Compare the
+            # canonical slot without treating a changed sequence payload as
+            # a new write or making invalid aliases bypass the conflict check.
+            with suppress(ServiceError):
+                occurrence_id = _resolve_dose_occurrence(
+                    session, regimen, occurrence_id=occurrence_id,
+                    occurrence_kind=occurrence_kind, rule_id=rule_id,
+                    dose_variant_id=dose_variant_id, scheduled_at=scheduled_at,
+                    occurred_at=occurred_at, current_event=None,
+                ).occurrence_id
         same_request = (
             existing.regimen_id == regimen.id
             and existing.occurrence_id == occurrence_id
@@ -826,14 +843,6 @@ def record_dose(
         .with_for_update()
     )
     current_event = session.get(DoseEvent, state.current_event_id) if state is not None else None
-    current_revision = state.revision if state is not None else 0
-    if expected_revision != current_revision:
-        raise ServiceError(
-            f"occurrence revision conflict: expected {expected_revision}, "
-            f"current revision is {current_revision}",
-            status_code=409,
-        )
-
     resolved = _resolve_dose_occurrence(
         session,
         regimen,
@@ -845,6 +854,31 @@ def record_dose(
         occurred_at=occurred_at,
         current_event=current_event,
     )
+    if resolved.occurrence_id != occurrence_id:
+        # V1 and V2 are names for the same logical dose. Lock and update the
+        # canonical state so both clients share revisions and stock effects.
+        occurrence_id = resolved.occurrence_id
+        state = session.scalar(
+            select(OccurrenceState).where(
+                OccurrenceState.household_id == household_id,
+                OccurrenceState.occurrence_id == occurrence_id,
+            ).with_for_update()
+        )
+        current_event = session.get(DoseEvent, state.current_event_id) if state else None
+        if current_event is not None:
+            resolved = _resolve_dose_occurrence(
+                session, regimen, occurrence_id=occurrence_id,
+                occurrence_kind=occurrence_kind, rule_id=rule_id,
+                dose_variant_id=dose_variant_id, scheduled_at=scheduled_at,
+                occurred_at=occurred_at, current_event=current_event,
+            )
+    current_revision = state.revision if state is not None else 0
+    if expected_revision != current_revision:
+        raise ServiceError(
+            f"occurrence revision conflict: expected {expected_revision}, "
+            f"current revision is {current_revision}",
+            status_code=409,
+        )
 
     if action == "taken" and resolved.kind == "prn":
         # Each PRN dose gets a fresh, unrelated occurrence_id, so the

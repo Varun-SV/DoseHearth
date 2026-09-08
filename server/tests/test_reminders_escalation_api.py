@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -14,11 +15,49 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from dosehearth import db
-from dosehearth.models import NotificationDelivery, NotificationSettings
+from dosehearth.models import CaregiverAlert, NotificationDelivery, NotificationSettings
 from dosehearth.notification_delivery import (
+    _deliver_smtp,
     process_notification_deliveries,
     register_push_provider_token,
 )
+
+
+@pytest.mark.parametrize("security", ["tls", "starttls", "none"])
+def test_single_household_smtp_preserves_message_and_tls_hostname(monkeypatch, security) -> None:
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household")
+    sent = []
+
+    class SMTP:
+        def __init__(self, **kwargs):
+            self._host = ""
+
+        def connect(self, host, port):
+            assert host == self._host == "mail.example.com"
+            return 220, b"Welcome to the mail server"
+
+        def starttls(self, *, context):
+            assert self._host == "mail.example.com"
+            assert context.check_hostname
+
+        def send_message(self, message):
+            assert isinstance(message, EmailMessage)
+            sent.append(message)
+
+        def quit(self):
+            return 221, b"Bye"
+
+    monkeypatch.setattr("dosehearth.notification_delivery.smtplib.SMTP", SMTP)
+    monkeypatch.setattr("dosehearth.notification_delivery.smtplib.SMTP_SSL", SMTP)
+    settings = NotificationSettings(
+        household_id=uuid4(), smtp_enabled=True, smtp_host="mail.example.com",
+        smtp_port=587, smtp_security=security, smtp_from_address="sender@example.com",
+    )
+    alert = CaregiverAlert(id=uuid4())
+    _deliver_smtp(settings, "recipient@example.com", alert)
+    assert len(sent) == 1
+    assert sent[0]["To"] == "recipient@example.com"
+    assert str(alert.id) in sent[0].get_content()
 
 
 def _regimen(

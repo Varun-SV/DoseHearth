@@ -5,19 +5,8 @@ Revises: d31a7b2c4e90
 Create Date: 2026-08-21 14:10:00.000000
 """
 
-# No `from __future__ import annotations` here: this module's `@dataclass`
-# classes need their annotations evaluated eagerly. Alembic's own migration
-# loader always registers the freshly exec'd module in sys.modules first, so
-# this is invisible under a normal package import or `alembic upgrade`. But a
-# PyInstaller-frozen server binary launches with a fresh migrations directory
-# extracted to a temp path, and under that loader the module can end up
-# executing before (or without) that registration -- and CPython's dataclass
-# machinery, when annotations are stored as strings (PEP 563), resolves them
-# via `sys.modules[cls.__module__]`, crashing with an unhelpful
-# AttributeError on `None.__dict__` the moment that lookup misses. Every
-# annotation below already uses only builtin generics and `X | Y` unions,
-# both natively supported on this project's Python 3.12 floor, so nothing
-# here actually depends on postponed evaluation.
+# Alembic can execute revisions without registering them in sys.modules.
+# Keep dataclass annotations eager so Python does not need that module lookup.
 
 import uuid
 from collections import defaultdict

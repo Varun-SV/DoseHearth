@@ -287,9 +287,11 @@ def _deliver_smtp(
         if deployment_mode() == "multi_household":
             _connect_pinned_smtp(smtp, settings.smtp_host, settings.smtp_port)
         else:
-            code, message = smtp.connect(settings.smtp_host, settings.smtp_port)
+            # connect() does not set the hostname used by SSL/STARTTLS.
+            smtp._host = settings.smtp_host
+            code, banner = smtp.connect(settings.smtp_host, settings.smtp_port)
             if code != 220:
-                raise smtplib.SMTPConnectError(code, message)
+                raise smtplib.SMTPConnectError(code, banner)
         if settings.smtp_security == "starttls":
             smtp.starttls(context=context)
         if settings.smtp_username:

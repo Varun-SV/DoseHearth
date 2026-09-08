@@ -124,6 +124,7 @@ class RoutineAnchor:
     default_local_time: time
     overrides: tuple[tuple[date, time | None], ...] = ()
     actual_events: tuple[datetime, ...] = ()
+    actual_event_recorded_at: tuple[datetime, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.label.strip():
@@ -135,35 +136,14 @@ class RoutineAnchor:
             raise ValueError("routine anchor overrides must have unique dates")
         if any(value is not None and value.tzinfo is not None for _, value in self.overrides):
             raise ValueError("routine anchor override times must not include tzinfo")
-        for event in self.actual_events:
+        for event in (*self.actual_events, *self.actual_event_recorded_at):
             _require_aware(event, "routine anchor actual event")
+        if self.actual_event_recorded_at and (
+            len(self.actual_event_recorded_at) != len(self.actual_events)
+        ):
+            raise ValueError("each actual routine event needs its recording timestamp")
 
-    def time_on(
-        self,
-        candidate: date,
-        zone: ZoneInfo | None = None,
-        *,
-        now: datetime | None = None,
-    ) -> time | None:
-        # An actual event only retimes a day that has not concluded yet
-        # relative to `now`: a still-open day may legitimately want its
-        # not-yet-fired occurrence to follow the routine as it actually
-        # unfolds, but once a day is in the past, letting a late or
-        # backfilled event rewrite it would retroactively move an
-        # occurrence whose planned instant the household already acted on
-        # (via a resolved dose or a prior schedule read), while its
-        # identity -- anchored to `anchor_id` + `candidate` -- stays the
-        # same. Requiring both `zone` and `now` keeps that check exact:
-        # without an explicit "as of" instant there's no in-the-past to
-        # compare against, so the safe planned/override value is used.
-        if zone is not None and now is not None and candidate >= now.astimezone(zone).date():
-            actual = sorted(
-                event.astimezone(zone)
-                for event in self.actual_events
-                if event.astimezone(zone).date() == candidate
-            )
-            if actual:
-                return actual[0].time().replace(tzinfo=None)
+    def time_on(self, candidate: date) -> time | None:
         return dict(self.overrides).get(candidate, self.default_local_time)
 
 
@@ -375,12 +355,9 @@ def generate_relative_occurrences(
     planned dinner time changes delivery metadata without turning it into a
     different prescribed occurrence.
 
-    ``now`` bounds how far an actual routine event (see
-    ``RoutineAnchor.time_on``) may retime an occurrence: only a day that
-    has not concluded relative to ``now`` is eligible. Callers generating
-    a live or about-to-be-persisted view should pass their own notion of
-    "now" (or the instant the result will be attributed to); omitting it
-    disables actual-event retiming rather than risk it silently.
+    Actual observations can move a future occurrence only when received before
+    both its planned and adjusted instants. Once selected, that instant remains
+    stable in history. Omitting ``now`` produces the planned schedule only.
     """
 
     if anchor.anchor_id != rule.anchor_id:
@@ -395,27 +372,32 @@ def generate_relative_occurrences(
     for anchor_date in iter_dates(first_date, final_date):
         if not rule.includes(anchor_date):
             continue
-        anchor_time = anchor.time_on(anchor_date, zone, now=now)
+        anchor_time = anchor.time_on(anchor_date)
         if anchor_time is None:
             continue
+        planned_nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
+        planned_utc = _resolve_local_time(
+            planned_nominal, zone, rule.ambiguous_time_policy
+        ).astimezone(UTC)
         if now is not None:
-            # time_on()'s own in-the-past guard only compares calendar
-            # dates, which this rule's offset can defeat: an anchor planned
-            # for 08:00 with a -30min offset is already due at 07:30, so a
-            # same-day actual event recorded later (e.g. breakfast logged
-            # at 10:00) must not retime that already-due occurrence out
-            # from under a household that may have already acted on it.
-            # Freeze to the planned (override/default, non-actual) time
-            # whenever ITS OWN offset-adjusted instant has already passed,
-            # regardless of what a later actual event on the same day says.
-            planned_time = anchor.time_on(anchor_date)
-            if planned_time is not None:
-                planned_nominal = datetime.combine(anchor_date, planned_time) + rule.offset
-                planned_aware = _resolve_local_time(
-                    planned_nominal, zone, rule.ambiguous_time_policy
-                )
-                if planned_aware.astimezone(UTC) <= now:
-                    anchor_time = planned_time
+            # Use when the observation became known, rather than the time of
+            # this read, to prevent a previously adjusted slot reverting later.
+            recorded_times = anchor.actual_event_recorded_at or anchor.actual_events
+            observations = sorted(zip(anchor.actual_events, recorded_times, strict=True))
+            for event, recorded_at in observations:
+                if event > now or recorded_at > now or recorded_at >= planned_utc:
+                    continue
+                local_event = event.astimezone(zone)
+                if local_event.date() != anchor_date:
+                    continue
+                actual_time = local_event.time().replace(tzinfo=None)
+                actual_nominal = datetime.combine(anchor_date, actual_time) + rule.offset
+                actual_utc = _resolve_local_time(
+                    actual_nominal, zone, rule.ambiguous_time_policy
+                ).astimezone(UTC)
+                if recorded_at <= actual_utc:
+                    anchor_time = actual_time
+                    break
         nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
         aware = _resolve_local_time(nominal, zone, rule.ambiguous_time_policy)
         scheduled_utc = aware.astimezone(UTC)

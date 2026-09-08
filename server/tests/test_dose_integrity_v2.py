@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4, uuid5
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -90,10 +91,12 @@ def test_two_devices_cannot_consume_the_same_occurrence_twice(
     assert len(consumes) == 1
 
 
+@pytest.mark.parametrize("legacy_first", [True, False])
 def test_dose_log_accepts_a_pre_upgrade_v1_occurrence_identity(
     client: TestClient,
     household: dict,
     fixed_regimen: dict,
+    legacy_first: bool,
 ) -> None:
     """A client that queued a dose offline before this household's schedule
     was migrated from V1 to V2 replays it, once it reconnects, carrying the
@@ -111,30 +114,53 @@ def test_dose_log_accepts_a_pre_upgrade_v1_occurrence_identity(
     )
     assert str(legacy_id) != target["occurrence_id"]
 
-    response = client.post(
-        "/api/v1/doses",
-        headers=household["headers"],
-        json={
+    payload = {
             "regimen_id": target["regimen_id"],
-            "occurrence_id": str(legacy_id),
+            "occurrence_id": str(legacy_id) if legacy_first else target["occurrence_id"],
             "action": "taken",
             "occurred_at": datetime.now(UTC).isoformat(),
             "device_id": "30000000-0000-0000-0000-000000000003",
             "device_sequence": 1,
-        },
-    )
+    }
+    response = client.post("/api/v1/doses", headers=household["headers"], json=payload)
     assert response.status_code == 201, response.text
     body = response.json()
-    # The client-supplied identity (the legacy ID here, matching how any
-    # other client-supplied occurrence_id is persisted verbatim) is kept as
-    # the event's own occurrence_id, but the schedule metadata is the
-    # server's own re-derivation for the matched slot, not anything trusted
-    # from the client.
-    assert body["occurrence_id"] == str(legacy_id)
+    assert body["occurrence_id"] == target["occurrence_id"]
     assert body["rule_id"] == target["rule_id"]
     assert body["dose_variant_id"] == target["dose_variant_id"]
     assert body["scheduled_at"] == target["scheduled_at"]
     assert body["nominal_slot"] == target["nominal_local"]
+    assert _target(client, household, fixed_regimen["id"])["status"] == "taken"
+
+    replay = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["duplicate"] is True
+    assert replay.json()["id"] == body["id"]
+
+    other_id = target["occurrence_id"] if legacy_first else str(legacy_id)
+    stale = client.post(
+        "/api/v1/doses", headers=household["headers"],
+        json={**payload, "occurrence_id": other_id, "device_sequence": 2},
+    )
+    assert stale.status_code == 409, stale.text
+    assert "revision conflict" in stale.json()["detail"]
+
+    corrected = client.post(
+        "/api/v1/doses", headers=household["headers"],
+        json={
+            **payload, "occurrence_id": other_id, "device_sequence": 2,
+            "expected_revision": 1, "action": "skipped",
+        },
+    )
+    assert corrected.status_code == 201, corrected.text
+    assert corrected.json()["occurrence_id"] == target["occurrence_id"]
+    assert corrected.json()["supersedes_event_id"] == body["id"]
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("3")
+        consumes = session.scalars(select(InventoryTransaction).where(
+            InventoryTransaction.transaction_type == "consume"
+        )).all()
+        assert len(consumes) == 1
 
 
 def test_taken_to_skipped_is_append_only_and_compensates_stock(

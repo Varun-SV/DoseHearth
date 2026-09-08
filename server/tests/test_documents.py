@@ -453,6 +453,14 @@ def test_upload_rejects_declared_type_mismatch_and_duplicate_content(
     )
     assert duplicate.status_code == 409
 
+    other_profile = client.post(
+        "/api/v1/profiles", headers=household["headers"],
+        json={"display_name": "Second profile", "profile_type": "adult"},
+    )
+    assert other_profile.status_code == 201, other_profile.text
+    other = _upload(client, household["headers"], other_profile.json()["id"], content)
+    assert other["profile_id"] == other_profile.json()["id"]
+
 
 def test_upload_stream_is_bounded_before_document_storage(
     client: TestClient,

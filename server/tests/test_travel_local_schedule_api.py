@@ -179,6 +179,8 @@ def test_persisted_travel_context_drives_schedule_without_request_timezone(
     household: dict[str, Any],
 ) -> None:
     _create_travel_local_regimen(client, household)
+    regimens = client.get("/api/v1/regimens", headers=household["headers"]).json()
+    assert regimens[0]["travel_context_unresolved"] is True
     now = datetime.now(UTC)
     payload = {
         "profile_id": household["profile"]["id"],
@@ -194,13 +196,23 @@ def test_persisted_travel_context_drives_schedule_without_request_timezone(
     )
     assert preview.status_code == 200, preview.text
     assert preview.json()
-    assert {item["after_timezone"] for item in preview.json()} == {"Europe/London"}
+    # A shift can move a boundary occurrence outside the preview window.
+    # Such a before-only row has no after timestamp or timezone.
+    moved = [item for item in preview.json() if item["after_scheduled_at"] is not None]
+    assert moved
+    assert {item["after_timezone"] for item in moved} == {"Europe/London"}
+    for item in preview.json():
+        if item["after_scheduled_at"] is None:
+            assert item["after_timezone"] is None
+            assert item["before_scheduled_at"] is not None
     context = client.post(
         "/api/v1/travel-contexts",
         headers=household["headers"],
         json=payload,
     )
     assert context.status_code == 201, context.text
+    regimens = client.get("/api/v1/regimens", headers=household["headers"]).json()
+    assert regimens[0]["travel_context_unresolved"] is False
 
     response = client.get(
         "/api/v1/schedule/today",

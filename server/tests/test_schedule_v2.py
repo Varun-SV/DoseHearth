@@ -210,6 +210,34 @@ def test_actual_routine_event_retimes_but_does_not_reidentify_occurrence() -> No
     assert planned_occurrence.nominal_local == datetime(2026, 8, 21, 8, 30)
     assert observed_occurrence.nominal_local == datetime(2026, 8, 21, 7, 30)
     assert planned_occurrence.occurrence_id == observed_occurrence.occurrence_id
+    for later in (
+        datetime(2026, 8, 21, 4, tzinfo=UTC),
+        datetime(2026, 8, 22, 6, tzinfo=UTC),
+    ):
+        historical = generate_relative_occurrences(
+            REGIMEN_ID, rule, observed, window_start, window_end, now=later
+        )[0]
+        assert historical == observed_occurrence
+
+    # An observation that has not happened at the projection instant cannot
+    # change metadata, even if it arrived first during an offline sync.
+    before_event = generate_relative_occurrences(
+        REGIMEN_ID, rule, observed, window_start, window_end,
+        now=datetime(2026, 8, 21, 1, tzinfo=UTC),
+    )[0]
+    assert before_event == planned_occurrence
+
+    # Logging an early breakfast only after the planned reminder fired must
+    # not rewrite that reminder's historical timestamp.
+    backfilled = RoutineAnchor(
+        anchor_id=ANCHOR_ID, label="Breakfast", default_local_time=time(8),
+        actual_events=observed.actual_events,
+        actual_event_recorded_at=(datetime(2026, 8, 21, 4, tzinfo=UTC),),
+    )
+    assert generate_relative_occurrences(
+        REGIMEN_ID, rule, backfilled, window_start, window_end,
+        now=datetime(2026, 8, 22, 6, tzinfo=UTC),
+    )[0] == planned_occurrence
 
 
 def test_actual_routine_event_cannot_retime_a_day_that_has_already_passed() -> None:

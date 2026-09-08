@@ -875,7 +875,9 @@ class Document(Base):
             "'rejected', 'failed')",
             name="documents_status_check",
         ),
-        UniqueConstraint("household_id", "sha256", name="documents_household_hash_key"),
+        UniqueConstraint(
+            "household_id", "profile_id", "sha256", name="documents_profile_hash_key"
+        ),
         UniqueConstraint("storage_key", name="documents_storage_key_key"),
         Index("documents_household_profile_idx", "household_id", "profile_id"),
     )
