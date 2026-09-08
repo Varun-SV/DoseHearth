@@ -64,7 +64,8 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
     try {
       final DoseHearthDataApi api = _dataApiFactory(session.serverUrl);
       if (api is DoseHearthWriteApi) {
-        await api
+        final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
+        await writeApi
             .disablePushSubscription(
               session.accessToken,
               deviceId: await DeviceIdentityStore(_store).deviceId(),

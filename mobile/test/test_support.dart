@@ -1,6 +1,8 @@
 import 'package:dosehearth_mobile/src/auth/auth_api.dart';
 import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/platform/secure_local_store.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 class FakeSecureStore implements SecureKeyValueStore {
   final Map<String, String> values = <String, String>{};
@@ -175,4 +177,22 @@ AuthSession sessionFor({
     passwordResetRequired: passwordResetRequired,
     profileScope: ProfileScope(mode: mode, profileIds: profileIds),
   );
+}
+
+
+void mockNativeReminderChannels(WidgetTester tester) {
+  const List<String> channels = <String>[
+    'in.varunsv.dosehearth/reminders',
+    'in.varunsv.dosehearth/reminder_actions',
+  ];
+  for (final String channel in channels) {
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(MethodChannel(channel), (_) async => null);
+  }
+  addTearDown(() {
+    for (final String channel in channels) {
+      tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(MethodChannel(channel), null);
+    }
+  });
 }

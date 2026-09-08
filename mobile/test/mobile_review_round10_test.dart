@@ -1,4 +1,4 @@
-import 'package:dosehearth_mobile/src/auth/auth_api.dart';
+import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/data/mobile_api.dart';
 import 'package:dosehearth_mobile/src/data/mobile_cache.dart';
 import 'package:dosehearth_mobile/src/data/mobile_data_controller.dart';
@@ -141,7 +141,9 @@ void main() {
     const String occurrenceId = '00000000-0000-4000-8000-000000000003';
 
     final MobileDataController controller = MobileDataController(
-      session: sessionFor(),
+      // Household-wide scope: this test exercises snooze-rescheduling
+      // semantics, not the per-profile capability grant system.
+      session: sessionFor(mode: ProfileScopeMode.household),
       authorizationGeneration: 1,
       cache: MobileSnapshotCache(store),
       apiFactory: (_) => _UnusedWriteApi(),
@@ -189,7 +191,9 @@ void main() {
     final DeviceIdentityStore identity = DeviceIdentityStore(store);
     final EncryptedOfflineOutbox doseOutbox = EncryptedOfflineOutbox(store);
     final MobileSnapshotCache cache = MobileSnapshotCache(store);
-    final session = sessionFor();
+    // Household-wide scope: this test exercises drained-native-action
+    // timestamp semantics, not the per-profile capability grant system.
+    final session = sessionFor(mode: ProfileScopeMode.household);
     final DateTime rawNow = DateTime.now().toUtc();
     // Truncated to whole seconds so the exact-equality check below is not
     // sensitive to sub-second precision surviving the outbox's own

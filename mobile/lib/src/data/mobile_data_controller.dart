@@ -294,7 +294,7 @@ class MobileDataController extends ChangeNotifier {
     final List<MobileCaregiverAlert> caregiverInbox =
         api is DoseHearthWriteApi && session.role == 'manager'
             ? await _requestForSync<List<MobileCaregiverAlert>>(
-                api.caregiverInbox(token),
+                (api as DoseHearthWriteApi).caregiverInbox(token),
               )
             : const <MobileCaregiverAlert>[];
 
@@ -320,8 +320,9 @@ class MobileDataController extends ChangeNotifier {
       final DoseHearthDataApi api = _apiFactory(session.serverUrl);
       final String token = session.accessToken;
       if (api is DoseHearthWriteApi) {
-        await _replayOutboxes(api, token);
-        await _syncPushRegistration(api, token);
+        final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
+        await _replayOutboxes(writeApi, token);
+        await _syncPushRegistration(writeApi, token);
       }
       const int maxSnapshotAttempts = 3;
       _SyncCandidate? core;
@@ -1014,9 +1015,10 @@ class MobileDataController extends ChangeNotifier {
     if (_authorizationOffline || !_valid) return;
     final DoseHearthDataApi api = _apiFactory(session.serverUrl);
     if (api is! DoseHearthWriteApi) return;
+    final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
     try {
       await _requestForSync<void>(
-        api.acknowledgeCaregiverAlert(session.accessToken, alertId),
+        writeApi.acknowledgeCaregiverAlert(session.accessToken, alertId),
       );
       await refresh();
     } on AuthApiHttpException catch (error) {
