@@ -185,6 +185,18 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     assert len(planned) == 1
     assert planned[0]["nominal_local"] == f"{target}T21:30:00"
     occurrence_id = planned[0]["occurrence_id"]
+    if not retimes:
+        for proposed_time in (None, "23:00:00"):
+            rejected = client.post(
+                f"/api/v1/routines/anchors/{anchor_id}/overrides",
+                headers=household["headers"],
+                json={"local_date": target, "local_time": proposed_time},
+            )
+            assert rejected.status_code == 422, rejected.text
+        unchanged = client.get(
+            "/api/v1/schedule", headers=household["headers"], params=params
+        ).json()
+        assert unchanged[0]["scheduled_at"] == planned[0]["scheduled_at"]
 
     # Just now (minus a small buffer so it is unambiguously in the past)
     # rather than a fixed clock time: occurred_at can no longer be a future

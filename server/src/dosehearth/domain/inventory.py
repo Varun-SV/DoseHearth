@@ -178,6 +178,8 @@ def forecast_runout(
     expiry_warning_days: int = 30,
     scheduled_consumption: Sequence[tuple[datetime, Decimal]] = (),
     schedule_continues_beyond_events: bool = True,
+    post_horizon_daily_use: Decimal | None = None,
+    scheduled_horizon_end: datetime | None = None,
 ) -> RunoutForecast:
     """Project when usable stock runs out.
 
@@ -204,6 +206,13 @@ def forecast_runout(
         raise ValueError("projected_daily_use cannot be negative")
     if expiry_warning_days < 0:
         raise ValueError("expiry_warning_days cannot be negative")
+    tail_rate = projected_daily_use if post_horizon_daily_use is None else post_horizon_daily_use
+    if tail_rate < 0:
+        raise ValueError("post_horizon_daily_use cannot be negative")
+    if scheduled_horizon_end is not None and (
+        scheduled_horizon_end.tzinfo is None or scheduled_horizon_end < as_of
+    ):
+        raise ValueError("scheduled_horizon_end must be aware and at or after as_of")
 
     current_date = as_of.date()
     expired = tuple(lot.lot_id for lot in lots if not lot.is_usable_on(current_date))
@@ -231,7 +240,7 @@ def forecast_runout(
         key=lambda item: item[0],
     )
 
-    if not events:
+    if not events and scheduled_horizon_end is None:
         if projected_daily_use == 0:
             days_remaining = None
             runout_at = None
@@ -273,7 +282,7 @@ def forecast_runout(
                 exhausted_at.astimezone(UTC) - as_of.astimezone(UTC)
             )
             runout_at = exhausted_at.astimezone(UTC)
-        elif projected_daily_use == 0 or not schedule_continues_beyond_events:
+        elif tail_rate == 0 or not schedule_continues_beyond_events:
             # Every known event was covered without exhausting stock, and
             # either nothing further is scheduled or the schedule itself
             # ended within the events' own horizon -- no known future
@@ -284,14 +293,14 @@ def forecast_runout(
             # The known events were cut off by their own projection horizon,
             # not because the schedule ended; extend the forecast at the
             # flat rate from where they leave off.
-            tail_start = events[-1][0]
+            tail_start = scheduled_horizon_end or events[-1][0]
             tail_lots = [
                 replace(lot, quantity=conversions.convert(remaining[lot.lot_id], unit, lot.unit))
                 for lot in ordered_lots
                 if remaining[lot.lot_id] > 0
             ]
             tail_elapsed = _flat_rate_elapsed_days(
-                tail_lots, projected_daily_use, unit, conversions, tail_start, zone=as_of.tzinfo
+                tail_lots, tail_rate, unit, conversions, tail_start, zone=as_of.tzinfo
             )
             offset = _timedelta_days(tail_start.astimezone(UTC) - as_of.astimezone(UTC))
             days_remaining = offset + tail_elapsed

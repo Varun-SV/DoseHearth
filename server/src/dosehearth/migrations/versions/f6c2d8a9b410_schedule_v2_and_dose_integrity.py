@@ -28,6 +28,31 @@ depends_on: str | Sequence[str] | None = None
 
 _SCHEDULE_NAMESPACE = uuid.UUID("956d9a52-f891-5f89-9cb8-e4fbb3a35f3d")
 _MAX_LEGACY_INTERVAL_CANDIDATES = 2_000_000
+# The travel-zone sweep below costs (days of history x ~498 IANA zones), and it
+# runs to completion whenever even one occurrence ID cannot be matched -- the
+# ordinary case, since a V1 occurrence_id was client-supplied and never verified
+# against the regimen's projection. Unbounded, three travel_local regimens with
+# ~2.5 years of history took 82s for a single household, against 0.18s for the
+# equivalent home-timezone regimen. env.py wraps the whole upgrade in one
+# transaction and ensure_current() runs it at server startup, so that lets a
+# large household exceed a container start timeout, roll back, and retry the
+# identical slow path on every boot with no way out.
+#
+# The horizon each sweep runs to is max(migration_now, ...), so the window is
+# the regimen's whole history up to the day the migration happens to run: the
+# cost grows the longer an installation waits to upgrade.
+#
+# This is one budget for the entire upgrade rather than one per regimen, so a
+# household with ten travel regimens cannot multiply it. At ~15us per candidate
+# it bounds the speculative work to roughly 15s for the whole migration, which
+# leaves ample headroom over a realistic single-regimen sweep (~125k candidates
+# for eight months of daily history across all 498 zones) while still cutting
+# off the unbounded case. Every regimen keeps its full, unbudgeted home-zone
+# scan, which is the projection that actually matches non-travel doses; only
+# the speculative other-zone search draws on this. An ID the budget does not
+# reach is quarantined and flagged needs_stock_reconciliation for a human,
+# exactly as an unmatchable ID already was.
+_MAX_LEGACY_TRAVEL_ZONE_CANDIDATES = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +176,7 @@ def _map_legacy_fixed_occurrences(
     regimen: _LegacyRegimen,
     target_ids: set[uuid.UUID],
     horizon: datetime,
+    travel_budget: list[int],
 ) -> dict[uuid.UUID, _MigratedOccurrence]:
     raw = regimen.schedule_rule
     local_times = tuple(time.fromisoformat(str(item)) for item in raw["local_times"])  # type: ignore[index]
@@ -170,15 +196,24 @@ def _map_legacy_fixed_occurrences(
 
     start_utc = regimen.start_at.astimezone(UTC)
     horizon_utc = horizon.astimezone(UTC)
+    # Only the speculative travel-zone sweep is budgeted. The regimen's own
+    # home timezone is its actual projection, so it is always scanned in full.
     for zone_name in zone_names:
         if not unresolved:
+            break
+        speculative = zone_name != regimen.home_timezone
+        if speculative and travel_budget[0] <= 0:
             break
         zone = ZoneInfo(zone_name)
         current = start_utc.astimezone(zone).date() - timedelta(days=1)
         final = horizon_utc.astimezone(zone).date() + timedelta(days=1)
         while current <= final and unresolved:
+            if speculative and travel_budget[0] <= 0:
+                break
             if current.weekday() in weekdays:
                 for local_time in local_times:
+                    if speculative:
+                        travel_budget[0] -= 1
                     nominal = datetime.combine(current, local_time)
                     aware = _resolve_local_time(nominal, zone, policy)
                     scheduled_at = aware.astimezone(UTC)
@@ -236,7 +271,9 @@ def _map_legacy_interval_occurrences(
     every = timedelta(hours=float(Decimal(str(raw["every_hours"]))))  # type: ignore[index]
     interval_us = _timedelta_microseconds(every)
     if interval_us <= 0:
-        raise RuntimeError(f"legacy regimen {regimen.regimen_id} has a non-positive interval")
+        # Malformed beyond anything this projection can enumerate. Quarantine
+        # this regimen's events rather than aborting -- see the cap below.
+        return {}
 
     offset_us = _timedelta_microseconds(regimen.start_at.astimezone(UTC) - anchor)
     first_index = max(0, -(-offset_us // interval_us)) if offset_us > 0 else 0
@@ -245,11 +282,16 @@ def _map_legacy_interval_occurrences(
     last_index = horizon_us // interval_us if horizon_us >= 0 else -1
     candidate_count = max(0, last_index - first_index + 1)
     if candidate_count > _MAX_LEGACY_INTERVAL_CANDIDATES:
-        raise RuntimeError(
-            "cannot safely migrate legacy interval regimen "
-            f"{regimen.regimen_id}: {candidate_count} candidate occurrences exceed the "
-            f"migration safety limit of {_MAX_LEGACY_INTERVAL_CANDIDATES}"
-        )
+        # V1 only required every_hours > 0, so a single decimal/unit slip
+        # (every_hours=0.0005, say) produces tens of millions of candidates.
+        # Raising here propagated out of upgrade() and aborted the one shared
+        # transaction for the WHOLE database -- on the multi-tenant Postgres
+        # profile that is every household on the server, none of which have
+        # anything wrong with them. Return no mappings instead, so this
+        # regimen's events are quarantined by the caller under their own IDs
+        # and flagged needs_stock_reconciliation, exactly as every other
+        # unmappable row in this migration is.
+        return {}
 
     unresolved = set(target_ids)
     mappings: dict[uuid.UUID, _MigratedOccurrence] = {}
@@ -277,10 +319,11 @@ def _map_legacy_scheduled_occurrences(
     regimen: _LegacyRegimen,
     target_ids: set[uuid.UUID],
     horizon: datetime,
+    travel_budget: list[int],
 ) -> dict[uuid.UUID, _MigratedOccurrence]:
     kind = str(regimen.schedule_rule.get("kind"))
     if kind == "fixed":
-        return _map_legacy_fixed_occurrences(regimen, target_ids, horizon)
+        return _map_legacy_fixed_occurrences(regimen, target_ids, horizon, travel_budget)
     if kind == "interval":
         return _map_legacy_interval_occurrences(regimen, target_ids, horizon)
     raise RuntimeError(
@@ -475,11 +518,13 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
     mappings_by_regimen: dict[
         uuid.UUID, dict[uuid.UUID, _MigratedOccurrence]
     ] = {}
+    travel_budget = [_MAX_LEGACY_TRAVEL_ZONE_CANDIDATES]
     for regimen_id, target_ids in targets_by_regimen.items():
         mappings_by_regimen[regimen_id] = _map_legacy_scheduled_occurrences(
             legacy_regimens[regimen_id],
             target_ids,
             horizon_by_regimen[regimen_id],
+            travel_budget,
         )
 
     # occurrence_id on a V1 dose event was client-supplied and never
@@ -848,6 +893,8 @@ def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
     returns ``None`` for those and the caller leaves them untouched.
     """
 
+    if set(plan.get("inventory_consuming_actions", ["taken"])) != {"taken"}:
+        return None
     rules = plan.get("rules")
     if not isinstance(rules, list) or len(rules) != 1:
         return None
@@ -855,6 +902,18 @@ def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
     kind = rule.get("kind")
     if kind == "calendar":
         recurrence = rule.get("recurrence") or {}
+        # A V1 fixed rule repeats every day, or every week on its weekdays.
+        # It has nowhere to record a stride, so a recurrence interval above 1
+        # has no V1 form at all: converting it anyway would quietly turn
+        # every-other-day dosing into daily, or biweekly into weekly, and the
+        # downgrade would report success. Anything that is not exactly the
+        # integer 1 (including a value we cannot recognise) is treated as
+        # having no V1 form so the caller refuses rather than guesses.
+        interval = recurrence.get("interval", 1)
+        if interval is None:
+            interval = 1
+        if isinstance(interval, bool) or interval != 1:
+            return None
         if (
             recurrence.get("kind") not in {"daily", "weekly"}
             or rule.get("included_dates")
@@ -919,8 +978,9 @@ def _reject_v2_only_schedule_plans() -> None:
         ids = ", ".join(str(item) for item in sorted(incompatible_ids, key=str))
         raise RuntimeError(
             f"cannot downgrade: regimens {ids} use a schedule shape (multiple rules, "
-            "a relative rule, included/excluded dates, or an active window) that has "
-            "no V1 form; reconcile or delete these regimens before downgrading"
+            "a relative rule, included/excluded dates, an active window, or a "
+            "recurrence interval above 1) that has no V1 form; reconcile or delete "
+            "these regimens before downgrading"
         )
 
 
@@ -1061,7 +1121,26 @@ def _reject_v2_only_dose_actions() -> None:
         )
 
 
+def _reject_revised_prn_history() -> None:
+    events = sa.table(
+        "dose_events", sa.column("regimen_id", sa.Uuid()),
+        sa.column("occurrence_kind", sa.String()), sa.column("revision", sa.Integer()),
+    )
+    revised = op.get_bind().scalar(
+        sa.select(events.c.regimen_id).where(
+            events.c.occurrence_kind == "prn", events.c.revision > 1
+        ).limit(1)
+    )
+    if revised is not None:
+        raise RuntimeError(
+            "cannot downgrade: revised PRN history requires occurrence_states; "
+            "V1 would count superseded administrations toward PRN limits"
+        )
+
+
 def downgrade() -> None:
+    _reject_revised_prn_history()
+    _reject_v2_only_dose_actions()
     # Reverse the schedule_rule rewrite and dose-event occurrence remapping
     # this migration's upgrade() performed, before the V2-only columns and
     # tables they depend on are dropped below. The previous (V1)

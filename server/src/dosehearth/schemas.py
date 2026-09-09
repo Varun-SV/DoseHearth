@@ -27,8 +27,7 @@ class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-# A dose's recorded outcome. "taken" is the only one that consumes
-# inventory; the rest record why it was not.
+# A dose's recorded outcome. Inventory effects follow the entered schedule policy.
 DoseResolutionAction = Literal[
     "taken", "skipped", "refused", "held", "vomited", "missed", "other"
 ]
@@ -315,6 +314,17 @@ ScheduleRuleV2 = Annotated[
 
 class SchedulePlanV2(BaseModel):
     version: Literal[2] = 2
+    inventory_consuming_actions: list[DoseResolutionAction] = Field(
+        default_factory=lambda: ["taken"], min_length=1, max_length=7
+    )
+
+    @field_validator("inventory_consuming_actions")
+    @classmethod
+    def _consuming_actions(cls, value: list[DoseResolutionAction]) -> list[DoseResolutionAction]:
+        if "taken" not in value:
+            raise ValueError("inventory_consuming_actions must include 'taken'")
+        return list(dict.fromkeys(value))
+
     dose_variants: list[DoseVariantInput] = Field(min_length=1, max_length=64)
     rules: list[ScheduleRuleV2] = Field(min_length=1, max_length=128)
 
@@ -784,6 +794,7 @@ class InventoryForecastResponse(BaseModel):
 
 
 class ScheduledDoseResponse(BaseModel):
+    allowed_actions: list[DoseResolutionAction] | None = None
     occurrence_id: UUID
     rule_id: UUID
     dose_variant_id: UUID

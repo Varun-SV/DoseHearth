@@ -276,3 +276,83 @@ def test_travel_context_creation_rechecks_archival_after_locking(
     )
     assert response.status_code == 409
     assert "archived profile" in response.json()["detail"]
+
+
+def test_travel_warning_covers_requested_horizon_and_excludes_prn(client, household):
+    regimen = _create_travel_local_regimen(client, household)
+    now = datetime.now(UTC)
+    context = client.post("/api/v1/travel-contexts", headers=household["headers"], json={
+        "profile_id": household["profile"]["id"], "timezone": "Europe/London",
+        "effective_from": (now - timedelta(days=2)).isoformat(),
+        "effective_until": (now + timedelta(days=2)).isoformat(),
+    })
+    assert context.status_code == 201, context.text
+    params = {"window_start": now.isoformat(), "window_end": (now + timedelta(days=60)).isoformat()}
+    rows = client.get("/api/v1/regimens", headers=household["headers"], params=params).json()
+    assert rows[0]["travel_context_unresolved"] is True
+    from dosehearth.models import Regimen
+    with db.session_scope() as session:
+        row = session.get(Regimen, UUID(regimen["id"]))
+        plan = dict(row.schedule_rule)
+        plan["rules"] = [{
+            "kind": "prn", "rule_id": str(uuid4()),
+            "dose_variant_id": plan["dose_variants"][0]["variant_id"],
+            "max_doses": 2, "rolling_window_hours": "24",
+        }]
+        row.schedule_rule = plan
+    rows = client.get("/api/v1/regimens", headers=household["headers"], params=params).json()
+    assert rows[0]["travel_context_unresolved"] is False
+
+
+def test_backdated_travel_cannot_move_a_resolved_occurrence(client, household):
+    regimen = _create_travel_local_regimen(client, household)
+    now = datetime.now(UTC)
+    params = {"window_start": (now - timedelta(days=1)).isoformat(), "window_end": now.isoformat()}
+    doses = client.get("/api/v1/schedule", headers=household["headers"], params=params).json()
+    target = next(dose for dose in doses if dose["regimen_id"] == regimen["id"])
+    recorded = client.post("/api/v1/doses", headers=household["headers"], json={
+        "regimen_id": regimen["id"], "occurrence_id": target["occurrence_id"],
+        "scheduled_at": target["scheduled_at"], "action": "skipped",
+        "occurred_at": now.isoformat(), "device_id": str(uuid4()), "device_sequence": 1,
+    })
+    assert recorded.status_code == 201, recorded.text
+    context = client.post("/api/v1/travel-contexts", headers=household["headers"], json={
+        "profile_id": household["profile"]["id"], "timezone": "Europe/London",
+        "effective_from": (now - timedelta(days=2)).isoformat(),
+    })
+    assert context.status_code == 409, context.text
+    doses = client.get("/api/v1/schedule", headers=household["headers"], params=params).json()
+    assert next(d for d in doses if d["occurrence_id"] == target["occurrence_id"])[
+        "scheduled_at"
+    ] == target["scheduled_at"]
+
+
+def test_verified_travel_projection_is_independent_of_window_start(client, household):
+    from sqlalchemy import select
+
+    from dosehearth.models import Account, Regimen, TravelContext
+    from dosehearth.schedule_context import _verified_travel_occurrences
+
+    created = _create_travel_local_regimen(client, household)
+    boundary = datetime(2026, 9, 10, 4, tzinfo=UTC)
+    with db.session_scope() as session:
+        regimen = session.get(Regimen, UUID(created["id"]))
+        regimen.start_at = boundary - timedelta(days=2)
+        for zone, start, end in [
+            ("Asia/Kolkata", boundary - timedelta(days=2), boundary),
+            ("Europe/London", boundary, None),
+        ]:
+            session.add(TravelContext(
+                household_id=regimen.household_id, profile_id=regimen.profile_id,
+                timezone=zone, effective_from=start, effective_until=end,
+                verified_by=session.scalar(select(Account.id)),
+            ))
+        session.flush()
+        end = boundary + timedelta(days=1)
+        wide = _verified_travel_occurrences(
+            session, regimen, boundary - timedelta(days=1), end, now=boundary
+        )
+        narrow = _verified_travel_occurrences(session, regimen, boundary, end, now=boundary)
+        assert [(d.occurrence_id, d.scheduled_at) for d in narrow] == [
+            (d.occurrence_id, d.scheduled_at) for d in wide if boundary <= d.scheduled_at < end
+        ]

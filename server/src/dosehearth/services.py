@@ -168,12 +168,22 @@ def occurrences_for_regimen(
 
     try:
         if regimen.timezone_behavior == "travel_local" and travel_timezone is None:
+            # A local slot whose home-zone and travel-zone instants straddle
+            # a context boundary must resolve the same way no matter where
+            # the caller's window happens to start or end -- otherwise a
+            # narrower query can silently "resurrect" a slot as a later,
+            # unresolved travel instant after a wider query already settled
+            # it on the earlier home instant. Resolve segments against a
+            # timeline padded well past the requested window (covering the
+            # full range of real UTC offsets), then filter to the requested
+            # window only once every candidate has been generated.
+            padding = timedelta(days=2)
             by_id: dict[UUID, Occurrence] = {}
             for segment_start, segment_end, timezone in _travel_segments(
                 session,
                 regimen,
-                effective_start,
-                effective_end,
+                effective_start - padding,
+                effective_end + padding,
             ):
                 for occurrence in _generate_plan_occurrences(
                     session,
@@ -184,9 +194,49 @@ def occurrences_for_regimen(
                     travel_timezone=timezone,
                     now=now,
                 ):
-                    by_id.setdefault(occurrence.occurrence_id, occurrence)
+                    existing = by_id.get(occurrence.occurrence_id)
+                    if existing is None or occurrence.scheduled_at < existing.scheduled_at:
+                        by_id[occurrence.occurrence_id] = occurrence
+            # Travelling east compresses the day, and a slot can fall through
+            # every segment. Each segment only keeps occurrences landing
+            # inside its own [start, end) window, so when the travel zone is
+            # ahead of home, a slot's travel-zone instant can land *before*
+            # the context boundary while its home-zone instant lands *after*
+            # it: the home segment ends too early to claim it and the travel
+            # segment starts too late. Neither claims it, and the dose
+            # disappears outright -- no occurrence id, so no reminder, no
+            # missed marker, and no way to record it, because
+            # _resolve_dose_occurrence regenerates candidates from here too.
+            # (Travelling west is the mirror image and produces a duplicate
+            # instead, which the earliest-wins merge above already settles.)
+            #
+            # Fall back to the regimen's home zone for any slot no segment
+            # claimed. That is the same baseline this projection already uses
+            # wherever no persisted context covers the time, it is
+            # deterministic, and it keeps the dose live and reminder-able
+            # rather than silently dropping it. Callers that would rather see
+            # nothing than a home-zone reading ask for
+            # omit_unresolved_travel_local instead. setdefault means this only
+            # ever fills genuine gaps: occurrence ids are derived from the
+            # nominal local slot, not the instant, so a slot any segment
+            # already resolved keeps that resolution untouched.
+            for occurrence in _generate_plan_occurrences(
+                session,
+                regimen,
+                plan,
+                effective_start - padding,
+                effective_end + padding,
+                travel_timezone=regimen.home_timezone,
+                now=now,
+            ):
+                by_id.setdefault(occurrence.occurrence_id, occurrence)
             return sorted(
-                by_id.values(), key=lambda item: (item.scheduled_at, str(item.rule_id))
+                (
+                    occurrence
+                    for occurrence in by_id.values()
+                    if effective_start <= occurrence.scheduled_at < effective_end
+                ),
+                key=lambda item: (item.scheduled_at, str(item.rule_id)),
             )
         return _generate_plan_occurrences(
             session,
@@ -565,6 +615,11 @@ def _resolve_dose_occurrence(
         # the two identity spaces disjoint.
         if occurrence_id.version != 4:
             raise ServiceError("PRN occurrence_id must be a freshly generated UUIDv4")
+        if occurred_at < regimen.start_at or any(
+            boundary is not None and occurred_at >= boundary
+            for boundary in (regimen.end_at, regimen.stopped_at)
+        ):
+            raise ServiceError("PRN administration is outside the regimen effective period")
         prn_rule = _select_prn_rule(plan, rule_id)
         if dose_variant_id is not None and dose_variant_id != prn_rule.dose_variant_id:
             raise ServiceError("dose_variant_id does not match the selected PRN rule")
@@ -792,7 +847,10 @@ def record_dose(
     _flush_dose_transition(session)
 
     previous_action = current_event.action if current_event is not None else None
-    if action == "taken" and previous_action != "taken":
+    consuming_actions = parse_schedule_plan(regimen.schedule_rule).inventory_consuming_actions
+    consumes = action in consuming_actions
+    previously_consumed = previous_action in consuming_actions
+    if consumes and not previously_consumed:
         event.inventory_status = _consume_for_dose(
             session,
             household_id,
@@ -800,7 +858,7 @@ def record_dose(
             resolved.variant,
             event,
         )
-    elif action != "taken" and previous_action == "taken":
+    elif not consumes and previously_consumed:
         event.inventory_status = _compensate_for_dose(
             session,
             household_id,
@@ -810,7 +868,7 @@ def record_dose(
                 state.inventory_status if state is not None else "not_required"
             ),
         )
-    elif action == "taken" and state is not None:
+    elif consumes and state is not None:
         event.inventory_status = state.inventory_status
 
     if state is None:
@@ -989,7 +1047,10 @@ def _compensate_for_dose(
         return (
             "not_required"
             if previous_inventory_status
-            in {"not_required", "needs_stock_reconciliation", "conversion_error"}
+            in {
+                "not_required", "needs_stock_reconciliation",
+                "conversion_error", "manually_reconciled",
+            }
             else "compensation_error"
         )
 
@@ -1049,6 +1110,9 @@ def _regimen_consumption_events(
     canonical_unit: str,
     window_start: datetime,
     window_end: datetime,
+    *,
+    rule_ids: set[UUID] | None = None,
+    exclude_resolved: bool = False,
 ) -> list[tuple[datetime, Decimal]]:
     """Each of a regimen's scheduled occurrences in the window, as a
     (scheduled_at, canonical-unit quantity) event -- the actual, possibly
@@ -1067,8 +1131,18 @@ def _regimen_consumption_events(
     occurrences = occurrences_for_regimen(
         session, regimen, window_start, window_end, now=window_start
     )
+    resolved_ids = set(session.scalars(
+        select(OccurrenceState.occurrence_id).where(
+            OccurrenceState.household_id == regimen.household_id,
+            OccurrenceState.regimen_id == regimen.id,
+        )
+    )) if exclude_resolved else set()
     events: list[tuple[datetime, Decimal]] = []
     for occurrence in occurrences:
+        if occurrence.occurrence_id in resolved_ids:
+            continue
+        if rule_ids is not None and occurrence.rule_id not in rule_ids:
+            continue
         variant = plan.variant(occurrence.dose_variant)
         try:
             quantity = graph.convert(
@@ -1086,6 +1160,8 @@ def projected_daily_use(
     medication_id: UUID,
     *,
     profile_ids: set[UUID] | None = None,
+    as_of: datetime | None = None,
+    continuing_after: datetime | None = None,
 ) -> Decimal:
     """Canonical-unit daily consumption over a 90-day schedule horizon.
 
@@ -1093,7 +1169,7 @@ def projected_daily_use(
     back to something the household entered.
     """
 
-    now = datetime.now(UTC)
+    now = as_of or datetime.now(UTC)
     window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
@@ -1118,8 +1194,15 @@ def projected_daily_use(
     total = Decimal(0)
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
+        continuing_rules = None if continuing_after is None else {
+            rule.rule_id for rule in plan.rules
+            if _regimen_schedule_may_continue_past(
+                regimen, plan.model_copy(update={"rules": [rule]}), continuing_after
+            )
+        }
         events = _regimen_consumption_events(
-            session, regimen, plan, graph, medication.canonical_unit, now, window_end
+            session, regimen, plan, graph, medication.canonical_unit, now, window_end,
+            rule_ids=continuing_rules,
         )
         if not events:
             continue
@@ -1243,7 +1326,8 @@ def _scheduled_consumption_events(
         plan = parse_schedule_plan(regimen.schedule_rule)
         events.extend(
             _regimen_consumption_events(
-                session, regimen, plan, graph, medication.canonical_unit, now, window_end
+                session, regimen, plan, graph, medication.canonical_unit, now, window_end,
+                exclude_resolved=True,
             )
         )
         if not continues_beyond_horizon and _regimen_schedule_may_continue_past(
@@ -1328,7 +1412,14 @@ def forecast_medication(
         )
         for lot in lots
     ]
-    daily = projected_daily_use(session, household_id, medication.id, profile_ids=profile_ids)
+    daily = projected_daily_use(
+        session, household_id, medication.id, profile_ids=profile_ids, as_of=moment
+    )
+    horizon_end = moment + timedelta(days=_FORECAST_HORIZON_DAYS)
+    tail_daily = projected_daily_use(
+        session, household_id, medication.id, profile_ids=profile_ids,
+        as_of=moment, continuing_after=horizon_end,
+    )
     forecastability = _forecastability(
         session,
         household_id,
@@ -1351,6 +1442,8 @@ def forecast_medication(
             expiry_warning_days=expiry_warning_days,
             scheduled_consumption=scheduled_consumption,
             schedule_continues_beyond_events=schedule_continues_beyond_events,
+            post_horizon_daily_use=tail_daily,
+            scheduled_horizon_end=horizon_end,
         )
     except ValueError as error:
         raise ServiceError(str(error)) from error
