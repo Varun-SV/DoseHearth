@@ -421,6 +421,12 @@ def test_inventory_failure_persists_until_a_manager_reconciles_it(
     )
     assert marked.status_code == 200
     assert marked.json()["inventory_status"] == "manually_reconciled"
+    correction = _resolve(
+        client, household, target, action="skipped", device_id=str(uuid4()),
+        sequence=1, expected_revision=1,
+    )
+    assert correction.status_code == 201, correction.text
+    assert correction.json()["inventory_status"] == "not_required"
     assert client.get("/api/v1/doses/attention", headers=household["headers"]).json() == []
 
 
@@ -467,6 +473,8 @@ def test_prescribed_strength_and_inventory_consumption_are_independent(
         },
     )
     assert response.status_code == 201, response.text
+    assert response.json()["dose_quantity"] == "10"
+    assert response.json()["dose_unit"] == "mg"
     target = _target(client, household, response.json()["id"])
     assert target["prescribed_quantity"] == "10"
     assert target["prescribed_unit"] == "mg"
@@ -568,3 +576,68 @@ def test_lot_expiry_is_checked_against_the_active_travel_context(
     )
     assert response.status_code == 201, response.text
     assert response.json()["inventory_status"] == "needs_stock_reconciliation"
+
+
+@pytest.mark.parametrize("boundary", ["start", "end", "stop"])
+def test_new_prn_administration_respects_effective_period(client, household, boundary):
+    from dosehearth.models import Regimen
+
+    now = datetime.now(UTC)
+    response = client.post("/api/v1/regimens", headers=household["headers"], json={
+        "profile_id": household["profile"]["id"],
+        "medication_id": household["medication"]["id"],
+        "schedule_rule": {"kind": "prn", "max_doses": 4, "rolling_window_hours": "24"},
+        "dose_quantity": "1", "dose_unit": "tablet", "home_timezone": "UTC",
+        "start_at": (now - timedelta(days=2)).isoformat(),
+    })
+    assert response.status_code == 201, response.text
+    regimen_id = response.json()["id"]
+    with db.session_scope() as session:
+        regimen = session.get(Regimen, UUID(regimen_id))
+        if boundary == "start":
+            regimen.start_at = now - timedelta(hours=1)
+        elif boundary == "end":
+            regimen.end_at = now - timedelta(hours=1)
+        else:
+            regimen.status = "stopped"
+            regimen.stopped_at = now - timedelta(hours=1)
+    payload = {
+        "regimen_id": regimen_id, "occurrence_id": str(uuid4()), "occurrence_kind": "prn",
+        "action": "skipped", "device_id": str(uuid4()), "device_sequence": 1,
+        "occurred_at": (now - timedelta(hours=2) if boundary == "start" else now).isoformat(),
+    }
+    rejected = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert rejected.status_code == 422, rejected.text
+    assert "effective period" in rejected.json()["detail"]
+    payload["occurred_at"] = (
+        now if boundary == "start" else now - timedelta(hours=2)
+    ).isoformat()
+    accepted = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert accepted.status_code == 201, accepted.text
+    payload.update(action="refused", expected_revision=1, device_sequence=2)
+    correction = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert correction.status_code == 201, correction.text
+
+
+def test_prescription_consumption_policy_controls_correction_transitions(
+    client, household, fixed_regimen
+):
+    from dosehearth.models import Regimen
+
+    with db.session_scope() as session:
+        regimen = session.get(Regimen, UUID(fixed_regimen["id"]))
+        regimen.schedule_rule = {
+            **regimen.schedule_rule, "inventory_consuming_actions": ["taken", "vomited"]
+        }
+    target = _target(client, household, fixed_regimen["id"])
+    expected_quantities = [Decimal("2.9"), Decimal("2.9"), Decimal("3"), Decimal("2.9")]
+    for revision, (action, quantity) in enumerate(zip(
+        ["vomited", "taken", "skipped", "vomited"], expected_quantities, strict=True
+    )):
+        result = _resolve(
+            client, household, target, action=action, device_id=str(uuid4()),
+            sequence=1, expected_revision=revision,
+        )
+        assert result.status_code == 201, result.text
+        with db.session_scope() as session:
+            assert session.scalars(select(StockLot)).one().quantity == quantity

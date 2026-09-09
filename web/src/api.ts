@@ -164,6 +164,7 @@ export type ScheduleRuleV2 =
 
 export type SchedulePlanV2 = {
   version: 2;
+  inventory_consuming_actions?: DoseAction[];
   dose_variants: DoseVariant[];
   rules: ScheduleRuleV2[];
 };
@@ -238,7 +239,11 @@ export type ReminderPolicy = {
   channels: ReminderChannel[];
 };
 
+
+export type DoseAction = "taken" | "skipped" | "refused" | "held" | "vomited" | "other";
+
 export type ScheduledDose = {
+  allowed_actions?: DoseAction[] | null;
   occurrence_id: string;
   rule_id: string;
   dose_variant_id: string;

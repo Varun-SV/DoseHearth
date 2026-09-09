@@ -16,9 +16,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from dosehearth.models import (
+    Account,
     CaregiverAlert,
+    Membership,
     NotificationDelivery,
     NotificationSettings,
+    PushSubscription,
 )
 
 MAX_ATTEMPTS = 5
@@ -182,6 +185,27 @@ def _error_text(error: Exception) -> str:
     return f"{type(error).__name__}: {text[:400]}"
 
 
+def _push_recipient_is_current(
+    session: Session, delivery: NotificationDelivery, alert: CaregiverAlert, moment: datetime
+) -> bool:
+    subscription = session.scalar(select(PushSubscription).where(
+        PushSubscription.household_id == delivery.household_id,
+        PushSubscription.opaque_handle == delivery.recipient_key,
+        PushSubscription.enabled.is_(True),
+    ))
+    if subscription is None:
+        return False
+    account = session.get(Account, subscription.account_id)
+    membership = session.scalar(select(Membership).where(
+        Membership.household_id == delivery.household_id,
+        Membership.account_id == subscription.account_id,
+    ))
+    return bool(
+        account and account.is_active and membership and membership.is_current(moment)
+        and membership.role == "manager"
+    )
+
+
 def process_notification_deliveries(
     session: Session,
     *,
@@ -212,6 +236,25 @@ def process_notification_deliveries(
             if alert is None or alert.status != "open":
                 delivery.status = "cancelled"
                 delivery.last_error = "alert no longer open"
+                cancelled += 1
+                continue
+            if delivery.channel == "push" and not _push_recipient_is_current(
+                session, delivery, alert, moment
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "push recipient is no longer authorized"
+                cancelled += 1
+                continue
+            if settings is not None and delivery.recipient_key != "configuration-missing" and (
+                (delivery.channel == "webhook" and (
+                    not settings.webhook_enabled or delivery.recipient_key != settings.webhook_url
+                )) or (delivery.channel == "smtp" and (
+                    not settings.smtp_enabled
+                    or delivery.recipient_key not in settings.smtp_recipients
+                ))
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "delivery destination is no longer configured"
                 cancelled += 1
                 continue
             if settings is None:

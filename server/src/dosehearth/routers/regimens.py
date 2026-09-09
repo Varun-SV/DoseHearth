@@ -7,20 +7,22 @@ never silently stops or replaces an active regimen.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import or_, select
+from pydantic import AwareDatetime
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Regimen, RoutineAnchor, TravelContext
+from dosehearth.models import Regimen, RoutineAnchor
 from dosehearth.routers.household import _get_profile, get_medication, lock_profile
 from dosehearth.routers.routines import lock_anchor
+from dosehearth.schedule_context import _verified_travel_occurrences
 from dosehearth.schemas import (
     CalendarScheduleRuleV2,
     ElapsedScheduleRuleV2,
@@ -37,6 +39,7 @@ from dosehearth.schemas import (
 from dosehearth.services import (
     ServiceError,
     conversion_graph,
+    occurrences_for_regimen,
     parse_schedule_plan,
     record_audit,
 )
@@ -103,8 +106,8 @@ def _to_response(
         status=regimen.status,
         schedule=schedule,
         schedule_rule=_v1_compat_schedule_rule(schedule.rules[0]),
-        dose_quantity=regimen.dose_quantity,
-        dose_unit=regimen.dose_unit,
+        dose_quantity=schedule.dose_variants[0].prescribed_quantity,
+        dose_unit=schedule.dose_variants[0].prescribed_unit,
         home_timezone=regimen.home_timezone,
         timezone_behavior=regimen.timezone_behavior,
         instructions_as_written=regimen.instructions_as_written,
@@ -121,6 +124,8 @@ def list_regimens(
     principal: CurrentPrincipal,
     profile_id: UUID | None = None,
     include_stopped: bool = False,
+    window_start: AwareDatetime | None = None,
+    window_end: AwareDatetime | None = None,
     session: Session = Depends(get_db),
 ) -> list[RegimenResponse]:
     statement = select(Regimen).where(Regimen.household_id == principal.household_id)
@@ -137,46 +142,31 @@ def list_regimens(
         statement = statement.where(Regimen.status == "active")
     regimens = list(session.scalars(statement.order_by(Regimen.start_at)))
 
-    # Tell the client explicitly which active travel-local regimens currently
-    # have no verified travel context, instead of leaving it to infer that
-    # from an empty occurrence list. The mobile client used to conclude
-    # "unresolved" whenever an active travel_local regimen produced no
-    # occurrence in the fetched horizon, which is also true of a PRN-only
-    # rule, a future-dated specific-date rule, and a routine-relative rule
-    # with no anchor event yet -- so it told people to add a travel timezone
-    # they had already verified.
     now = datetime.now(UTC)
-    unresolved_candidates = {
-        item.profile_id
-        for item in regimens
-        if item.timezone_behavior == "travel_local" and item.status == "active"
-    }
-    covered_profiles: set[UUID] = set()
-    if unresolved_candidates:
-        covered_profiles = set(
-            session.scalars(
-                select(TravelContext.profile_id).where(
-                    TravelContext.household_id == principal.household_id,
-                    TravelContext.profile_id.in_(unresolved_candidates),
-                    TravelContext.effective_from <= now,
-                    or_(
-                        TravelContext.effective_until.is_(None),
-                        TravelContext.effective_until > now,
-                    ),
+    start = window_start or (now - timedelta(hours=24))
+    end = window_end or (now + timedelta(hours=24))
+    if end <= start or end - start > timedelta(days=62):
+        raise HTTPException(status_code=422, detail="window must span at most 62 days")
+    responses = []
+    for item in regimens:
+        unresolved = False
+        if item.timezone_behavior == "travel_local" and item.status == "active":
+            timed_rules = {
+                rule.rule_id for rule in parse_schedule_plan(item.schedule_rule).rules
+                if isinstance(rule, (CalendarScheduleRuleV2, RelativeScheduleRuleV2))
+            }
+            if timed_rules:
+                verified = {
+                    occurrence.occurrence_id for occurrence in _verified_travel_occurrences(
+                        session, item, start, end, now=now
+                    )
+                }
+                unresolved = any(
+                    occurrence.rule_id in timed_rules and occurrence.occurrence_id not in verified
+                    for occurrence in occurrences_for_regimen(session, item, start, end, now=now)
                 )
-            )
-        )
-    return [
-        _to_response(
-            item,
-            travel_context_unresolved=(
-                item.timezone_behavior == "travel_local"
-                and item.status == "active"
-                and item.profile_id not in covered_profiles
-            ),
-        )
-        for item in regimens
-    ]
+        responses.append(_to_response(item, travel_context_unresolved=unresolved))
+    return responses
 
 
 @router.post("", response_model=RegimenResponse, status_code=status.HTTP_201_CREATED)

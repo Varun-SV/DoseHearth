@@ -391,6 +391,7 @@ def update_notification_settings(
     previous_relay_mode = row.relay_mode
     previous_relay_url = row.relay_url
     previous_smtp_recipients = list(row.smtp_recipients)
+    previous_webhook_url = row.webhook_url
     relay_token_replacement = (
         _clean(payload.relay_token) if "relay_token" in fields else None
     )
@@ -537,6 +538,14 @@ def update_notification_settings(
             ):
                 delivery.status = "cancelled"
                 delivery.last_error = "push relay changed before delivery"
+    if previous_webhook_url is not None and previous_webhook_url != row.webhook_url:
+        for delivery in session.scalars(select(NotificationDelivery).where(
+            NotificationDelivery.household_id == principal.household_id,
+            NotificationDelivery.channel == "webhook",
+            NotificationDelivery.status.in_(["pending", "failed"]),
+        )):
+            delivery.status = "cancelled"
+            delivery.last_error = "webhook destination changed before delivery"
     removed_smtp_recipients = set(previous_smtp_recipients) - set(row.smtp_recipients)
     if removed_smtp_recipients:
         # The delivery worker retries a pending row using its own stored

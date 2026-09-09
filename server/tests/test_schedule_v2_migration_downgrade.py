@@ -30,6 +30,8 @@ from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity 
     _derived_id,
     _legacy_fixed_id,
     _legacy_interval_id,
+    _LegacyRegimen,
+    _map_legacy_fixed_occurrences,
     _resolve_local_time,
 )
 
@@ -1429,3 +1431,270 @@ def test_downgrading_a_v2_only_schedule_plan_refuses_rather_than_write_it_unread
             command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
     finally:
         engine.dispose()
+
+
+def test_downgrading_an_every_n_days_recurrence_refuses_rather_than_silently_daily(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A V1 fixed rule repeats every day (or weekly on its weekdays) and has
+    nowhere to record a stride, so a calendar recurrence with interval > 1 --
+    the web UI's "Every N calendar days" -- has no V1 form. Converting it
+    anyway produced a V1 fixed rule with all seven weekdays, quietly turning
+    every-third-day dosing into daily while reporting a successful
+    downgrade. Refuse the downgrade instead, naming the regimen."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "fixed",
+                        "local_times": ["08:00"],
+                        "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "ambiguous_time_policy": "earlier",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        # Edited live through the V2 API after the upgrade to dose every
+        # third day. Only `interval` distinguishes this from the shape the
+        # upgrade itself writes, which is exactly why it went unnoticed.
+        variant_id = uuid.uuid4()
+        v2_regimens = sa.table(
+            "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+        )
+        with engine.begin() as connection:
+            connection.execute(
+                v2_regimens.update().where(v2_regimens.c.id == regimen_id).values(
+                    schedule_rule={
+                        "version": 2,
+                        "dose_variants": [
+                            {
+                                "variant_id": str(variant_id),
+                                "label": "Default dose",
+                                "prescribed_quantity": "1",
+                                "prescribed_unit": "tablet",
+                                "inventory_quantity": "1",
+                                "inventory_unit": "tablet",
+                            }
+                        ],
+                        "rules": [
+                            {
+                                "kind": "calendar",
+                                "rule_id": str(uuid.uuid4()),
+                                "dose_variant_id": str(variant_id),
+                                "local_times": ["08:00"],
+                                "recurrence": {
+                                    "kind": "daily",
+                                    "anchor_date": "2026-01-02",
+                                    "interval": 3,
+                                },
+                                "included_dates": [],
+                                "excluded_dates": [],
+                                "ambiguous_time_policy": "earlier",
+                            },
+                        ],
+                    }
+                )
+            )
+
+        with pytest.raises(RuntimeError, match=str(regimen_id)):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+    finally:
+        engine.dispose()
+
+
+def test_a_pathological_interval_regimen_does_not_abort_its_neighbours_migration(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """V1 only required every_hours > 0, so a single decimal slip stores a
+    regimen whose candidate occurrences run into the tens of millions. That
+    used to raise straight out of upgrade(), aborting the one shared
+    transaction and leaving the entire database -- every household on a
+    multi-tenant deployment -- pinned at the pre-V2 revision. The bad
+    regimen's own events are quarantined; the well-formed regimen beside it
+    migrates normally."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            anchor = datetime(2026, 1, 1, tzinfo=UTC)
+
+            healthy_id = uuid.uuid4()
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=healthy_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "interval",
+                        "anchor_utc": anchor.isoformat(),
+                        "every_hours": "8",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+            # every_hours=0.0005 is ~1.8 seconds: a plausible unit slip, and
+            # something V1's `gt=0` validator accepted without complaint.
+            pathological_id = uuid.uuid4()
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=pathological_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    medication_id=medication_id,
+                    status="active",
+                    schedule_rule={
+                        "kind": "interval",
+                        "anchor_utc": anchor.isoformat(),
+                        "every_hours": "0.0005",
+                    },
+                    home_timezone="Asia/Kolkata",
+                    timezone_behavior="home",
+                    dose_quantity=Decimal("1"),
+                    dose_unit="tablet",
+                    start_at=start_at,
+                    created_at=start_at,
+                )
+            )
+
+            healthy_dose_id = uuid.uuid4()
+            healthy_scheduled_at = anchor + timedelta(hours=8)
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=healthy_dose_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=healthy_id,
+                    occurrence_id=_legacy_interval_id(healthy_id, 1, healthy_scheduled_at),
+                    action="taken",
+                    occurred_at=healthy_scheduled_at,
+                    recorded_at=healthy_scheduled_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+            pathological_dose_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=pathological_dose_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=pathological_id,
+                    occurrence_id=uuid.uuid4(),
+                    action="taken",
+                    occurred_at=anchor + timedelta(hours=1),
+                    recorded_at=anchor + timedelta(hours=1),
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+
+        # Must not raise: one malformed regimen cannot abort the migration.
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            healthy = connection.execute(
+                sa.select(v2_dose_events.c.nominal_slot).where(
+                    v2_dose_events.c.id == healthy_dose_id
+                )
+            ).one()
+            assert healthy.nominal_slot == "interval:1"
+
+            quarantined = connection.execute(
+                sa.select(
+                    v2_dose_events.c.nominal_slot, v2_dose_events.c.inventory_status
+                ).where(v2_dose_events.c.id == pathological_dose_id)
+            ).one()
+            assert quarantined.nominal_slot.startswith("legacy_unmapped:")
+            assert quarantined.inventory_status == "needs_stock_reconciliation"
+    finally:
+        engine.dispose()
+
+
+def test_the_travel_zone_sweep_is_bounded_but_never_budgets_the_home_zone() -> None:
+    """The speculative other-zone search runs to completion whenever any ID
+    stays unmatched, over a window reaching to whenever the migration happens
+    to run -- unbounded work inside the single transaction ensure_current()
+    executes at server startup. It draws on one shared budget for the whole
+    upgrade now. A dose taken at home must still map however tight that budget
+    is, because the home timezone is the regimen's real projection and is never
+    budgeted; only the speculative search is, and an ID it cannot reach is left
+    for the caller to quarantine, as any unmatchable ID already was."""
+
+    regimen_id = uuid.uuid4()
+    regimen = _LegacyRegimen(
+        regimen_id=regimen_id,
+        schedule_rule={
+            "kind": "fixed",
+            "local_times": ["08:00"],
+            "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            "ambiguous_time_policy": "earlier",
+        },
+        start_at=datetime(2026, 1, 1, tzinfo=UTC),
+        home_timezone="Asia/Kolkata",
+        timezone_behavior="travel_local",
+        rule_id=uuid.uuid4(),
+        variant_id=uuid.uuid4(),
+    )
+    horizon = datetime(2026, 1, 10, tzinfo=UTC)
+
+    travel_nominal = datetime(2026, 1, 2, 8, 0)
+    travel_scheduled_at = _resolve_local_time(
+        travel_nominal, ZoneInfo("Europe/London"), "earlier"
+    ).astimezone(UTC)
+    travel_id = _legacy_fixed_id(
+        regimen_id, travel_nominal, "Europe/London", travel_scheduled_at
+    )
+    home_nominal = datetime(2026, 1, 3, 8, 0)
+    home_scheduled_at = _resolve_local_time(
+        home_nominal, ZoneInfo("Asia/Kolkata"), "earlier"
+    ).astimezone(UTC)
+    home_id = _legacy_fixed_id(
+        regimen_id, home_nominal, "Asia/Kolkata", home_scheduled_at
+    )
+    targets = {travel_id, home_id}
+
+    exhausted = _map_legacy_fixed_occurrences(regimen, targets, horizon, [0])
+    assert set(exhausted) == {home_id}
+
+    generous: list[int] = [1_000_000]
+    both = _map_legacy_fixed_occurrences(regimen, targets, horizon, generous)
+    assert set(both) == {travel_id, home_id}
+    # The budget is consumed by the speculative zones actually swept, and is
+    # shared across regimens so a household with many cannot multiply it.
+    assert generous[0] < 1_000_000

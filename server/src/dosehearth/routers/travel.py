@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Profile, Regimen, TravelContext
+from dosehearth.models import DoseEvent, OccurrenceState, Profile, Regimen, TravelContext
 from dosehearth.routers.household import _get_profile, lock_profile
 from dosehearth.schemas import (
     TravelContextCreate,
@@ -100,6 +100,42 @@ def list_travel_contexts(
     )
 
 
+def _preserve_resolved_travel_history(
+    session: Session, household_id: UUID, profile_id: UUID,
+    window_start: datetime, window_end: datetime | None,
+) -> None:
+    regimens = list(session.scalars(select(Regimen).where(
+        Regimen.household_id == household_id, Regimen.profile_id == profile_id,
+        Regimen.timezone_behavior == "travel_local",
+    ).order_by(Regimen.id).with_for_update()))
+    for regimen in regimens:
+        statement = select(DoseEvent).join(
+            OccurrenceState, OccurrenceState.current_event_id == DoseEvent.id
+        ).where(
+            DoseEvent.household_id == household_id, DoseEvent.regimen_id == regimen.id,
+            DoseEvent.scheduled_at >= window_start - timedelta(days=2),
+        )
+        if window_end is not None:
+            statement = statement.where(DoseEvent.scheduled_at < window_end + timedelta(days=2))
+        events = list(session.scalars(statement))
+        if not events:
+            continue
+        projected = {
+            item.occurrence_id: item.scheduled_at for item in occurrences_for_regimen(
+                session, regimen,
+                min(event.scheduled_at for event in events) - timedelta(days=2),
+                max(event.scheduled_at for event in events) + timedelta(days=2),
+            )
+        }
+        if any(projected.get(event.occurrence_id) != event.scheduled_at for event in events):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "travel context would change an already resolved dose; choose a later boundary"
+                ),
+            )
+
+
 @router.post(
     "",
     response_model=TravelContextResponse,
@@ -139,6 +175,10 @@ def create_travel_context(
     )
     session.add(context)
     session.flush()
+    _preserve_resolved_travel_history(
+        session, principal.household_id, context.profile_id,
+        context.effective_from, context.effective_until,
+    )
     record_audit(
         session,
         principal.household_id,
@@ -268,7 +308,14 @@ def end_travel_context(
     )
     if following is not None and payload.effective_until > following:
         raise HTTPException(status_code=409, detail="end would overlap the next travel context")
+    old_until = context.effective_until
     context.effective_until = payload.effective_until
+    session.flush()
+    _preserve_resolved_travel_history(
+        session, principal.household_id, context.profile_id,
+        min(old_until or payload.effective_until, payload.effective_until),
+        max(old_until, payload.effective_until) if old_until is not None else None,
+    )
     record_audit(
         session,
         principal.household_id,

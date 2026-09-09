@@ -163,6 +163,55 @@ void main() {
     expect(controller.session?.profileScope.profileIds, <String>['profile-1']);
   });
 
+  test('authorization expansion preserves unsynchronized dose and reminder commands', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);
+    final AuthSession stored = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1', 'profile-2'],
+    );
+    await persistence.saveServerUrl(stored.serverUrl);
+    await persistence.saveSession(stored);
+    store.values['cache.profile:profile-1:today'] = 'keep';
+    store.values['cache.profile:profile-2:today'] = 'delete';
+    store.values['outbox/device-1:1'] = 'pending-dose';
+    store.values['reminder-outbox/device-1:2'] = 'pending-reminder';
+    store.values['reminder/occurrence-2'] = 'native-schedule';
+    store.values['native-reminder-action/action-2'] = 'native-action';
+    store.values['delivered-reminder/request-2'] = 'delivery-marker';
+
+    final ScriptedAuthApi api = ScriptedAuthApi(stored.serverUrl)
+      ..principal = const PrincipalSnapshot(
+        accountId: 'account-1',
+        householdId: 'household-1',
+        loginName: 'member',
+        displayName: 'Member',
+        role: 'caregiver',
+        passwordResetRequired: false,
+        profileScope: ProfileScope(
+          mode: ProfileScopeMode.delegated,
+          profileIds: <String>['profile-1', 'profile-2', 'profile-3'],
+        ),
+      );
+    final AuthController controller = AuthController(
+      persistence: persistence,
+      cachePruner: SecureProfileCachePruner(store),
+      apiFactory: (_) => api,
+    );
+
+    await controller.initialize();
+
+    expect(store.values['cache.profile:profile-1:today'], 'keep');
+    expect(store.values.containsKey('cache.profile:profile-2:today'), isTrue);
+    expect(store.values.containsKey('outbox/device-1:1'), isTrue);
+    expect(store.values.containsKey('reminder-outbox/device-1:2'), isTrue);
+    expect(store.values.containsKey('reminder/occurrence-2'), isTrue);
+    expect(store.values.containsKey('native-reminder-action/action-2'), isTrue);
+    expect(store.values.containsKey('delivered-reminder/request-2'), isTrue);
+    expect(controller.session?.profileScope.profileIds, <String>['profile-1', 'profile-2', 'profile-3']);
+  });
+
   test('scope-pruning failure signs out instead of restoring broader access', () async {
     final FakeSecureStore store = FakeSecureStore();
     final AuthSessionPersistence persistence = SecureAuthSessionPersistence(store);

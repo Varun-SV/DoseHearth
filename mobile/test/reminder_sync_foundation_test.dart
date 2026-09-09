@@ -301,7 +301,7 @@ void main() {
     );
     final _PushGateway gateway = _PushGateway();
     final MobileDataController controller = MobileDataController(
-      session: sessionFor(mode: ProfileScopeMode.household),
+      session: sessionFor(role: 'manager', mode: ProfileScopeMode.household),
       authorizationGeneration: 1,
       cache: MobileSnapshotCache(store),
       apiFactory: (_) => api,

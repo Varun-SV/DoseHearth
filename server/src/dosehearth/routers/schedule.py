@@ -49,6 +49,7 @@ PREVIEW_REGIMEN_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 def _to_response(item: ScheduledDose) -> ScheduledDoseResponse:
     return ScheduledDoseResponse(
+        allowed_actions=item.regimen.allowed_actions,
         occurrence_id=item.occurrence.occurrence_id,
         rule_id=item.occurrence.rule_id,
         dose_variant_id=item.dose_variant.variant_id,

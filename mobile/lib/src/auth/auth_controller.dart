@@ -295,8 +295,9 @@ class AuthController extends ChangeNotifier {
     final bool authorizationChanged =
         current.role != next.role ||
         current.passwordResetRequired != next.passwordResetRequired ||
-        current.profileScope.mode != next.profileScope.mode ||
-        !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
+        (!next.profileScope.householdWide &&
+            (current.profileScope.householdWide ||
+                !next.profileScope.profileIdSet.containsAll(current.profileScope.profileIdSet)));
 
     if (!authorizationChanged) {
       try {

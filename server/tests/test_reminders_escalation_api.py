@@ -881,3 +881,46 @@ def test_caregiver_cannot_read_or_acknowledge_manager_attention_inbox(
         f"/api/v1/reminders/inbox/{alert['id']}/acknowledge",
         headers=caregiver,
     ).status_code == 403
+
+
+def test_escalation_rechecks_dose_state_after_building_the_projection(
+    client: TestClient, household: dict, monkeypatch,
+) -> None:
+    from dosehearth import services
+    from dosehearth.models import CaregiverAlert
+
+    _regimen(client, household)
+    project = services.build_schedule
+
+    def resolve_after_projection(session, household_id, *args, **kwargs):
+        items = project(session, household_id, *args, **kwargs)
+        assert items
+        item = items[0]
+        services.record_dose(
+            session, household_id=household_id, actor_account_id=None,
+            regimen=item.regimen, occurrence_id=item.occurrence.occurrence_id,
+            occurrence_kind="scheduled", rule_id=item.occurrence.rule_id,
+            dose_variant_id=None, scheduled_at=item.occurrence.scheduled_at,
+            expected_revision=0, action="taken", occurred_at=datetime.now(UTC),
+            device_id=uuid4(), device_sequence=1,
+        )
+        return items
+
+    monkeypatch.setattr(services, "build_schedule", resolve_after_projection)
+    with db.session_scope() as session:
+        from dosehearth.models import Household
+        household_id = session.scalar(select(Household.id))
+        result = services.advance_reminders(session, household_id)
+        assert result.alerts_created == 0
+        assert result.deliveries_queued == 0
+        assert session.scalar(select(CaregiverAlert.id)) is None
+
+
+def test_webhook_url_must_fit_the_delivery_recipient_column(
+    client: TestClient, household: dict,
+) -> None:
+    response = client.post(
+        "/api/v1/reminders/settings", headers=household["headers"],
+        json={"webhook_url": "https://example.com/" + "a" * 512},
+    )
+    assert response.status_code == 422, response.text

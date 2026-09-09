@@ -32,6 +32,7 @@ import { ChangePasswordForm, Household } from "./Household";
 import { Inventory } from "./Inventory";
 import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
+import { DoseActions } from "./DoseActions";
 
 type Boot =
   | "checking"
@@ -653,51 +654,7 @@ export function App() {
                             : ""}
                         </small>
                       </div>
-                      {isResolved(dose.status) ? (
-                        <span className="row-actions">
-                          <span className="row-state">{doseStatusLabel(dose.status)}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void logDose(dose, dose.status === "taken" ? "skipped" : "taken")
-                            }
-                          >
-                            Correct to {dose.status === "taken" ? "skipped" : "taken"}
-                          </button>
-                        </span>
-                      ) : (
-                        <span className="row-actions">
-                          <button
-                            className="primary-button small"
-                            type="button"
-                            onClick={() => void logDose(dose, "taken")}
-                          >
-                            Taken
-                          </button>
-                          <button type="button" onClick={() => void logDose(dose, "skipped")}>
-                            Skip
-                          </button>
-                          <select
-                            aria-label={`Other outcome for ${dose.medication_wording}`}
-                            defaultValue=""
-                            onChange={(event) => {
-                              const action = event.target.value as
-                                | "refused"
-                                | "held"
-                                | "vomited"
-                                | "other";
-                              if (action) void logDose(dose, action);
-                              event.target.value = "";
-                            }}
-                          >
-                            <option value="">Other…</option>
-                            <option value="refused">Refused</option>
-                            <option value="held">Held</option>
-                            <option value="vomited">Vomited</option>
-                            <option value="other">Other recorded outcome</option>
-                          </select>
-                        </span>
-                      )}
+                      <DoseActions dose={dose} onResolve={(action) => void logDose(dose, action)} />
                     </div>
                   ))}
                 </div>

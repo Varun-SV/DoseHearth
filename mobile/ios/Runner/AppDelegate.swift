@@ -584,6 +584,7 @@ private struct NativeReminderAction {
     // An explicit snooze always earns one follow-up alert. Beyond that, keep
     // the total automatic re-alert count within the regimen policy.
     let snoozeRequestCount = max(1, remainingReAlerts)
+    let generation = UUID().uuidString
     cancelPendingRequests(id) {
       for offset in 0..<snoozeRequestCount {
         let content = UNMutableNotificationContent()
@@ -597,7 +598,7 @@ private struct NativeReminderAction {
         ]
         UNUserNotificationCenter.current().add(
           UNNotificationRequest(
-            identifier: "dosehearth.\(id).snooze.\(offset)",
+            identifier: "dosehearth.\(id).snooze.\(generation).\(offset)",
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(
               timeInterval: max(1, duration + Double(offset) * snoozeInterval),
