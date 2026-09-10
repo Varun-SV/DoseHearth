@@ -310,7 +310,7 @@ def generate_calendar_occurrences(
     final_date = end_utc.astimezone(zone).date() + timedelta(days=1)
     occurrences: list[Occurrence] = []
 
-    for candidate in iter_dates(first_date, final_date):
+    for candidate in _calendar_candidate_dates(rule, first_date, final_date):
         if not rule.includes(candidate):
             continue
         for local_time in sorted(rule.local_times):
@@ -369,7 +369,7 @@ def generate_relative_occurrences(
     final_date = end_utc.astimezone(zone).date() + timedelta(days=2)
     occurrences: list[Occurrence] = []
 
-    for anchor_date in iter_dates(first_date, final_date):
+    for anchor_date in _calendar_candidate_dates(rule, first_date, final_date):
         if not rule.includes(anchor_date):
             continue
         anchor_time = anchor.time_on(anchor_date)
@@ -420,6 +420,28 @@ def generate_relative_occurrences(
                 )
             )
     return sorted(occurrences, key=lambda occurrence: occurrence.scheduled_at)
+
+
+def _calendar_candidate_dates(
+    rule: CalendarLocalRule | RelativeLocalRule,
+    first_date: date,
+    final_date: date,
+) -> Iterable[date]:
+    """Avoid walking every intervening day for an explicit finite date list.
+
+    A valid specific-date regimen can intentionally contain an occurrence
+    years after its first one. Iterating the whole calendar span makes exact
+    finite-schedule forecasting needlessly proportional to the gap rather
+    than to the number of dates the household actually entered.
+    """
+
+    if rule.recurrence.kind is CalendarRecurrenceKind.SPECIFIC_DATES:
+        return sorted(
+            candidate
+            for candidate in rule.recurrence.specific_dates | rule.included_dates
+            if first_date <= candidate <= final_date
+        )
+    return iter_dates(first_date, final_date)
 
 
 def generate_interval_occurrences(
