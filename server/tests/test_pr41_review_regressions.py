@@ -1186,6 +1186,68 @@ def test_forecast_does_not_extrapolate_past_a_specific_date_that_lands_on_the_ho
     assert body["projected_runout_at"] is None
 
 
+def test_forecast_accounts_for_a_finite_specific_date_beyond_the_normal_horizon(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A second explicit date after day 90 is still a real finite event, not
+    evidence that the schedule repeats forever. Include that event exactly
+    and stop; do not turn the one in-horizon dose into an indefinite rate."""
+
+    now = datetime.now(UTC)
+    variant_id = str(uuid4())
+    specific_dates = [
+        (now + timedelta(days=1)).date().isoformat(),
+        (now + timedelta(days=120)).date().isoformat(),
+    ]
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": variant_id,
+                        "label": "Finite dose",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "calendar",
+                        "dose_variant_id": variant_id,
+                        "local_times": ["23:59"],
+                        "recurrence": {
+                            "kind": "specific_dates",
+                            "specific_dates": specific_dates,
+                        },
+                    }
+                ],
+            },
+            "home_timezone": "UTC",
+            "start_at": now.isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+
+    assert forecast.status_code == 200, forecast.text
+    body = forecast.json()
+    assert body["forecastability"] == "deterministic_schedule"
+    assert body["days_remaining"] is None
+    assert body["projected_runout_at"] is None
+
+
 def test_forecast_extrapolates_a_regimen_recurring_beyond_a_short_probe(
     client: TestClient,
     household: dict[str, Any],

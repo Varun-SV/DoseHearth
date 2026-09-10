@@ -72,9 +72,10 @@ def _projection(
     profile: Profile,
     categories: set[str],
 ) -> dict[str, Any]:
+    generated_at = datetime.now(UTC)
     result: dict[str, Any] = {
         "schema": "dosehearth-emergency-card-v1",
-        "generated_at": datetime.now(UTC).isoformat(),
+        "generated_at": generated_at.isoformat(),
         "administrative_only": True,
         "disclaimer": (
             "This is a household-entered administrative summary. It may be incomplete and "
@@ -85,15 +86,17 @@ def _projection(
             "profile_type": profile.profile_type,
         },
     }
-    regimens = list(
-        session.scalars(
+    regimens = [
+        item
+        for item in session.scalars(
             select(Regimen).where(
                 Regimen.household_id == household_id,
                 Regimen.profile_id == profile.id,
                 Regimen.status == "active",
             )
         )
-    )
+        if item.is_active_at(generated_at)
+    ]
     medication_ids = {item.medication_id for item in regimens}
     medications = {
         item.id: item
@@ -377,7 +380,7 @@ def print_public_share(token: str, session: Session = Depends(get_db)) -> Respon
     profile = projection.get("profile", {})
     medications = projection.get("medications", [])
     regimens = projection.get("regimens", [])
-    rows = "".join(
+    medication_rows = "".join(
         f"<li><strong>{html.escape(str(item.get('exact_wording', '')))}</strong></li>"
         for item in medications
         if isinstance(item, dict)
@@ -391,6 +394,53 @@ def print_public_share(token: str, session: Session = Depends(get_db)) -> Respon
         for item in regimens
         if isinstance(item, dict)
     )
+    dose_rows = "".join(
+        "<li>"
+        + html.escape(str(item.get("action", "Recorded"))).capitalize()
+        + " — "
+        + html.escape(str(item.get("occurred_at", "")))
+        + "</li>"
+        for item in projection.get("recorded_dose_history", [])
+        if isinstance(item, dict)
+    )
+    inventory_rows = "".join(
+        "<li><strong>"
+        + html.escape(str(item.get("medication_wording", "")))
+        + "</strong> — "
+        + html.escape(str(item.get("quantity", "")))
+        + " "
+        + html.escape(str(item.get("unit", "")))
+        + (
+            " (expires " + html.escape(str(item["expires_on"])) + ")"
+            if item.get("expires_on")
+            else ""
+        )
+        + "</li>"
+        for item in projection.get("inventory", [])
+        if isinstance(item, dict)
+    )
+    document_rows = "".join(
+        "<li><strong>"
+        + html.escape(str(item.get("original_filename", "")))
+        + "</strong> — "
+        + html.escape(str(item.get("document_type", ""))).replace("_", " ")
+        + " · "
+        + html.escape(str(item.get("review_status", "")))
+        + "</li>"
+        for item in projection.get("document_index", [])
+        if isinstance(item, dict)
+    )
+    sections: list[str] = []
+    if "medications" in projection:
+        sections.append(f"<h2>Medications</h2><ul>{medication_rows}</ul>")
+    if "regimens" in projection:
+        sections.append(f"<h2>Current instructions</h2><ul>{regimen_rows}</ul>")
+    if "recorded_dose_history" in projection:
+        sections.append(f"<h2>Recorded dose history</h2><ul>{dose_rows}</ul>")
+    if "inventory" in projection:
+        sections.append(f"<h2>Inventory</h2><ul>{inventory_rows}</ul>")
+    if "document_index" in projection:
+        sections.append(f"<h2>Document index</h2><ul>{document_rows}</ul>")
     page = f"""<!doctype html><html><head><meta charset="utf-8">
 <title>Medication summary</title>
 <style>
@@ -399,7 +449,7 @@ small{{color:#555}}
 </style>
 </head><body><h1>{html.escape(str(profile.get("display_name", "Medication summary")))}</h1>
 <p><small>{html.escape(str(projection.get("disclaimer", "")))}</small></p>
-<h2>Medications</h2><ul>{rows}</ul><h2>Current instructions</h2><ul>{regimen_rows}</ul>
+{''.join(sections)}
 <p><small>Use your browser's print command to print or save this summary.</small></p>
 </body></html>"""
     return Response(

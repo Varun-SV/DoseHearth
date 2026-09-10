@@ -1266,9 +1266,16 @@ class MobileDataController extends ChangeNotifier {
             occurrenceId: item.occurrenceId,
             scheduledAt: nextAlertAt,
             title: '${item.profileName} · ${item.medicationWording}',
-            allowedDoseActions: const <DoseResolution>{
-              DoseResolution.taken,
-            },
+            // Native hosts currently expose only the one-tap "Taken"
+            // action. Keep it off the notification when this regimen does
+            // not allow that outcome; otherwise the operating system would
+            // offer a write that the controller and server must reject.
+            allowedDoseActions:
+                allowedDoseActionsFor(item.regimenId).contains(
+                  DoseResolution.taken,
+                )
+                ? const <DoseResolution>{DoseResolution.taken}
+                : const <DoseResolution>{},
             snoozeAllowed: true,
             gracePeriod: Duration(
               minutes: item.reminderPolicy.dueGraceMinutes,

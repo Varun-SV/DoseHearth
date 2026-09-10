@@ -191,11 +191,24 @@ def test_fhir_export_reports_the_prescribed_dose_not_inventory_consumption(
     assert dose["unit"] == "tablet"
 
 
-def _r4_import_bundle(medication_wording: str) -> dict:
+def _r4_import_bundle(
+    medication_wording: str,
+    *,
+    subject_id: str = "patient-source",
+    subject_name: str = "Amma",
+) -> dict:
     return {
         "resourceType": "Bundle",
         "type": "collection",
         "entry": [
+            {
+                "fullUrl": f"urn:uuid:{subject_id}",
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": subject_id,
+                    "name": [{"text": subject_name}],
+                },
+            },
             {
                 "fullUrl": "urn:uuid:medication-source",
                 "resource": {
@@ -210,6 +223,7 @@ def _r4_import_bundle(medication_wording: str) -> dict:
                     "id": "request-source",
                     "status": "active",
                     "intent": "order",
+                    "subject": {"reference": f"urn:uuid:{subject_id}"},
                     "medicationReference": {"reference": "urn:uuid:medication-source"},
                     "dosageInstruction": [
                         {
@@ -222,6 +236,52 @@ def _r4_import_bundle(medication_wording: str) -> dict:
                 }
             },
         ],
+    }
+
+
+def test_fhir_review_rejects_a_subject_that_resolves_to_another_profile(
+    client: TestClient,
+    household: dict,
+) -> None:
+    other = client.post(
+        "/api/v1/profiles",
+        headers=household["headers"],
+        json={"display_name": "Appa", "profile_type": "adult", "timezone": "UTC"},
+    )
+    assert other.status_code == 201, other.text
+    imported = client.post(
+        f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/imports",
+        headers=household["headers"],
+        json=_r4_import_bundle(
+            household["medication"]["exact_wording"],
+            subject_id=other.json()["id"],
+            subject_name=other.json()["display_name"],
+        ),
+    )
+    assert imported.status_code == 201, imported.text
+
+    reviewed = client.post(
+        f"/api/v1/interoperability/fhir/imports/{imported.json()['id']}/review",
+        headers=household["headers"],
+        json={
+            "request_index": 0,
+            "subject_profile_id": household["profile"]["id"],
+            "subject_confirmed": True,
+            "medication_exact_wording": household["medication"]["exact_wording"],
+            "instructions_as_written": "Take one tablet at 08:00",
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+        },
+    )
+
+    assert reviewed.status_code == 409, reviewed.text
+    assert "different DoseHearth profile" in reviewed.json()["detail"]
+    assert imported.json()["proposed_fields"]["requests"][0]["source_subject"] == {
+        "reference": f"urn:uuid:{other.json()['id']}",
+        "display": other.json()["display_name"],
+        "identifier": None,
+        "resource_type": "Patient",
+        "resource_id": other.json()["id"],
     }
 
 
@@ -253,6 +313,8 @@ def test_fhir_import_is_encrypted_review_only_and_cannot_change_the_reviewed_dos
         headers=household["headers"],
         json={
             "request_index": 0,
+            "subject_profile_id": household["profile"]["id"],
+            "subject_confirmed": True,
             "medication_exact_wording": household["medication"]["exact_wording"],
             "instructions_as_written": "Take one tablet at 08:00",
             "dose_quantity": "1",
@@ -322,6 +384,8 @@ def test_deleting_an_activated_fhir_import_does_not_relabel_it_rejected(
         headers=household["headers"],
         json={
             "request_index": 0,
+            "subject_profile_id": household["profile"]["id"],
+            "subject_confirmed": True,
             "medication_exact_wording": household["medication"]["exact_wording"],
             "instructions_as_written": "Take one tablet at 08:00",
             "dose_quantity": "1",
@@ -386,6 +450,8 @@ def test_fhir_activation_rejects_an_extra_unreviewed_dose_variant(
         headers=household["headers"],
         json={
             "request_index": 0,
+            "subject_profile_id": household["profile"]["id"],
+            "subject_confirmed": True,
             "medication_exact_wording": household["medication"]["exact_wording"],
             "instructions_as_written": "Take one tablet at 08:00",
             "dose_quantity": "1",

@@ -112,6 +112,12 @@ def test_verified_backup_restores_database_documents_and_master_key_atomically(
     with sqlite3.connect(target_database) as old:
         old.execute("CREATE TABLE previous_installation (value TEXT)")
         old.execute("INSERT INTO previous_installation VALUES ('recover me')")
+    old_sidecars = {
+        suffix: Path(f"{target_database}{suffix}")
+        for suffix in ("-wal", "-shm", "-journal")
+    }
+    for suffix, path in old_sidecars.items():
+        path.write_bytes(f"old {suffix}".encode())
     target_documents = tmp_path / "restored" / "documents"
     target_documents.mkdir()
     (target_documents / "stale.dhdoc").write_bytes(b"stale")
@@ -126,6 +132,13 @@ def test_verified_backup_restores_database_documents_and_master_key_atomically(
         target_master_key=target_key,
     )
     assert recovery.is_file()
+    for suffix, old_sidecar in old_sidecars.items():
+        recovery_sidecar = Path(f"{recovery}{suffix}")
+        assert not old_sidecar.exists()
+        assert recovery_sidecar.read_bytes() == f"old {suffix}".encode()
+        # The sentinels model stale files rather than valid SQLite sidecars;
+        # remove them before opening the preserved main database below.
+        recovery_sidecar.unlink()
     with sqlite3.connect(recovery) as previous:
         assert previous.execute("SELECT value FROM previous_installation").fetchone() == (
             "recover me",

@@ -919,12 +919,31 @@ def restore_sqlite_backup(
         recovery_key = target_master_key.with_name(
             f"{target_master_key.name}.before-restore-{suffix}"
         )
+        # A SQLite database in WAL mode is a three-file unit while it is
+        # open. Even during an operator-declared offline restore, sidecars
+        # can remain after a crash or unclean stop. Leaving an old -wal next
+        # to the restored main file can replay pages from the installation
+        # being replaced; keep every legacy sidecar with the recovery copy
+        # before the new database becomes visible. The rollback journal is
+        # included for the same reason when journal_mode was changed.
+        sidecar_recoveries = [
+            (
+                Path(f"{target_database}{sidecar_suffix}"),
+                Path(f"{recovery}{sidecar_suffix}"),
+            )
+            for sidecar_suffix in ("-wal", "-shm", "-journal")
+        ]
+        moved_sidecars: list[tuple[Path, Path]] = []
         moved_database = moved_documents = moved_key = False
         installed_database = installed_documents = installed_key = False
         try:
             if target_database.exists():
                 os.replace(target_database, recovery)
                 moved_database = True
+            for live_sidecar, recovery_sidecar in sidecar_recoveries:
+                if live_sidecar.exists():
+                    os.replace(live_sidecar, recovery_sidecar)
+                    moved_sidecars.append((live_sidecar, recovery_sidecar))
             if target_documents.exists():
                 os.replace(target_documents, recovery_documents)
                 moved_documents = True
@@ -944,6 +963,11 @@ def restore_sqlite_backup(
                 target_database.unlink()
             if moved_database and recovery.exists():
                 os.replace(recovery, target_database)
+            for live_sidecar, recovery_sidecar in reversed(moved_sidecars):
+                if live_sidecar.exists():
+                    live_sidecar.unlink()
+                if recovery_sidecar.exists():
+                    os.replace(recovery_sidecar, live_sidecar)
             if installed_key and target_master_key.exists():
                 target_master_key.unlink()
             if moved_key and recovery_key.exists():

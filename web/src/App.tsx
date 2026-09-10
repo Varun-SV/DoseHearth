@@ -23,6 +23,8 @@ import {
   formatDaysRemaining,
   formatTime,
   hasGrantedAction,
+  hasGrantedCapability,
+  hasGrantedCapabilityForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -420,9 +422,23 @@ export function App() {
   // (see ProfileAccessAdmin); the server already authorizes each request by
   // capability, so the Records workspace must not stay behind the coarser
   // manager-only gate below it once granted.
-  const canViewDocuments = canManage || hasGrantedAction(profileScope, "view_documents");
-  const canUploadDocuments = canManage || hasGrantedAction(profileScope, "upload_documents");
-  const canViewRecordExports = canManage || hasGrantedAction(profileScope, "view_records");
+  const canViewDocuments =
+    canManage || hasGrantedCapability(profileScope, "view_documents", "documents");
+  const documentUploadProfileIds = canManage
+    ? data.profiles.map((profile) => profile.id)
+    : data.profiles
+        .filter((profile) =>
+          hasGrantedCapabilityForProfile(
+            profileScope,
+            profile.id,
+            "upload_documents",
+            "documents",
+          ),
+        )
+        .map((profile) => profile.id);
+  const canUploadDocuments = documentUploadProfileIds.length > 0;
+  const canViewRecordExports =
+    canManage || hasGrantedCapability(profileScope, "view_records", "records");
   const canAccessRecords = canViewDocuments || canUploadDocuments || canViewRecordExports;
   // A caregiver or guest can be granted view_schedule without log_dose, and
   // the server rejects a dose mutation for a profile that grant doesn't
@@ -561,7 +577,7 @@ export function App() {
             anchors={data.anchors}
             canManage={canManage}
             canViewDocuments={canViewDocuments}
-            canUploadDocuments={canUploadDocuments}
+            documentUploadProfileIds={documentUploadProfileIds}
             canViewRecordExports={canViewRecordExports}
             onChanged={() => load(role)}
           />

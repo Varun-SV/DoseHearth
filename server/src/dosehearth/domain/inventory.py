@@ -197,7 +197,10 @@ def forecast_runout(
     finished within that horizon (specific dates, a taper, an
     ``active_until``) must not have its silence mistaken for "more to come":
     pass False so the forecast stops instead of inventing a later runout
-    for stock nothing will ever consume.
+    for stock nothing will ever consume. Explicit finite events may extend
+    beyond ``scheduled_horizon_end``; when an unbounded schedule also exists,
+    its post-horizon flat rate is applied between those events instead of
+    replacing or double-counting them.
     """
 
     if as_of.tzinfo is None or as_of.utcoffset() is None:
@@ -250,32 +253,62 @@ def forecast_runout(
             )
             runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
     else:
-        # Consume exactly as the real, possibly nonuniform, schedule would:
-        # walk the known dose events in order, taking each one from usable
-        # stock in FEFO order the instant it is due.
+        # Consume exactly as the real, possibly nonuniform, schedule would.
+        # Events at or beyond the ordinary projection horizon are finite,
+        # explicitly known schedule entries; an unbounded schedule's flat
+        # tail is interleaved between them below.
         remaining = {
             lot.lot_id: conversions.convert(lot.quantity, lot.unit, unit) for lot in lots
         }
         ordered_lots = sorted(lots, key=_fefo_key)
         exhausted_at: datetime | None = None
-        for occurred_at, quantity in events:
-            day = occurred_at.astimezone(as_of.tzinfo).date()
-            usable = [
-                lot
-                for lot in ordered_lots
-                if lot.is_usable_on(day) and remaining[lot.lot_id] > 0
+        if scheduled_horizon_end is None:
+            horizon_events = events
+            finite_future_events: list[tuple[datetime, Decimal]] = []
+        else:
+            horizon_events = [
+                item for item in events if item[0] < scheduled_horizon_end
             ]
-            available = sum((remaining[lot.lot_id] for lot in usable), start=Decimal(0))
-            if available < quantity:
+            finite_future_events = [
+                item for item in events if item[0] >= scheduled_horizon_end
+            ]
+        for occurred_at, quantity in horizon_events:
+            if not _consume_scheduled_quantity(
+                ordered_lots,
+                remaining,
+                quantity,
+                occurred_at,
+                zone=as_of.tzinfo,
+            ):
                 exhausted_at = occurred_at
                 break
-            need = quantity
-            for lot in usable:
-                if need <= 0:
+
+        tail_cursor = scheduled_horizon_end or (
+            horizon_events[-1][0] if horizon_events else as_of
+        )
+        if exhausted_at is None:
+            for occurred_at, quantity in finite_future_events:
+                if schedule_continues_beyond_events and tail_rate > 0:
+                    exhausted_at = _consume_flat_rate_until(
+                        ordered_lots,
+                        remaining,
+                        tail_rate,
+                        tail_cursor,
+                        occurred_at,
+                        zone=as_of.tzinfo,
+                    )
+                    if exhausted_at is not None:
+                        break
+                if not _consume_scheduled_quantity(
+                    ordered_lots,
+                    remaining,
+                    quantity,
+                    occurred_at,
+                    zone=as_of.tzinfo,
+                ):
+                    exhausted_at = occurred_at
                     break
-                take = min(need, remaining[lot.lot_id])
-                remaining[lot.lot_id] -= take
-                need -= take
+                tail_cursor = occurred_at
 
         if exhausted_at is not None:
             days_remaining = _timedelta_days(
@@ -293,7 +326,7 @@ def forecast_runout(
             # The known events were cut off by their own projection horizon,
             # not because the schedule ended; extend the forecast at the
             # flat rate from where they leave off.
-            tail_start = scheduled_horizon_end or events[-1][0]
+            tail_start = tail_cursor
             tail_lots = [
                 replace(lot, quantity=conversions.convert(remaining[lot.lot_id], unit, lot.unit))
                 for lot in ordered_lots
@@ -315,6 +348,83 @@ def forecast_runout(
         expired_lot_ids=expired,
         expiring_lot_ids=expiring,
     )
+
+
+def _consume_scheduled_quantity(
+    ordered_lots: list[StockLot],
+    remaining: dict[UUID, Decimal],
+    quantity: Decimal,
+    occurred_at: datetime,
+    *,
+    zone: TzInfo,
+) -> bool:
+    day = occurred_at.astimezone(zone).date()
+    usable = [
+        lot
+        for lot in ordered_lots
+        if lot.is_usable_on(day) and remaining[lot.lot_id] > 0
+    ]
+    available = sum((remaining[lot.lot_id] for lot in usable), start=Decimal(0))
+    if available < quantity:
+        return False
+    need = quantity
+    for lot in usable:
+        if need <= 0:
+            break
+        take = min(need, remaining[lot.lot_id])
+        remaining[lot.lot_id] -= take
+        need -= take
+    return True
+
+
+def _consume_flat_rate_until(
+    ordered_lots: list[StockLot],
+    remaining: dict[UUID, Decimal],
+    rate: Decimal,
+    start: datetime,
+    end: datetime,
+    *,
+    zone: TzInfo,
+) -> datetime | None:
+    """Apply an unbounded schedule's flat tail until one finite event.
+
+    Returns the instant stock becomes unavailable, or ``None`` when the
+    interval is fully covered. Quantities stay in the forecast's canonical
+    unit, and expired remnants are discarded at household-local midnight.
+    """
+
+    cursor = start.astimezone(UTC)
+    boundary = end.astimezone(UTC)
+    while cursor < boundary:
+        current_date = cursor.astimezone(zone).date()
+        lot = next(
+            (
+                candidate
+                for candidate in ordered_lots
+                if candidate.is_usable_on(current_date)
+                and remaining[candidate.lot_id] > 0
+            ),
+            None,
+        )
+        if lot is None:
+            return cursor
+        available = remaining[lot.lot_id]
+        depletion = cursor + timedelta(days=float(available / rate))
+        expiry = (
+            datetime.combine(lot.expires_on + timedelta(days=1), time.min, tzinfo=zone)
+            .astimezone(UTC)
+            if lot.expires_on is not None
+            else None
+        )
+        stop = min(boundary, depletion, expiry or boundary)
+        consumed = rate * _timedelta_days(stop - cursor)
+        remaining[lot.lot_id] = max(Decimal(0), available - consumed)
+        cursor = stop
+        if cursor >= boundary:
+            return None
+        if expiry is not None and cursor >= expiry:
+            remaining[lot.lot_id] = Decimal(0)
+    return None
 
 
 def _flat_rate_elapsed_days(

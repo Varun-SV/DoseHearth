@@ -21,6 +21,7 @@ from dosehearth.models import (
     InteropImport,
     Medication,
     OccurrenceState,
+    Profile,
     Regimen,
 )
 from dosehearth.routers.regimens import create_regimen_record
@@ -49,6 +50,8 @@ class FhirImportResponse(BaseModel):
 
 class FhirImportReview(BaseModel):
     request_index: int = Field(ge=0, le=MAX_BUNDLE_ENTRIES - 1)
+    subject_profile_id: UUID
+    subject_confirmed: Literal[True]
     medication_exact_wording: str = Field(min_length=1, max_length=500)
     instructions_as_written: str | None = Field(default=None, max_length=10_000)
     dose_quantity: Decimal | None = Field(default=None, gt=0)
@@ -109,6 +112,94 @@ def _resource_index(entries: list[Any]) -> dict[str, dict[str, Any]]:
         if isinstance(full_url, str):
             result[full_url] = resource
     return result
+
+
+def _patient_display(resource: dict[str, Any]) -> str | None:
+    names = resource.get("name")
+    if not isinstance(names, list):
+        return None
+    for name in names:
+        if not isinstance(name, dict):
+            continue
+        text = name.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        given = name.get("given")
+        family = name.get("family")
+        parts = (
+            [item.strip() for item in given if isinstance(item, str) and item.strip()]
+            if isinstance(given, list)
+            else []
+        )
+        if isinstance(family, str) and family.strip():
+            parts.append(family.strip())
+        if parts:
+            return " ".join(parts)
+    return None
+
+
+def _subject_details(
+    resource: dict[str, Any], resources: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    subject = resource.get("subject")
+    if not isinstance(subject, dict):
+        return None
+    reference = subject.get("reference")
+    display = subject.get("display")
+    identifier = subject.get("identifier")
+    target = resources.get(reference) if isinstance(reference, str) else None
+    result: dict[str, Any] = {
+        "reference": (
+            reference.strip() if isinstance(reference, str) and reference.strip() else None
+        ),
+        "display": display.strip() if isinstance(display, str) and display.strip() else None,
+        "identifier": (
+            {
+                "system": identifier.get("system"),
+                "value": identifier.get("value"),
+            }
+            if isinstance(identifier, dict)
+            and isinstance(identifier.get("value"), str)
+            and identifier["value"].strip()
+            else None
+        ),
+    }
+    if isinstance(target, dict):
+        result["resource_type"] = target.get("resourceType")
+        result["resource_id"] = target.get("id")
+        result["display"] = result["display"] or _patient_display(target)
+    if not any((result["reference"], result["display"], result["identifier"])):
+        return None
+    return result
+
+
+def _local_subject_profile_id(
+    session: Session, household_id: UUID, source_subject: dict[str, Any]
+) -> UUID | None:
+    candidates: list[str] = []
+    reference = source_subject.get("reference")
+    if isinstance(reference, str):
+        normalized = reference.removeprefix("urn:uuid:").removeprefix("Patient/")
+        if "/Patient/" in normalized:
+            normalized = normalized.rsplit("/", 1)[-1]
+        candidates.append(normalized)
+    resource_id = source_subject.get("resource_id")
+    if isinstance(resource_id, str):
+        candidates.append(resource_id)
+    for candidate in candidates:
+        try:
+            profile_id = UUID(candidate)
+        except (TypeError, ValueError):
+            continue
+        profile = session.scalar(
+            select(Profile).where(
+                Profile.id == profile_id,
+                Profile.household_id == household_id,
+            )
+        )
+        if profile is not None:
+            return profile.id
+    return None
 
 
 def _medication_text(
@@ -191,6 +282,7 @@ def _extract_candidates(bundle: dict[str, Any], version: FHIRVersion) -> dict[st
                 "dose_quantity": str(quantity) if quantity is not None else None,
                 "dose_unit": unit,
                 "status": resource.get("status"),
+                "source_subject": _subject_details(resource, resources),
             }
         )
     if not candidates:
@@ -498,11 +590,34 @@ def review_fhir_import(
     if not isinstance(requests, list) or payload.request_index >= len(requests):
         raise HTTPException(status_code=422, detail="request_index is outside this import")
     selected = requests[payload.request_index]
+    if not isinstance(selected, dict):
+        raise HTTPException(status_code=422, detail="selected FHIR request is invalid")
+    source_subject = selected.get("source_subject")
+    if not isinstance(source_subject, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="selected FHIR request has no verifiable subject",
+        )
+    if payload.subject_profile_id != item.profile_id:
+        raise HTTPException(
+            status_code=422,
+            detail="reviewed subject profile does not match the FHIR import target",
+        )
+    local_subject_profile_id = _local_subject_profile_id(
+        session, principal.household_id, source_subject
+    )
+    if local_subject_profile_id is not None and local_subject_profile_id != item.profile_id:
+        raise HTTPException(
+            status_code=409,
+            detail="FHIR subject resolves to a different DoseHearth profile",
+        )
     item.proposed_fields = {
         **item.proposed_fields,
         "reviewed": {
             "request_index": payload.request_index,
             "source": selected,
+            "subject_profile_id": str(payload.subject_profile_id),
+            "subject_confirmed": payload.subject_confirmed,
             "medication_exact_wording": payload.medication_exact_wording,
             "instructions_as_written": payload.instructions_as_written,
             "dose_quantity": (
@@ -522,7 +637,10 @@ def review_fhir_import(
         "fhir.import_reviewed",
         "interop_import",
         item.id,
-        {"request_index": payload.request_index},
+        {
+            "request_index": payload.request_index,
+            "subject_profile_id": str(payload.subject_profile_id),
+        },
     )
     return _import_response(item)
 
@@ -552,6 +670,11 @@ def activate_fhir_import(
     reviewed = item.proposed_fields.get("reviewed")
     if not isinstance(reviewed, dict):
         raise HTTPException(status_code=409, detail="FHIR review projection is missing")
+    if (
+        reviewed.get("subject_profile_id") != str(item.profile_id)
+        or reviewed.get("subject_confirmed") is not True
+    ):
+        raise HTTPException(status_code=409, detail="FHIR subject review is missing")
     medication = session.scalar(
         select(Medication).where(
             Medication.id == payload.regimen.medication_id,

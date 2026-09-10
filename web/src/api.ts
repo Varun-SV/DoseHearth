@@ -1309,6 +1309,8 @@ export const api = {
 
   reviewFhirImport: (importId: string, payload: {
     request_index: number;
+    subject_profile_id: string;
+    subject_confirmed: true;
     medication_exact_wording: string;
     instructions_as_written?: string | null;
     dose_quantity?: string | null;

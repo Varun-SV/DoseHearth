@@ -51,7 +51,7 @@ export function Records({
   anchors,
   canManage,
   canViewDocuments,
-  canUploadDocuments,
+  documentUploadProfileIds,
   canViewRecordExports,
   onChanged,
 }: {
@@ -60,7 +60,7 @@ export function Records({
   anchors: RoutineAnchor[];
   canManage: boolean;
   canViewDocuments: boolean;
-  canUploadDocuments: boolean;
+  documentUploadProfileIds: string[];
   canViewRecordExports: boolean;
   onChanged: () => Promise<void>;
 }) {
@@ -86,7 +86,7 @@ export function Records({
           anchors={anchors}
           canManage={canManage}
           canView={canViewDocuments}
-          canUpload={canUploadDocuments}
+          documentUploadProfileIds={documentUploadProfileIds}
           onChanged={onChanged}
         />
       ) : tab === "sharing" && canManage ? (
@@ -111,7 +111,7 @@ function DocumentsPanel({
   anchors,
   canManage,
   canView,
-  canUpload,
+  documentUploadProfileIds,
   onChanged,
 }: {
   profiles: Profile[];
@@ -119,7 +119,7 @@ function DocumentsPanel({
   anchors: RoutineAnchor[];
   canManage: boolean;
   canView: boolean;
-  canUpload: boolean;
+  documentUploadProfileIds: string[];
   onChanged: () => Promise<void>;
 }) {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
@@ -131,6 +131,10 @@ function DocumentsPanel({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [activation, setActivation] = useState<PrescriptionVersion | null>(null);
+  const uploadProfiles = profiles.filter((profile) =>
+    documentUploadProfileIds.includes(profile.id),
+  );
+  const canUpload = uploadProfiles.length > 0;
 
   const load = useCallback(async () => {
     if (!canLoadDocumentCollections(canView, canManage)) {
@@ -260,7 +264,7 @@ function DocumentsPanel({
           <div className="panel-heading"><div><p className="eyebrow">Immutable source</p><h2>Upload a document</h2><p className="section-copy">PDF, image, HEIC, or UTF-8 text is encrypted before it reaches disk. The source digest is bound to every review version.</p></div></div>
           <form className="dialog-form records-upload" onSubmit={(event) => void upload(event)}>
             <div className="field-row two-column">
-              <label>Profile<select name="profile_id" required>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label>
+              <label>Profile<select name="profile_id" required>{uploadProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label>
               <label>Document type<select name="document_type" defaultValue="prescription"><option value="prescription">Prescription</option><option value="packaging_label">Packaging label</option><option value="discharge_instruction">Discharge instruction</option><option value="lab_report">Lab report</option><option value="general_record">General record</option><option value="other">Other</option></select></label>
             </div>
             <div className="field-row two-column">
@@ -299,7 +303,7 @@ function DocumentsPanel({
                       )}
                     </span>
                   </div>
-                  <FieldReviewList document={selected} fields={fields} onChanged={setFields} onError={setError} canManage={canManage} canUpload={canUpload} />
+                  <FieldReviewList document={selected} fields={fields} onChanged={setFields} onError={setError} canManage={canManage} canUpload={documentUploadProfileIds.includes(selected.profile_id)} />
                   {canManage && selected.document_type === "prescription" && (
                     <div className="dialog-actions"><button className="primary-button" type="button" disabled={working != null} onClick={() => void createDraft(selected.id)}>Create prescription draft from reviewed fields</button></div>
                   )}
@@ -649,7 +653,7 @@ function FhirPanel({
           <section className="panel padded"><div className="panel-heading"><div><h2>FHIR import queue</h2></div></div>{imports.length === 0 ? <p className="empty-state">No FHIR imports.</p> : <div className="table-wrap"><table><thead><tr><th>Profile</th><th>Adapter</th><th>Candidates</th><th>Status</th><th /></tr></thead><tbody>{imports.map((item) => <tr key={item.id}><td>{profileName(profiles, item.profile_id)}</td><td>{item.adapter}</td><td>{item.proposed_fields.requests?.length ?? 0}</td><td>{item.status}</td><td className="row-actions">{item.status === "needs_review" && <button type="button" onClick={() => setReviewing(item)}>Review</button>}{item.status === "reviewed" && <button className="primary-button small" type="button" onClick={() => setActivation(item)}>Build & activate</button>}{!(["activated", "rejected"].includes(item.status)) && <button type="button" onClick={() => void reject(item.id)}>Reject</button>}</td></tr>)}</tbody></table></div>}</section>
         </>
       )}
-      {reviewing && <FhirReviewDialog item={reviewing} onClose={() => setReviewing(null)} onDone={() => { setReviewing(null); void load(); }} />}
+      {reviewing && <FhirReviewDialog item={reviewing} targetProfileName={profileName(profiles, reviewing.profile_id)} onClose={() => setReviewing(null)} onDone={() => { setReviewing(null); void load(); }} />}
       {activation && reviewed && matchingMedication && (
         <AddRegimenDialog
           profiles={profiles}
@@ -673,7 +677,7 @@ function FhirPanel({
   );
 }
 
-function FhirReviewDialog({ item, onClose, onDone }: { item: FhirImport; onClose: () => void; onDone: () => void }) {
+function FhirReviewDialog({ item, targetProfileName, onClose, onDone }: { item: FhirImport; targetProfileName: string; onClose: () => void; onDone: () => void }) {
   const candidates = item.proposed_fields.requests ?? [];
   const [index, setIndex] = useState(0);
   const candidate = candidates[index] ?? {};
@@ -681,6 +685,7 @@ function FhirReviewDialog({ item, onClose, onDone }: { item: FhirImport; onClose
   const [instructions, setInstructions] = useState(String(candidate.instructions_as_written ?? ""));
   const [quantity, setQuantity] = useState(String(candidate.dose_quantity ?? ""));
   const [unit, setUnit] = useState(String(candidate.dose_unit ?? ""));
+  const [subjectConfirmed, setSubjectConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -691,6 +696,7 @@ function FhirReviewDialog({ item, onClose, onDone }: { item: FhirImport; onClose
     setInstructions(String(value.instructions_as_written ?? ""));
     setQuantity(String(value.dose_quantity ?? ""));
     setUnit(String(value.dose_unit ?? ""));
+    setSubjectConfirmed(false);
   }
 
   async function submit(event: FormEvent) {
@@ -700,6 +706,8 @@ function FhirReviewDialog({ item, onClose, onDone }: { item: FhirImport; onClose
     try {
       await api.reviewFhirImport(item.id, {
         request_index: index,
+        subject_profile_id: item.profile_id,
+        subject_confirmed: true,
         medication_exact_wording: wording,
         instructions_as_written: instructions || null,
         dose_quantity: quantity || null,
@@ -713,7 +721,15 @@ function FhirReviewDialog({ item, onClose, onDone }: { item: FhirImport; onClose
     }
   }
 
-  return <Dialog title="Review FHIR medication request" onClose={onClose}><form className="dialog-form" onSubmit={(event) => void submit(event)}><label>Candidate<select value={index} onChange={(event) => choose(Number.parseInt(event.target.value, 10))}>{candidates.map((value, candidateIndex) => <option value={candidateIndex} key={candidateIndex}>{candidateIndex + 1} · {String(value.medication_exact_wording ?? "Unnamed medication")}</option>)}</select></label><label>Medication wording exactly as reviewed<input value={wording} onChange={(event) => setWording(event.target.value)} required /></label><label>Instructions exactly as reviewed<textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} /></label><div className="field-row two-column"><label>Prescribed quantity<input value={quantity} onChange={(event) => setQuantity(event.target.value)} inputMode="decimal" /></label><label>Prescribed unit<input value={unit} onChange={(event) => setUnit(event.target.value)} /></label></div><p className="section-copy">FHIR timing is deliberately not trusted as an active DoseHearth schedule. You will build and preview that schedule after this review.</p>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy}>{busy ? "Saving…" : "Approve reviewed fields"}</button></div></form></Dialog>;
+  const sourceSubject = candidate.source_subject;
+  const subject = sourceSubject && typeof sourceSubject === "object"
+    ? sourceSubject as Record<string, unknown>
+    : null;
+  const sourceSubjectLabel = subject
+    ? String(subject.display ?? subject.reference ?? (subject.identifier as Record<string, unknown> | undefined)?.value ?? "")
+    : "";
+
+  return <Dialog title="Review FHIR medication request" onClose={onClose}><form className="dialog-form" onSubmit={(event) => void submit(event)}><label>Candidate<select value={index} onChange={(event) => choose(Number.parseInt(event.target.value, 10))}>{candidates.map((value, candidateIndex) => <option value={candidateIndex} key={candidateIndex}>{candidateIndex + 1} · {String(value.medication_exact_wording ?? "Unnamed medication")}</option>)}</select></label><div className="review-source"><strong>Source subject</strong><span>{sourceSubjectLabel || "Missing from this request"}</span><small>Target DoseHearth profile: {targetProfileName}</small></div><label className="checkbox-row"><input type="checkbox" checked={subjectConfirmed} disabled={!sourceSubjectLabel} onChange={(event) => setSubjectConfirmed(event.target.checked)} required />I verified that this source subject is {targetProfileName}.</label><label>Medication wording exactly as reviewed<input value={wording} onChange={(event) => setWording(event.target.value)} required /></label><label>Instructions exactly as reviewed<textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} /></label><div className="field-row two-column"><label>Prescribed quantity<input value={quantity} onChange={(event) => setQuantity(event.target.value)} inputMode="decimal" /></label><label>Prescribed unit<input value={unit} onChange={(event) => setUnit(event.target.value)} /></label></div><p className="section-copy">FHIR timing is deliberately not trusted as an active DoseHearth schedule. You will build and preview that schedule after this review.</p>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy || !subjectConfirmed}>{busy ? "Saving…" : "Approve reviewed fields"}</button></div></form></Dialog>;
 }
 
 function downloadJson(filename: string, value: unknown) {

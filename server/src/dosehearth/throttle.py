@@ -92,11 +92,11 @@ def _identity_key(kind: str, value: str, scope_key: str = "single-household") ->
 
 
 def _failures_since(
-    session: Session, column, value: str, since: datetime
+    session: Session, column, values: set[str], since: datetime
 ) -> tuple[int, datetime | None]:
     row = session.execute(
         select(func.count(), func.min(LoginAttempt.occurred_at)).where(
-            column == value,
+            column.in_(values),
             LoginAttempt.successful.is_(False),
             LoginAttempt.occurred_at >= since,
         )
@@ -104,10 +104,10 @@ def _failures_since(
     return int(row[0] or 0), row[1]
 
 
-def _last_success(session: Session, login_key: str) -> datetime | None:
+def _last_success(session: Session, login_keys: set[str]) -> datetime | None:
     moment = session.scalar(
         select(func.max(LoginAttempt.occurred_at)).where(
-            LoginAttempt.login_name == login_key,
+            LoginAttempt.login_name.in_(login_keys),
             LoginAttempt.successful.is_(True),
         )
     )
@@ -129,18 +129,26 @@ def check(
     moment = now or datetime.now(UTC)
     span = window()
     since = moment - span
-    name = _identity_key("login", normalise(login_name), scope_key)
+    normalized_name = normalise(login_name)
+    names = {_identity_key("login", normalized_name, scope_key)}
+    if scope_key != "single-household":
+        # Before multi-household routing existed, every durable attempt used
+        # the installation's single-household scope. Keep those migrated rows
+        # effective for their remaining window when an operator enables the
+        # new deployment mode; new records still use the tenant slug and the
+        # legacy key disappears naturally through retention pruning.
+        names.add(_identity_key("login", normalized_name, "single-household"))
 
     # Failures before the most recent success do not count against the name, so
     # someone who mistypes and then signs in starts clean. Nothing is deleted:
     # the attempts stay on record for the per-address limit below, or an
     # attacker could reset their own address budget by succeeding once against
     # a single account.
-    last_success = _last_success(session, name)
+    last_success = _last_success(session, names)
     account_since = max(since, last_success) if last_success else since
 
     account_failures, oldest_account = _failures_since(
-        session, LoginAttempt.login_name, name, account_since
+        session, LoginAttempt.login_name, names, account_since
     )
     if account_failures >= max_attempts_per_account():
         return ThrottleState(True, _retry_after(oldest_account, span, moment), "account")
@@ -149,7 +157,7 @@ def check(
         address_failures, oldest_address = _failures_since(
             session,
             LoginAttempt.client_ip,
-            _identity_key("address", client_ip),
+            {_identity_key("address", client_ip)},
             since,
         )
         if address_failures >= max_attempts_per_address():

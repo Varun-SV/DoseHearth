@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
-from dosehearth import migrate
+from dosehearth import migrate, throttle
 from dosehearth.db import Base, create_db_engine
 from dosehearth.migrate import current_revision, ensure_current, head_revision, upgrade_to_head
 
@@ -239,6 +239,41 @@ def test_push_session_migration_disables_unattributed_legacy_handles(tmp_path: P
         columns = {item["name"] for item in inspect(connection).get_columns("push_subscriptions")}
         assert "auth_session_id" not in columns
     engine.dispose()
+
+
+def test_throttle_identity_migration_preserves_lockout_keys_without_readable_pii(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'throttle-pii.sqlite3'}")
+    with engine.connect() as connection:
+        config = migrate.alembic_config(connection=connection)
+        command.upgrade(config, "d91e8b5f7a20")
+        for index in range(3):
+            connection.execute(
+                text(
+                    "INSERT INTO login_attempts "
+                    "(id, login_name, client_ip, successful, occurred_at) VALUES "
+                    "(:id, 'manager', '203.0.113.8', 0, :occurred_at)"
+                ),
+                {
+                    "id": f"{index + 1:032x}",
+                    "occurred_at": "2026-09-10T12:00:00+00:00",
+                },
+            )
+        connection.commit()
+
+        command.upgrade(config, "head")
+        connection.commit()
+        migrated = connection.execute(
+            text("SELECT DISTINCT login_name, client_ip FROM login_attempts")
+        ).one()
+
+        assert migrated.login_name == throttle._identity_key(
+            "login", "manager", "single-household"
+        )
+        assert migrated.client_ip == throttle._identity_key("address", "203.0.113.8")
+        assert "manager" not in migrated.login_name
+        assert "203.0.113.8" not in migrated.client_ip
 
 
 def test_a_url_encoded_credential_does_not_break_config(tmp_path: Path) -> None:

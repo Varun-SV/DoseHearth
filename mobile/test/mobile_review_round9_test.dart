@@ -215,6 +215,58 @@ void main() {
     controller.dispose();
   });
 
+  test('native reminders omit Taken when the regimen disallows it', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final MobileRegimen regimen = MobileRegimen.fromJson(<String, Object?>{
+      'id': 'regimen-1',
+      'profile_id': 'profile-1',
+      'medication_id': 'med-1',
+      'medication_wording': 'Recorded regimen',
+      'status': 'active',
+      'schedule_rule': <String, Object?>{'kind': 'fixed'},
+      'dose_quantity': 1,
+      'dose_unit': 'tablet',
+      'home_timezone': 'UTC',
+      'timezone_behavior': 'home',
+      'start_at': DateTime.now().toUtc().toIso8601String(),
+      'allowed_actions': <String>['held'],
+    });
+    final MobileScheduledDose dose = MobileScheduledDose(
+      occurrenceId: 'occurrence-1',
+      regimenId: regimen.id,
+      profileId: 'profile-1',
+      profileName: 'Amma',
+      medicationId: 'med-1',
+      medicationWording: 'Recorded regimen',
+      scheduledAt: DateTime.now().toUtc().add(const Duration(minutes: 5)),
+      doseQuantity: 1,
+      doseUnit: 'tablet',
+      status: 'upcoming',
+    );
+    final _NoopReminderGateway gateway = _NoopReminderGateway();
+    final _ConflictingWriteApi api = _ConflictingWriteApi(
+      todayDoses: <MobileScheduledDose>[dose],
+      conflictingEventId: 'unused',
+      regimenList: <MobileRegimen>[regimen],
+    );
+    final MobileDataController controller = MobileDataController(
+      session: sessionFor(),
+      authorizationGeneration: 1,
+      cache: MobileSnapshotCache(store),
+      apiFactory: (_) => api,
+      authorizationOffline: false,
+      authorizationIsCurrent: (_) => true,
+      reminderGateway: gateway,
+    );
+
+    await controller.refresh();
+
+    expect(gateway.replaced, hasLength(1));
+    expect(gateway.replaced.single.allowedDoseActions, isEmpty);
+    expect(gateway.replaced.single.snoozeAllowed, isTrue);
+    controller.dispose();
+  });
+
   test(
       'compensating correction for an offline dose conflict keeps the recorded administration time',
       () async {

@@ -14,6 +14,20 @@ export function hasGrantedAction(profileScope: ProfileScope | null, action: stri
   return profileScope?.capabilities.some((capability) => capability.actions.includes(action)) ?? false;
 }
 
+/** Match the server's two-dimensional action + record-category check. */
+export function hasGrantedCapability(
+  profileScope: ProfileScope | null,
+  action: string,
+  category: string,
+): boolean {
+  return (
+    profileScope?.capabilities.some(
+      (capability) =>
+        capability.actions.includes(action) && capability.record_categories.includes(category),
+    ) ?? false
+  );
+}
+
 /**
  * Whether `action` is granted on the specific `profileId`, unlike
  * hasGrantedAction's "on at least one profile" check. Dose-mutation controls
@@ -29,6 +43,22 @@ export function hasGrantedActionForProfile(
   return (
     profileScope?.capabilities.some(
       (capability) => capability.profile_id === profileId && capability.actions.includes(action),
+    ) ?? false
+  );
+}
+
+export function hasGrantedCapabilityForProfile(
+  profileScope: ProfileScope | null,
+  profileId: string,
+  action: string,
+  category: string,
+): boolean {
+  return (
+    profileScope?.capabilities.some(
+      (capability) =>
+        capability.profile_id === profileId &&
+        capability.actions.includes(action) &&
+        capability.record_categories.includes(category),
     ) ?? false
   );
 }

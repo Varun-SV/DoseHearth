@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi.testclient import TestClient
@@ -106,6 +107,41 @@ def test_public_print_view_escapes_content_and_has_no_inline_script(
     assert "browser's print command" in response.text
 
 
+def test_public_print_view_renders_every_selected_category(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    del fixed_regimen
+    created = client.post(
+        "/api/v1/shares",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "categories": [
+                "medications",
+                "schedule",
+                "dose_history",
+                "inventory",
+                "documents",
+            ],
+        },
+    ).json()
+
+    response = client.get(f"{created['relative_url']}/print")
+
+    assert response.status_code == 200, response.text
+    for heading in (
+        "Medications",
+        "Current instructions",
+        "Recorded dose history",
+        "Inventory",
+        "Document index",
+    ):
+        assert f"<h2>{heading}</h2>" in response.text
+    assert household["medication"]["exact_wording"] in response.text
+
+
 def test_authenticated_emergency_card_is_administrative_and_minimal(
     client: TestClient,
     household: dict,
@@ -121,6 +157,48 @@ def test_authenticated_emergency_card_is_administrative_and_minimal(
     assert body["regimens"][0]["id"] == fixed_regimen["id"]
     assert "inventory" not in body
     assert "recorded_dose_history" not in body
+
+
+def test_emergency_projection_excludes_a_regimen_after_its_effective_end(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    del fixed_regimen
+    medication = client.post(
+        "/api/v1/medications",
+        headers=household["headers"],
+        json={"exact_wording": "Ended medicine", "canonical_unit": "tablet"},
+    )
+    assert medication.status_code == 201, medication.text
+    now = datetime.now(UTC)
+    ended = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": medication.json()["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "UTC",
+            "start_at": (now - timedelta(days=2)).isoformat(),
+            "end_at": (now - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert ended.status_code == 201, ended.text
+
+    response = client.get(
+        f"/api/v1/emergency-card/{household['profile']['id']}",
+        headers=household["headers"],
+    )
+
+    assert response.status_code == 200, response.text
+    assert all(item["id"] != ended.json()["id"] for item in response.json()["regimens"])
+    assert all(
+        item["exact_wording"] != "Ended medicine"
+        for item in response.json()["medications"]
+    )
 
 
 def test_invalid_public_tokens_are_indistinguishable(client: TestClient) -> None:

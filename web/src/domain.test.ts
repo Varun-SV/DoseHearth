@@ -8,6 +8,8 @@ import {
   formatDaysRemaining,
   hasGrantedAction,
   hasGrantedActionForProfile,
+  hasGrantedCapability,
+  hasGrantedCapabilityForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -254,6 +256,47 @@ describe("hasGrantedActionForProfile", () => {
 
   it("is false before the profile scope has loaded", () => {
     expect(hasGrantedActionForProfile(null, "profile-1", "log_dose")).toBe(false);
+  });
+});
+
+describe("record capabilities", () => {
+  const scoped: ProfileScope = {
+    mode: "delegated",
+    profile_ids: ["profile-1", "profile-2"],
+    capabilities: [
+      {
+        profile_id: "profile-1",
+        actions: ["upload_documents"],
+        record_categories: ["documents"],
+        expires_at: null,
+      },
+      {
+        profile_id: "profile-2",
+        actions: ["upload_documents"],
+        record_categories: ["records"],
+        expires_at: null,
+      },
+    ],
+  };
+
+  it("requires the action and category on the same capability", () => {
+    expect(hasGrantedCapability(scoped, "upload_documents", "documents")).toBe(true);
+    expect(
+      hasGrantedCapabilityForProfile(
+        scoped,
+        "profile-1",
+        "upload_documents",
+        "documents",
+      ),
+    ).toBe(true);
+    expect(
+      hasGrantedCapabilityForProfile(
+        scoped,
+        "profile-2",
+        "upload_documents",
+        "documents",
+      ),
+    ).toBe(false);
   });
 });
 
