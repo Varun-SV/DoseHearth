@@ -16,6 +16,7 @@ import {
   type ShareSummary,
 } from "./api";
 import { Dialog } from "./forms";
+import { canLoadDocumentCollections } from "./domain";
 import { AddRegimenDialog } from "./RegimenForm";
 
 type RecordsTab = "documents" | "sharing" | "fhir";
@@ -132,6 +133,12 @@ function DocumentsPanel({
   const [activation, setActivation] = useState<PrescriptionVersion | null>(null);
 
   const load = useCallback(async () => {
+    if (!canLoadDocumentCollections(canView, canManage)) {
+      setDocuments([]);
+      setPrescriptions([]);
+      setSelectedId(null);
+      return;
+    }
     const [nextDocuments, nextPrescriptions] = await Promise.all([
       api.documents(),
       api.prescriptions(),
@@ -139,7 +146,7 @@ function DocumentsPanel({
     setDocuments(nextDocuments);
     setPrescriptions(nextPrescriptions);
     setSelectedId((current) => current ?? nextDocuments[0]?.id ?? null);
-  }, []);
+  }, [canView, canManage]);
 
   useEffect(() => {
     void load().catch((caught) => setError(messageOf(caught)));

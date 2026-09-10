@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -34,7 +34,7 @@ from dosehearth.schemas import (
     RoutineEventCreate,
     RoutineEventResponse,
 )
-from dosehearth.services import parse_schedule_plan, record_audit
+from dosehearth.services import occurrences_for_regimen, parse_schedule_plan, record_audit
 
 router = APIRouter(prefix="/api/v1/routines", tags=["routines"])
 
@@ -167,6 +167,31 @@ def list_overrides(
     )
 
 
+def _override_occurrences(
+    session: Session, anchor: RoutineAnchor, payload: RoutineAnchorOverrideUpsert, now: datetime
+) -> dict[UUID, datetime]:
+    # Include the maximum one-day relative offset plus timezone displacement.
+    center = datetime.combine(payload.local_date, time(), tzinfo=UTC)
+    result = {}
+    regimens = session.scalars(select(Regimen).where(
+        Regimen.household_id == anchor.household_id, Regimen.profile_id == anchor.profile_id,
+    ).order_by(Regimen.id).with_for_update())
+    for regimen in regimens:
+        rules = {
+            rule.rule_id for rule in parse_schedule_plan(regimen.schedule_rule).rules
+            if isinstance(rule, RelativeScheduleRuleV2) and rule.routine_anchor_id == anchor.id
+        }
+        if rules:
+            result.update({
+                occurrence.occurrence_id: occurrence.scheduled_at
+                for occurrence in occurrences_for_regimen(
+                    session, regimen, center - timedelta(days=3),
+                    center + timedelta(days=3), now=now
+                ) if occurrence.rule_id in rules
+            })
+    return result
+
+
 @router.post(
     "/anchors/{anchor_id}/overrides",
     response_model=RoutineAnchorOverrideResponse,
@@ -196,6 +221,8 @@ def upsert_override(
             status_code=422,
             detail="cannot create or edit a routine override for a date that has already concluded",
         )
+    now = datetime.now(UTC)
+    before = _override_occurrences(session, anchor, payload, now)
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,
@@ -219,6 +246,16 @@ def upsert_override(
         override.created_by = principal.account_id
         override.created_at = datetime.now(UTC)
     session.flush()
+    after = _override_occurrences(session, anchor, payload, now)
+    for occurrence_id in before.keys() | after.keys():
+        previous, proposed = before.get(occurrence_id), after.get(occurrence_id)
+        if previous != proposed and any(
+            instant is not None and instant <= now for instant in (previous, proposed)
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="cannot change a routine override that moves or removes an already-due dose",
+            )
     record_audit(
         session,
         principal.household_id,

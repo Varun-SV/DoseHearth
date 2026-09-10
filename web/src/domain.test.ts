@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { ProfileScope, ScheduledDose } from "./api";
 import {
   countResolvedToday,
+  canLoadDocumentCollections,
+  canUseDoseAction,
   doseStatusLabel,
   formatDaysRemaining,
   hasGrantedAction,
@@ -252,5 +254,35 @@ describe("hasGrantedActionForProfile", () => {
 
   it("is false before the profile scope has loaded", () => {
     expect(hasGrantedActionForProfile(null, "profile-1", "log_dose")).toBe(false);
+  });
+});
+
+describe("capability-gated record and dose controls", () => {
+  const scoped: ProfileScope = {
+    mode: "delegated",
+    profile_ids: ["profile-1", "profile-2"],
+    capabilities: [
+      {
+        profile_id: "profile-1",
+        actions: ["log_dose", "acknowledge_attention"],
+        record_categories: ["doses"],
+        expires_at: null,
+      },
+    ],
+  };
+
+  it("requires either document-read or manager access before loading collections", () => {
+    expect(canLoadDocumentCollections(false, false)).toBe(false);
+    expect(canLoadDocumentCollections(true, false)).toBe(true);
+    expect(canLoadDocumentCollections(false, true)).toBe(true);
+  });
+
+  it("keeps guest mutation controls closed even if malformed scope claims an action", () => {
+    expect(canUseDoseAction("guest", scoped, "profile-1", "log_dose")).toBe(false);
+  });
+
+  it("honors caregiver actions only on the specifically granted profile", () => {
+    expect(canUseDoseAction("caregiver", scoped, "profile-1", "log_dose")).toBe(true);
+    expect(canUseDoseAction("caregiver", scoped, "profile-2", "log_dose")).toBe(false);
   });
 });

@@ -553,6 +553,9 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                             _ScheduledDoseTile(
                               dose: dose,
                               canWrite: _controller.canResolveDoseFor(dose.profileId),
+
+
+                              allowedActions: _controller.allowedDoseActionsFor(dose.regimenId),
                               queued: _controller.queuedOccurrenceIds
                                   .contains(dose.occurrenceId),
                               onResolve: (DoseResolution resolution) async {
@@ -574,7 +577,11 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                                 in data!.caregiverInbox)
                               _CaregiverAlertTile(
                                 alert: alert,
-                                onAcknowledge: offline || alert.status != 'open'
+                                onAcknowledge: offline ||
+                                        alert.status != 'open' ||
+                                        !_controller.canAcknowledgeAlertFor(
+                                          alert.profileId,
+                                        )
                                     ? null
                                     : () => _controller.acknowledgeAlert(alert.id),
                               ),
@@ -753,7 +760,7 @@ class _DoseSyncConflictTile extends StatelessWidget {
               ),
               FilledButton.tonal(
                 key: Key('apply-dose-correction-${event.eventId}'),
-                onPressed: correctionAvailable && dose != null
+                onPressed: correctionAvailable && conflict.canApplyAsCorrection && dose != null
                     ? onApplyCorrection
                     : null,
                 child: const Text('Apply as correction'),
@@ -906,6 +913,7 @@ class _RegimenTile extends StatelessWidget {
 class _ScheduledDoseTile extends StatelessWidget {
   const _ScheduledDoseTile({
     required this.dose,
+    required this.allowedActions,
     required this.canWrite,
     required this.queued,
     required this.onResolve,
@@ -913,6 +921,7 @@ class _ScheduledDoseTile extends StatelessWidget {
   });
 
   final MobileScheduledDose dose;
+  final Set<DoseResolution> allowedActions;
   final bool canWrite;
   final bool queued;
   final Future<void> Function(DoseResolution resolution) onResolve;
@@ -920,6 +929,10 @@ class _ScheduledDoseTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final List<DoseResolution> otherActions = const <DoseResolution>[
+      DoseResolution.skipped, DoseResolution.refused, DoseResolution.held,
+      DoseResolution.vomited, DoseResolution.other,
+    ].where(allowedActions.contains).toList();
     final List<String> details = <String>[
       _formatScheduledDoseTime(dose),
       '${formatNumber(dose.doseQuantity)} ${dose.doseUnit}',
@@ -952,31 +965,18 @@ class _ScheduledDoseTile extends StatelessWidget {
                   onPressed: onSnooze,
                   child: const Text('Snooze'),
                 ),
-                PopupMenuButton<DoseResolution>(
+                if (otherActions.isNotEmpty)
+                  PopupMenuButton<DoseResolution>(
                   tooltip: 'Other dose outcome',
                   onSelected: onResolve,
-                  itemBuilder: (BuildContext context) => const <
-                      PopupMenuEntry<DoseResolution>>[
-                    PopupMenuItem(
-                      value: DoseResolution.skipped,
-                      child: Text('Skipped'),
-                    ),
-                    PopupMenuItem(
-                      value: DoseResolution.refused,
-                      child: Text('Refused'),
-                    ),
-                    PopupMenuItem(
-                      value: DoseResolution.held,
-                      child: Text('Held'),
-                    ),
-                    PopupMenuItem(
-                      value: DoseResolution.vomited,
-                      child: Text('Vomited'),
-                    ),
-                    PopupMenuItem(
-                      value: DoseResolution.other,
-                      child: Text('Other recorded outcome'),
-                    ),
+                  itemBuilder: (BuildContext context) => <PopupMenuEntry<DoseResolution>>[
+                    for (final DoseResolution action in otherActions)
+                      PopupMenuItem(
+                        value: action,
+                        child: Text(action == DoseResolution.other
+                            ? 'Other recorded outcome'
+                            : '${action.name[0].toUpperCase()}${action.name.substring(1)}'),
+                      ),
                   ],
                   child: const Padding(
                     padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),

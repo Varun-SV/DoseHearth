@@ -142,9 +142,7 @@ def caregiver_inbox(
     limit: int = Query(default=100, ge=1, le=500),
     session: Session = Depends(get_db),
 ) -> list[CaregiverAlertResponse]:
-    statement = select(CaregiverAlert).where(
-        CaregiverAlert.household_id == principal.household_id
-    )
+    statement = select(CaregiverAlert).where(CaregiverAlert.household_id == principal.household_id)
     scope = accessible_profile_ids_for_capability(
         session,
         principal,
@@ -157,9 +155,7 @@ def caregiver_inbox(
         statement = statement.where(CaregiverAlert.profile_id.in_(scope))
     if not include_resolved:
         statement = statement.where(CaregiverAlert.status != "resolved")
-    alerts = session.scalars(
-        statement.order_by(CaregiverAlert.updated_at.desc()).limit(limit)
-    )
+    alerts = session.scalars(statement.order_by(CaregiverAlert.updated_at.desc()).limit(limit))
     return [_alert_response(item) for item in alerts]
 
 
@@ -250,6 +246,7 @@ def push_registration_status(
             PushSubscription.household_id == principal.household_id,
             PushSubscription.account_id == principal.account_id,
             PushSubscription.device_id == device_id,
+            PushSubscription.auth_session_id == principal.session_id,
             PushSubscription.enabled.is_(True),
         )
     )
@@ -304,7 +301,11 @@ def register_push_subscription(
     # spread across freshly-invented device ids. Both are far above what a
     # real installation needs -- a device registers once and again only when
     # the platform rotates its provider token.
-    if row is not None and row.updated_at > now - PUSH_REGISTRATION_MIN_INTERVAL:
+    if (
+        row is not None
+        and row.auth_session_id == principal.session_id
+        and row.updated_at > now - PUSH_REGISTRATION_MIN_INTERVAL
+    ):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="this device registered for push too recently; try again shortly",
@@ -345,6 +346,7 @@ def register_push_subscription(
         row = PushSubscription(
             household_id=principal.household_id,
             account_id=principal.account_id,
+            auth_session_id=principal.session_id,
             device_id=payload.device_id,
             platform=payload.platform,
             opaque_handle=handle,
@@ -354,6 +356,7 @@ def register_push_subscription(
         previous_handle = row.opaque_handle
         row.platform = payload.platform
         row.opaque_handle = handle
+        row.auth_session_id = principal.session_id
         row.enabled = True
         row.updated_at = now
         if previous_handle and previous_handle != handle:
@@ -518,12 +521,9 @@ def update_notification_settings(
     previous_relay_token = row.relay_token
     previous_webhook_url = row.webhook_url
     previous_smtp_recipients = list(row.smtp_recipients)
-    relay_token_replacement = (
-        _clean(payload.relay_token) if "relay_token" in fields else None
-    )
-    smtp_password_replacement = (
-        _clean(payload.smtp_password) if "smtp_password" in fields else None
-    )
+    previous_webhook_url = row.webhook_url
+    relay_token_replacement = _clean(payload.relay_token) if "relay_token" in fields else None
+    smtp_password_replacement = _clean(payload.smtp_password) if "smtp_password" in fields else None
     webhook_secret_replacement = (
         _clean(payload.webhook_secret) if "webhook_secret" in fields else None
     )
@@ -636,9 +636,7 @@ def update_notification_settings(
             status_code=422,
             detail="hosted opaque relay URLs must use HTTPS",
         )
-    if row.smtp_enabled and not (
-        row.smtp_host and row.smtp_from_address and row.smtp_recipients
-    ):
+    if row.smtp_enabled and not (row.smtp_host and row.smtp_from_address and row.smtp_recipients):
         raise HTTPException(
             status_code=422,
             detail="enabled SMTP requires host, from address, and recipients",
@@ -690,24 +688,16 @@ def update_notification_settings(
             ):
                 delivery.status = "cancelled"
                 delivery.last_error = "push relay changed before delivery"
-    if previous_webhook_url is not None and row.webhook_url != previous_webhook_url:
-        # _deliver_webhook always sends to the current settings.webhook_url,
-        # ignoring each delivery row's own recipient_key, so a delivery
-        # queued for the old URL would otherwise be sent through the new
-        # one once it changes -- double-delivering the same alert to the
-        # replacement endpoint. Cancel what was queued for the old URL
-        # instead; a queue pass after this update creates fresh deliveries
-        # for the new one if the alert is still open.
+    if previous_webhook_url is not None and previous_webhook_url != row.webhook_url:
         for delivery in session.scalars(
             select(NotificationDelivery).where(
                 NotificationDelivery.household_id == principal.household_id,
                 NotificationDelivery.channel == "webhook",
-                NotificationDelivery.status == "pending",
-                NotificationDelivery.recipient_key == previous_webhook_url,
+                NotificationDelivery.status.in_(["pending", "failed"]),
             )
         ):
             delivery.status = "cancelled"
-            delivery.last_error = "webhook URL changed before delivery"
+            delivery.last_error = "webhook destination changed before delivery"
     removed_smtp_recipients = set(previous_smtp_recipients) - set(row.smtp_recipients)
     if removed_smtp_recipients:
         # The delivery worker retries a pending row using its own stored

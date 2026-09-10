@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from dosehearth.ai_provider import ensure_local_base_url, normalize_base_url
+from dosehearth.ai_provider import ensure_local_base_url, local_request, normalize_base_url
 
 
 class ExtractionError(RuntimeError):
@@ -299,8 +299,10 @@ def structured_field_proposals(
         "messages": [{"role": "user", "content": prompt}],
     }
     try:
-        with httpx.Client(timeout=httpx.Timeout(timeout_seconds), follow_redirects=False) as client:
-            response = client.post(endpoint, headers=headers, json=payload)
+        with httpx.Client(
+            timeout=httpx.Timeout(timeout_seconds), follow_redirects=False, trust_env=False
+        ) as client:
+            response = local_request(client, "POST", endpoint, headers=headers, json=payload)
     except httpx.HTTPError as exc:
         raise ExtractionError(
             "model_unreachable", f"local extraction model is unavailable ({type(exc).__name__})"

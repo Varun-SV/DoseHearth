@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dosehearth.domain.inventory import ConversionGraph, StockLot, forecast_runout
@@ -586,6 +587,20 @@ def test_a_front_loaded_regimen_forecasts_a_much_sooner_runout_than_the_average(
     maintenance_only_days_remaining = usable_quantity / Decimal("1")
     assert days_remaining < maintenance_only_days_remaining / 2
 
+    added = client.post(
+        "/api/v1/inventory/lots", headers=household["headers"],
+        json={"medication_id": household["medication"]["id"],
+              "quantity": "500", "canonical_unit": "tablet"},
+    )
+    assert added.status_code == 201, added.text
+    after_horizon = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    # Once the brief high-dose course ends, only the daily maintenance
+    # rule may consume the several hundred tablets left past the horizon.
+    assert Decimal(after_horizon.json()["days_remaining"]) > Decimal("450")
+
 
 def test_prn_dose_history_is_scoped_to_its_own_rule(
     client: TestClient,
@@ -1004,9 +1019,11 @@ def test_v1_compat_response_preserves_a_recurrence_interval_greater_than_one(
     assert schedule_rule["recurrence"]["interval"] == 2
 
 
+@pytest.mark.parametrize("ended", [False, True])
 def test_archiving_a_routine_anchor_referenced_by_an_active_regimen_is_rejected(
     client: TestClient,
     household: dict[str, Any],
+    ended: bool,
 ) -> None:
     anchor = client.post(
         "/api/v1/routines/anchors",
@@ -1051,6 +1068,7 @@ def test_archiving_a_routine_anchor_referenced_by_an_active_regimen_is_rejected(
             },
             "home_timezone": "Asia/Kolkata",
             "start_at": "2026-08-21T00:00:00Z",
+            "end_at": (datetime.now(UTC) - timedelta(days=1)).isoformat() if ended else None,
         },
     )
     assert regimen.status_code == 201, regimen.text
@@ -1058,8 +1076,9 @@ def test_archiving_a_routine_anchor_referenced_by_an_active_regimen_is_rejected(
     rejected = client.delete(
         f"/api/v1/routines/anchors/{anchor_id}", headers=household["headers"]
     )
-    assert rejected.status_code == 409, rejected.text
-    assert "used by active regimens" in rejected.json()["detail"]["message"]
+    assert rejected.status_code == (204 if ended else 409), rejected.text
+    if not ended:
+        assert "used by active regimens" in rejected.json()["detail"]["message"]
 
 
 def test_forecast_reports_no_runout_once_a_finite_regimen_has_ended(

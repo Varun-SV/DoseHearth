@@ -1,4 +1,5 @@
 import 'package:dosehearth_mobile/src/auth/auth_api.dart';
+import 'package:dosehearth_mobile/src/auth/auth_models.dart';
 import 'package:dosehearth_mobile/src/data/mobile_api.dart';
 import 'package:dosehearth_mobile/src/data/mobile_cache.dart';
 import 'package:dosehearth_mobile/src/data/mobile_data_controller.dart';
@@ -164,5 +165,49 @@ void main() {
     // queue so later commands are no longer stuck behind it.
     await controller.keepServerDoseResult(rejectedEventId);
     expect(await doseOutbox.pending(), isEmpty);
+  });
+
+  test('caregiver alert acknowledgement requires the exact profile capability', () {
+    MobileDataController controllerFor({
+      required String role,
+      required List<ProfileCapability> capabilities,
+    }) {
+      final FakeSecureStore store = FakeSecureStore();
+      return MobileDataController(
+        session: sessionFor(
+          role: role,
+          mode: ProfileScopeMode.delegated,
+          profileIds: const <String>['profile-1', 'profile-2'],
+          capabilities: capabilities,
+        ),
+        authorizationGeneration: 1,
+        cache: MobileSnapshotCache(store),
+        apiFactory: (_) =>
+            _PermanentlyRejectingWriteApi(rejectedEventId: 'unused'),
+        authorizationOffline: false,
+        authorizationIsCurrent: (_) => true,
+      );
+    }
+
+    const ProfileCapability granted = ProfileCapability(
+      profileId: 'profile-1',
+      actions: <String>['view_attention', 'acknowledge_attention'],
+      recordCategories: <String>['doses'],
+    );
+    final MobileDataController caregiver = controllerFor(
+      role: 'caregiver',
+      capabilities: const <ProfileCapability>[granted],
+    );
+    expect(caregiver.canAcknowledgeAlertFor('profile-1'), isTrue);
+    expect(caregiver.canAcknowledgeAlertFor('profile-2'), isFalse);
+
+    final MobileDataController guest = controllerFor(
+      role: 'guest',
+      capabilities: const <ProfileCapability>[granted],
+    );
+    expect(guest.canAcknowledgeAlertFor('profile-1'), isFalse);
+
+    caregiver.dispose();
+    guest.dispose();
   });
 }

@@ -9,7 +9,7 @@ through the same travel context accidentally.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import or_, select
@@ -44,16 +44,18 @@ def _verified_travel_occurrences(
     out while retaining any segments whose travel timezone has been verified.
     """
 
+    padded_start = window_start - timedelta(days=2)
+    padded_end = window_end + timedelta(days=2)
     contexts = list(
         session.scalars(
             select(TravelContext)
             .where(
                 TravelContext.household_id == regimen.household_id,
                 TravelContext.profile_id == regimen.profile_id,
-                TravelContext.effective_from < window_end,
+                TravelContext.effective_from < padded_end,
                 or_(
                     TravelContext.effective_until.is_(None),
-                    TravelContext.effective_until > window_start,
+                    TravelContext.effective_until > padded_start,
                 ),
             )
             .order_by(TravelContext.effective_from)
@@ -61,8 +63,8 @@ def _verified_travel_occurrences(
     )
     by_id = {}
     for context in contexts:
-        segment_start = max(window_start, context.effective_from)
-        segment_end = min(window_end, context.effective_until or window_end)
+        segment_start = max(padded_start, context.effective_from)
+        segment_end = min(padded_end, context.effective_until or padded_end)
         if segment_start >= segment_end:
             continue
         for occurrence in occurrences_for_regimen(
@@ -74,7 +76,10 @@ def _verified_travel_occurrences(
             now=now,
         ):
             by_id.setdefault(occurrence.occurrence_id, occurrence)
-    return sorted(by_id.values(), key=lambda item: (item.scheduled_at, str(item.rule_id)))
+    return sorted(
+        (item for item in by_id.values() if window_start <= item.scheduled_at < window_end),
+        key=lambda item: (item.scheduled_at, str(item.rule_id)),
+    )
 
 
 def _project_regimens(

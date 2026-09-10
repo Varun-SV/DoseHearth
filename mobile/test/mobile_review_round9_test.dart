@@ -18,10 +18,14 @@ class _ConflictingWriteApi implements DoseHearthDataApi, DoseHearthWriteApi {
   _ConflictingWriteApi({
     required this.todayDoses,
     required this.conflictingEventId,
+    this.rejectionStatus = 409,
+    this.regimenList = const <MobileRegimen>[],
   });
 
   final List<MobileScheduledDose> todayDoses;
   final String conflictingEventId;
+  final int rejectionStatus;
+  final List<MobileRegimen> regimenList;
 
   @override
   Future<int> dataRevision(String accessToken) async => 5;
@@ -35,8 +39,7 @@ class _ConflictingWriteApi implements DoseHearthDataApi, DoseHearthWriteApi {
       const <MobileMedication>[];
 
   @override
-  Future<List<MobileRegimen>> regimens(String accessToken) async =>
-      const <MobileRegimen>[];
+  Future<List<MobileRegimen>> regimens(String accessToken) async => regimenList;
 
   @override
   Future<List<MobileScheduledDose>> today(String accessToken) async =>
@@ -53,7 +56,7 @@ class _ConflictingWriteApi implements DoseHearthDataApi, DoseHearthWriteApi {
   @override
   Future<MobileDoseRecord> logDose(String accessToken, DoseEvent event) async {
     if (event.eventId == conflictingEventId) {
-      throw const AuthApiHttpException(409, 'expected revision is stale');
+      throw AuthApiHttpException(rejectionStatus, 'queued action was rejected');
     }
     return MobileDoseRecord(
       id: event.eventId,
@@ -140,6 +143,78 @@ class _NoopReminderGateway implements ReminderGateway {
 }
 
 void main() {
+  for (final int status in <int>[404, 410, 422]) {
+    test('permanent $status outbox rejection remains reviewable without blocking refresh', () async {
+      final FakeSecureStore store = FakeSecureStore();
+      final DeviceIdentityStore identity = DeviceIdentityStore(store);
+      final EncryptedOfflineOutbox outbox = EncryptedOfflineOutbox(store);
+      for (final String id in <String>['rejected', 'later']) {
+        await outbox.append(DoseEvent(
+          eventId: id, deviceId: await identity.deviceId(),
+          deviceSequence: await identity.nextSequence(), regimenId: 'regimen-1',
+          occurrenceId: id, expectedRevision: 0, resolution: DoseResolution.taken,
+          occurredAt: DateTime.now().toUtc(),
+        ));
+      }
+      final _ConflictingWriteApi api = _ConflictingWriteApi(
+        todayDoses: <MobileScheduledDose>[], conflictingEventId: 'rejected',
+        rejectionStatus: status,
+      );
+      final MobileDataController controller = MobileDataController(
+        session: sessionFor(), authorizationGeneration: 1,
+        cache: MobileSnapshotCache(store), apiFactory: (_) => api,
+        authorizationOffline: false, authorizationIsCurrent: (_) => true,
+        doseOutbox: outbox, deviceIdentity: identity,
+      );
+      await controller.refresh();
+      expect(controller.snapshot, isNotNull);
+      expect(controller.doseConflicts.single.event.eventId, 'rejected');
+      expect(controller.doseConflicts.single.canApplyAsCorrection, isFalse);
+      expect(await outbox.pending(), hasLength(2));
+      await controller.keepServerDoseResult('rejected');
+      await controller.refresh();
+      expect(await outbox.pending(), isEmpty);
+      expect(controller.doseConflicts, isEmpty);
+      controller.dispose();
+    });
+  }
+
+  test('regimen outcome restrictions survive caching and prevent invalid queued actions', () async {
+    final FakeSecureStore store = FakeSecureStore();
+    final EncryptedOfflineOutbox outbox = EncryptedOfflineOutbox(store);
+    final MobileRegimen regimen = MobileRegimen.fromJson(<String, Object?>{
+      'id': 'regimen-1', 'profile_id': 'profile-1', 'medication_id': 'med-1',
+      'medication_wording': 'Recorded regimen', 'status': 'active',
+      'schedule_rule': <String, Object?>{'kind': 'fixed'}, 'dose_quantity': 1,
+      'dose_unit': 'tablet', 'home_timezone': 'UTC', 'timezone_behavior': 'home',
+      'start_at': DateTime.now().toUtc().toIso8601String(),
+      'allowed_actions': <String>['taken'],
+    });
+    final MobileRegimen cached = MobileRegimen.fromJson(regimen.toJson());
+    expect(cached.allowsDoseAction('taken'), isTrue);
+    expect(cached.allowsDoseAction('held'), isFalse);
+    final _ConflictingWriteApi api = _ConflictingWriteApi(
+      todayDoses: <MobileScheduledDose>[], conflictingEventId: 'unused',
+      regimenList: <MobileRegimen>[cached],
+    );
+    final MobileDataController controller = MobileDataController(
+      session: sessionFor(), authorizationGeneration: 1,
+      cache: MobileSnapshotCache(store), apiFactory: (_) => api,
+      authorizationOffline: false, authorizationIsCurrent: (_) => true,
+      doseOutbox: outbox, deviceIdentity: DeviceIdentityStore(store),
+    );
+    await controller.refresh();
+    final MobileScheduledDose dose = MobileScheduledDose(
+      occurrenceId: 'occurrence', regimenId: 'regimen-1', profileId: 'profile-1',
+      profileName: 'Amma', medicationId: 'med-1', medicationWording: 'Recorded regimen',
+      scheduledAt: DateTime.now().toUtc(), doseQuantity: 1, doseUnit: 'tablet', status: 'due',
+    );
+    expect(controller.allowedDoseActionsFor('regimen-1'), <DoseResolution>{DoseResolution.taken});
+    expect(await controller.resolveDose(dose, DoseResolution.held, synchronize: false), isFalse);
+    expect(await outbox.pending(), isEmpty);
+    controller.dispose();
+  });
+
   test(
       'compensating correction for an offline dose conflict keeps the recorded administration time',
       () async {

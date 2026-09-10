@@ -7,6 +7,7 @@ import hmac
 import json
 import smtplib
 import ssl
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -21,6 +22,7 @@ from dosehearth.models import (
     CaregiverAlert,
     NotificationDelivery,
     NotificationSettings,
+    PushSubscription,
 )
 from dosehearth.tenancy import deployment_mode
 from dosehearth.url_validation import resolve_pinned_address
@@ -309,6 +311,57 @@ def _error_text(error: Exception) -> str:
     return f"{type(error).__name__}: {text[:400]}"
 
 
+def _push_recipient_is_current(
+    session: Session, delivery: NotificationDelivery, alert: CaregiverAlert, moment: datetime
+) -> bool:
+    subscription = session.scalar(
+        select(PushSubscription).where(
+            PushSubscription.household_id == delivery.household_id,
+            PushSubscription.opaque_handle == delivery.recipient_key,
+            PushSubscription.enabled.is_(True),
+        )
+    )
+    if subscription is None:
+        return False
+    from dosehearth.services import _subscription_can_receive
+
+    return _subscription_can_receive(session, subscription, alert, moment)
+
+
+def _disable_expired_session_subscriptions(
+    session: Session,
+    moment: datetime,
+    household_id: UUID | None,
+) -> None:
+    """Retire relay handles whose creating login can no longer authorize wakes."""
+
+    statement = select(PushSubscription).where(PushSubscription.enabled.is_(True))
+    if household_id is not None:
+        statement = statement.where(PushSubscription.household_id == household_id)
+    from dosehearth.services import _subscription_session_is_usable
+
+    settings_by_household: dict[UUID, NotificationSettings | None] = {}
+    for subscription in session.scalars(statement):
+        if _subscription_session_is_usable(session, subscription, moment):
+            continue
+        if subscription.household_id not in settings_by_household:
+            settings_by_household[subscription.household_id] = session.get(
+                NotificationSettings,
+                subscription.household_id,
+            )
+        settings = settings_by_household[subscription.household_id]
+        if settings is not None:
+            # Local authority ends even if the relay is temporarily
+            # unreachable; its encrypted handle is still retention-bound.
+            with suppress(Exception):
+                unregister_push_subscription(
+                    settings,
+                    opaque_handle=subscription.opaque_handle,
+                )
+        subscription.enabled = False
+        subscription.updated_at = moment
+
+
 def process_notification_deliveries(
     session: Session,
     *,
@@ -318,6 +371,7 @@ def process_notification_deliveries(
     http_client: httpx.Client | None = None,
 ) -> DeliveryRunResult:
     moment = now or datetime.now(UTC)
+    _disable_expired_session_subscriptions(session, moment, household_id)
     statement = select(NotificationDelivery).where(
         NotificationDelivery.status == "pending",
         NotificationDelivery.next_attempt_at <= moment,
@@ -331,8 +385,8 @@ def process_notification_deliveries(
             .with_for_update(skip_locked=True)
         )
     )
-    owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=15, follow_redirects=False)
+    owns_client = False
+    client = http_client
     delivered = failed = cancelled = 0
     try:
         for delivery in deliveries:
@@ -341,6 +395,37 @@ def process_notification_deliveries(
             if alert is None or alert.status != "open":
                 delivery.status = "cancelled"
                 delivery.last_error = "alert no longer open"
+                cancelled += 1
+                continue
+            if delivery.channel == "push" and not _push_recipient_is_current(
+                session, delivery, alert, moment
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "push recipient is no longer authorized"
+                cancelled += 1
+                continue
+            if (
+                settings is not None
+                and delivery.recipient_key != "configuration-missing"
+                and (
+                    (
+                        delivery.channel == "webhook"
+                        and (
+                            not settings.webhook_enabled
+                            or delivery.recipient_key != settings.webhook_url
+                        )
+                    )
+                    or (
+                        delivery.channel == "smtp"
+                        and (
+                            not settings.smtp_enabled
+                            or delivery.recipient_key not in settings.smtp_recipients
+                        )
+                    )
+                )
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "delivery destination is no longer configured"
                 cancelled += 1
                 continue
             if settings is None:
@@ -357,10 +442,16 @@ def process_notification_deliveries(
                 error = None
                 try:
                     if delivery.channel == "push":
+                        if client is None:
+                            client = httpx.Client(timeout=15, follow_redirects=False)
+                            owns_client = True
                         _deliver_push(client, settings, delivery, alert)
                     elif delivery.channel == "smtp":
                         _deliver_smtp(settings, delivery.recipient_key, alert)
                     elif delivery.channel == "webhook":
+                        if client is None:
+                            client = httpx.Client(timeout=15, follow_redirects=False)
+                            owns_client = True
                         _deliver_webhook(client, settings, alert)
                     else:
                         raise RuntimeError("unsupported delivery channel")
@@ -383,7 +474,7 @@ def process_notification_deliveries(
                 failed += 1
         session.flush()
     finally:
-        if owns_client:
+        if owns_client and client is not None:
             client.close()
     return DeliveryRunResult(
         attempted=len(deliveries),

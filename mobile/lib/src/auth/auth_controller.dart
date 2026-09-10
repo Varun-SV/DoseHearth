@@ -294,16 +294,12 @@ class AuthController extends ChangeNotifier {
   ) async {
     if (!_operationIsCurrent(current, operationGeneration)) return false;
     final AuthSession next = current.withPrincipal(principal);
-    final bool profileMembershipChanged =
-        current.profileScope.mode != next.profileScope.mode ||
-        !setEquals(current.profileScope.profileIdSet, next.profileScope.profileIdSet);
     final bool capabilityChanged = current.profileScope.capabilityFingerprint !=
         next.profileScope.capabilityFingerprint;
     final bool authorizationChanged =
         current.role != next.role ||
         current.passwordResetRequired != next.passwordResetRequired ||
-        profileMembershipChanged ||
-        capabilityChanged;
+        !next.profileScope.includesScope(current.profileScope);
 
     if (!authorizationChanged) {
       try {

@@ -135,7 +135,8 @@ def test_document_scope_migration_preserves_references_and_refuses_lossy_downgra
     engine = create_db_engine("sqlite://")
     metadata = sa.MetaData()
     documents = sa.Table(
-        "documents", metadata,
+        "documents",
+        metadata,
         sa.Column("id", sa.Integer, primary_key=True),
         sa.Column("household_id", sa.Integer, nullable=False),
         sa.Column("profile_id", sa.Integer, nullable=False),
@@ -143,7 +144,8 @@ def test_document_scope_migration_preserves_references_and_refuses_lossy_downgra
         sa.UniqueConstraint("household_id", "sha256", name="documents_household_hash_key"),
     )
     references = sa.Table(
-        "document_references", metadata,
+        "document_references",
+        metadata,
         sa.Column("id", sa.Integer, primary_key=True),
         sa.Column("document_id", sa.ForeignKey("documents.id", ondelete="CASCADE")),
     )
@@ -151,29 +153,45 @@ def test_document_scope_migration_preserves_references_and_refuses_lossy_downgra
     with engine.connect() as connection:
         config = migrate.alembic_config(connection=connection)
         command.stamp(config, "b49d78fc19c3")
-        connection.execute(documents.insert().values(
-            id=1, household_id=1, profile_id=1, sha256="same-document",
-        ))
+        connection.execute(
+            documents.insert().values(
+                id=1,
+                household_id=1,
+                profile_id=1,
+                sha256="same-document",
+            )
+        )
         connection.execute(references.insert().values(id=1, document_id=1))
         connection.commit()
-        command.upgrade(config, "head")
+        command.upgrade(config, "c82fa619d304")
         connection.commit()
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
         assert connection.execute(sa.select(references.c.document_id)).all() == [(1,)]
-        connection.execute(documents.insert().values(
-            id=2, household_id=1, profile_id=2, sha256="same-document",
-        ))
+        connection.execute(
+            documents.insert().values(
+                id=2,
+                household_id=1,
+                profile_id=2,
+                sha256="same-document",
+            )
+        )
         connection.commit()
         with pytest.raises(sa.exc.IntegrityError), connection.begin_nested():
-            connection.execute(documents.insert().values(
-                id=3, household_id=1, profile_id=2, sha256="same-document",
-            ))
+            connection.execute(
+                documents.insert().values(
+                    id=3,
+                    household_id=1,
+                    profile_id=2,
+                    sha256="same-document",
+                )
+            )
         connection.commit()
         with pytest.raises(RuntimeError, match="Cannot downgrade"):
             command.downgrade(config, "b49d78fc19c3")
         connection.rollback()
         assert connection.execute(sa.select(documents.c.id).order_by(documents.c.id)).all() == [
-            (1,), (2,),
+            (1,),
+            (2,),
         ]
         connection.execute(documents.delete().where(documents.c.id == 2))
         connection.commit()
@@ -182,6 +200,44 @@ def test_document_scope_migration_preserves_references_and_refuses_lossy_downgra
         assert connection.execute(sa.select(references.c.document_id)).all() == [(1,)]
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    engine.dispose()
+
+
+def test_push_session_migration_disables_unattributed_legacy_handles(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'push-session.sqlite3'}")
+    with engine.connect() as connection:
+        config = migrate.alembic_config(connection=connection)
+        command.upgrade(config, "c82fa619d304")
+        connection.execute(
+            text(
+                "INSERT INTO push_subscriptions "
+                "(id, household_id, account_id, device_id, platform, opaque_handle, enabled, "
+                "created_at, updated_at) VALUES "
+                "(:id, :household_id, :account_id, :device_id, 'ios', :handle, 1, :now, :now)"
+            ),
+            {
+                "id": "11111111111111111111111111111111",
+                "household_id": "22222222222222222222222222222222",
+                "account_id": "33333333333333333333333333333333",
+                "device_id": "44444444444444444444444444444444",
+                "handle": "legacy-opaque-subscription-handle",
+                "now": "2026-01-01T00:00:00+00:00",
+            },
+        )
+        connection.commit()
+
+        command.upgrade(config, "head")
+        connection.commit()
+        migrated = connection.execute(
+            text("SELECT auth_session_id, enabled FROM push_subscriptions")
+        ).one()
+        assert migrated.auth_session_id is None
+        assert migrated.enabled == 0
+
+        command.downgrade(config, "c82fa619d304")
+        connection.commit()
+        columns = {item["name"] for item in inspect(connection).get_columns("push_subscriptions")}
+        assert "auth_session_id" not in columns
     engine.dispose()
 
 

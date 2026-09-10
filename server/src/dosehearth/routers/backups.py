@@ -287,7 +287,8 @@ def run_backup_now(
     try:
         row = run_backup(session, get_engine(), settings, kind="manual")
     except BackupError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        code = 409 if exc.code == "backup_in_progress" else 422
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
     record_audit(
         session,
         principal.household_id,

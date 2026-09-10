@@ -33,6 +33,20 @@ export function hasGrantedActionForProfile(
   );
 }
 
+export function canUseDoseAction(
+  role: string | null,
+  profileScope: ProfileScope | null,
+  profileId: string,
+  action: string,
+): boolean {
+  if (role === "manager" || role === "member") return true;
+  return role === "caregiver" && hasGrantedActionForProfile(profileScope, profileId, action);
+}
+
+export function canLoadDocumentCollections(canView: boolean, canManage: boolean): boolean {
+  return canView || canManage;
+}
+
 export function inventoryState(daysRemaining: number | null): InventoryState {
   if (daysRemaining === null || !Number.isFinite(daysRemaining)) return "unknown";
   if (daysRemaining <= 3) return "critical";

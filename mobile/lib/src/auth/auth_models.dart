@@ -48,6 +48,18 @@ class ProfileScope {
 
   Set<String> get profileIdSet => Set<String>.unmodifiable(profileIds);
 
+  bool includesScope(ProfileScope previous) {
+    if (householdWide) return true;
+    if (previous.householdWide || !profileIdSet.containsAll(previous.profileIdSet)) return false;
+    return previous.capabilities.every((ProfileCapability old) => capabilities.any(
+      (ProfileCapability next) => next.profileId == old.profileId &&
+          next.actions.toSet().containsAll(old.actions) &&
+          next.recordCategories.toSet().containsAll(old.recordCategories) &&
+          (next.expiresAt == null || (old.expiresAt != null &&
+              !next.expiresAt!.isBefore(old.expiresAt!))),
+    ));
+  }
+
   /// Stable authorization material used to detect capability-only revocation.
   /// A profile may remain visible while permission to log a dose or read its
   /// documents is removed; that transition must invalidate offline data too.

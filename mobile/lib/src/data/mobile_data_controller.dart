@@ -16,10 +16,13 @@ import 'mobile_cache.dart';
 import 'mobile_models.dart';
 
 class MobileDoseSyncConflict {
-  const MobileDoseSyncConflict({required this.event, required this.message});
+  const MobileDoseSyncConflict({
+    required this.event, required this.message, this.canApplyAsCorrection = true,
+  });
 
   final DoseEvent event;
   final String message;
+  final bool canApplyAsCorrection;
 }
 
 class MobileReminderSyncConflict {
@@ -28,6 +31,10 @@ class MobileReminderSyncConflict {
   final ReminderInteractionEvent event;
   final String message;
 }
+
+bool _isReviewableRejection(int status) =>
+    status >= 400 && status < 500 &&
+    status != 401 && status != 403 && status != 408 && status != 425 && status != 429;
 
 int _outboxSequence(Object command) => switch (command) {
       DoseEvent event => event.deviceSequence,
@@ -634,14 +641,14 @@ class MobileDataController extends ChangeNotifier {
             _queuedOccurrenceIds.remove(command.occurrenceId);
           }
         } on AuthApiHttpException catch (error) {
-          if (_isPermanentRejection(error.statusCode)) {
+          if (_isReviewableRejection(error.statusCode)) {
             _doseConflicts[command.eventId] = MobileDoseSyncConflict(
               event: command,
               message: error.message,
+              canApplyAsCorrection: error.statusCode == 409,
             );
-            _message = error.statusCode == 409
-                ? 'A dose changed on another device. The encrypted action is retained; refresh and review before retrying.'
-                : 'The server permanently rejected a saved dose action. It is retained for review -- retrying cannot clear it.';
+            _message =
+                'The server could not accept a queued dose action. It is retained encrypted for review.';
             break;
           }
           rethrow;
@@ -659,14 +666,13 @@ class MobileDataController extends ChangeNotifier {
           _reminderConflicts.remove(command.eventId);
           _forgetPendingReminderEvent(command);
         } on AuthApiHttpException catch (error) {
-          if (_isPermanentRejection(error.statusCode)) {
+          if (_isReviewableRejection(error.statusCode)) {
             _reminderConflicts[command.eventId] = MobileReminderSyncConflict(
               event: command,
               message: error.message,
             );
-            _message = error.statusCode == 409
-                ? 'A reminder changed on another device. The encrypted action is retained for review.'
-                : 'The server permanently rejected a saved reminder action. It is retained for review -- retrying cannot clear it.';
+            _message =
+                'The server could not accept a queued reminder action. It is retained encrypted for review.';
             break;
           }
           rethrow;
@@ -688,13 +694,6 @@ class MobileDataController extends ChangeNotifier {
   ///
   /// 401 and 403 stay excluded because the authorization path handles them.
   /// 408 and 429 are the two 4xx codes that explicitly mean "try again".
-  static bool _isPermanentRejection(int statusCode) =>
-      statusCode >= 400 &&
-      statusCode < 500 &&
-      statusCode != 401 &&
-      statusCode != 403 &&
-      statusCode != 408 &&
-      statusCode != 429;
 
   Future<void> keepServerDoseResult(String eventId) async {
     final MobileDoseSyncConflict? conflict = _doseConflicts[eventId];
@@ -723,7 +722,8 @@ class MobileDataController extends ChangeNotifier {
     final MobileDoseSyncConflict? conflict = _doseConflicts[eventId];
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
-    if (conflict == null || outbox == null || identity == null) return;
+    if (conflict == null || !conflict.canApplyAsCorrection ||
+        outbox == null || identity == null) return;
     MobileScheduledDose? current;
     for (final MobileScheduledDose item
         in _snapshot?.today ?? const <MobileScheduledDose>[]) {
@@ -854,6 +854,14 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
+  Set<DoseResolution> allowedDoseActionsFor(String regimenId) {
+    final Iterable<MobileRegimen> matches = (_snapshot?.regimens ??
+        const <MobileRegimen>[]).where((MobileRegimen item) => item.id == regimenId);
+    final MobileRegimen? regimen = matches.isEmpty ? null : matches.first;
+    return DoseResolution.values.where((DoseResolution action) =>
+        regimen?.allowsDoseAction(action.name) ?? true).toSet();
+  }
+
   Future<bool> resolveDose(
     MobileScheduledDose dose,
     DoseResolution resolution, {
@@ -863,6 +871,14 @@ class MobileDataController extends ChangeNotifier {
     bool synchronize = true,
   }) async {
     if (!canResolveDoseFor(dose.profileId) || !_valid) return false;
+
+
+    if (!allowedDoseActionsFor(dose.regimenId).contains(resolution)) {
+      _message = 'This outcome is not allowed by the recorded regimen.';
+      _notify();
+      return false;
+    }
+
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
     if (outbox == null || identity == null) {
@@ -1113,8 +1129,20 @@ class MobileDataController extends ChangeNotifier {
     return false;
   }
 
+  bool canAcknowledgeAlertFor(String profileId) =>
+      session.role != 'guest' &&
+      session.profileScope.allows(profileId, 'acknowledge_attention', 'doses');
+
   Future<void> acknowledgeAlert(String alertId) async {
     if (_authorizationOffline || !_valid) return;
+    final List<MobileCaregiverAlert> alerts =
+        _snapshot?.caregiverInbox ?? const <MobileCaregiverAlert>[];
+    if (!alerts.any(
+      (MobileCaregiverAlert item) =>
+          item.id == alertId && canAcknowledgeAlertFor(item.profileId),
+    )) {
+      return;
+    }
     final DoseHearthDataApi api = _apiFactory(session.serverUrl);
     if (api is! DoseHearthWriteApi) return;
     final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;

@@ -17,12 +17,12 @@ import {
 } from "./api";
 import {
   countResolvedToday,
+  canUseDoseAction,
   doseStatusLabel,
   formatDay,
   formatDaysRemaining,
   formatTime,
   hasGrantedAction,
-  hasGrantedActionForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -37,6 +37,7 @@ import { Inventory } from "./Inventory";
 import { Records } from "./Records";
 import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
+import { DoseActions } from "./DoseActions";
 
 type Boot =
   | "checking"
@@ -429,7 +430,7 @@ export function App() {
   // own linked profile (the only one view_schedule ever returns them). Both
   // still need the per-profile check for a caregiver/guest's own grant.
   const canLogDoseFor = (profileId: string) =>
-    canManage || role === "member" || hasGrantedActionForProfile(profileScope, profileId, "log_dose");
+    canUseDoseAction(role, profileScope, profileId, "log_dose");
   const displayName = session?.display_name ?? "You";
 
   return (
@@ -726,57 +727,10 @@ export function App() {
                             : ""}
                         </small>
                       </div>
-                      {isResolved(dose.status) ? (
-                        <span className="row-actions">
-                          <span className="row-state">{doseStatusLabel(dose.status)}</span>
-                          {canLogDoseFor(dose.profile_id) && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void logDose(dose, dose.status === "taken" ? "skipped" : "taken")
-                              }
-                            >
-                              Correct to {dose.status === "taken" ? "skipped" : "taken"}
-                            </button>
-                          )}
-                        </span>
-                      ) : canLogDoseFor(dose.profile_id) ? (
-                        <span className="row-actions">
-                          <button
-                            className="primary-button small"
-                            type="button"
-                            onClick={() => void logDose(dose, "taken")}
-                          >
-                            Taken
-                          </button>
-                          <button type="button" onClick={() => void logDose(dose, "skipped")}>
-                            Skip
-                          </button>
-                          <select
-                            aria-label={`Other outcome for ${dose.medication_wording}`}
-                            defaultValue=""
-                            onChange={(event) => {
-                              const action = event.target.value as
-                                | "refused"
-                                | "held"
-                                | "vomited"
-                                | "other";
-                              if (action) void logDose(dose, action);
-                              event.target.value = "";
-                            }}
-                          >
-                            <option value="">Other…</option>
-                            <option value="refused">Refused</option>
-                            <option value="held">Held</option>
-                            <option value="vomited">Vomited</option>
-                            <option value="other">Other recorded outcome</option>
-                          </select>
-                        </span>
-                      ) : (
-                        <span className="row-actions">
-                          <span className="row-state">{doseStatusLabel(dose.status)}</span>
-                        </span>
-                      )}
+                      {canLogDoseFor(dose.profile_id) ?
+                        <DoseActions dose={dose} onResolve={(action) => void logDose(dose, action)} /> :
+                        <span className="row-state">{doseStatusLabel(dose.status)}</span>}
+
                     </div>
                   ))}
                 </div>
@@ -813,9 +767,8 @@ export function App() {
                       </p>
                       <small>Scheduled for {formatTime(dose.scheduled_at, dose.timezone)}.</small>
                     </div>
-                    <button type="button" onClick={() => void logDose(dose, "taken")}>
-                      Taken
-                    </button>
+                    {canLogDoseFor(dose.profile_id) &&
+                      <button type="button" onClick={() => void logDose(dose, "taken")}>Taken</button>}
                   </article>
                 ))}
                 {data.inventoryAttention.map((item) => (
@@ -851,9 +804,11 @@ export function App() {
                       <p>{alert.profile_name} · {alert.medication_wording}</p>
                       <small>{alert.reason.replaceAll("_", " ")} · scheduled {formatTime(alert.scheduled_at)}</small>
                     </div>
-                    {alert.status === "open" ? (
+                    {alert.status !== "open" ? (
+                      <span className="row-state">Acknowledged</span>
+                    ) : canUseDoseAction(role, profileScope, alert.profile_id, "acknowledge_attention") ? (
                       <button type="button" onClick={() => void acknowledgeCaregiverAlert(alert.id)}>Acknowledge</button>
-                    ) : <span className="row-state">Acknowledged</span>}
+                    ) : <span className="row-state">Open</span>}
                   </article>
                 ))}
                 </>

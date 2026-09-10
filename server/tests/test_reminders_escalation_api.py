@@ -15,7 +15,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from dosehearth import db
-from dosehearth.models import CaregiverAlert, NotificationDelivery, NotificationSettings
+from dosehearth.models import (
+    CaregiverAlert,
+    NotificationDelivery,
+    NotificationSettings,
+    PushSubscription,
+)
 from dosehearth.notification_delivery import (
     _deliver_smtp,
     process_notification_deliveries,
@@ -50,8 +55,12 @@ def test_single_household_smtp_preserves_message_and_tls_hostname(monkeypatch, s
     monkeypatch.setattr("dosehearth.notification_delivery.smtplib.SMTP", SMTP)
     monkeypatch.setattr("dosehearth.notification_delivery.smtplib.SMTP_SSL", SMTP)
     settings = NotificationSettings(
-        household_id=uuid4(), smtp_enabled=True, smtp_host="mail.example.com",
-        smtp_port=587, smtp_security=security, smtp_from_address="sender@example.com",
+        household_id=uuid4(),
+        smtp_enabled=True,
+        smtp_host="mail.example.com",
+        smtp_port=587,
+        smtp_security=security,
+        smtp_from_address="sender@example.com",
     )
     alert = CaregiverAlert(id=uuid4())
     _deliver_smtp(settings, "recipient@example.com", alert)
@@ -123,9 +132,7 @@ def _regimen(
         },
     )
     assert schedule.status_code == 200, schedule.text
-    occurrence = next(
-        item for item in schedule.json() if item["regimen_id"] == regimen["id"]
-    )
+    occurrence = next(item for item in schedule.json() if item["regimen_id"] == regimen["id"])
     return regimen, occurrence
 
 
@@ -199,8 +206,7 @@ def test_snooze_is_idempotent_and_does_not_resolve_a_dose(
             **payload,
             "device_sequence": 2,
             "scheduled_at": (
-                datetime.fromisoformat(occurrence["scheduled_at"])
-                + timedelta(minutes=30)
+                datetime.fromisoformat(occurrence["scheduled_at"]) + timedelta(minutes=30)
             ).isoformat(),
         },
     )
@@ -288,9 +294,7 @@ def test_escalation_queues_every_selected_channel_and_inbox(
     assert alert["regimen_id"] == regimen["id"]
     assert alert["status"] == "open"
 
-    deliveries = client.get(
-        "/api/v1/reminders/deliveries", headers=household["headers"]
-    )
+    deliveries = client.get("/api/v1/reminders/deliveries", headers=household["headers"])
     assert deliveries.status_code == 200
     assert {item["channel"] for item in deliveries.json()} == {
         "push",
@@ -1110,10 +1114,86 @@ def test_mobile_exchanges_provider_token_without_persisting_it(
     assert database_path is not None
     database_files = [Path(database_path), Path(f"{database_path}-wal")]
     assert all(
-        provider_token.encode() not in path.read_bytes()
-        for path in database_files
-        if path.exists()
+        provider_token.encode() not in path.read_bytes() for path in database_files if path.exists()
     )
+
+
+def test_push_wake_is_retired_when_its_registering_session_ends(
+    client: TestClient,
+    household: dict[str, Any],
+    monkeypatch: Any,
+) -> None:
+    configured = client.post(
+        "/api/v1/reminders/settings",
+        headers=household["headers"],
+        json={
+            "relay_mode": "self_hosted",
+            "relay_url": "http://relay.internal.example/wake",
+            "relay_token": "relay-secret",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+
+    handle = "opaque-session-bound-handle"
+    _register_subscription(
+        client,
+        household,
+        monkeypatch,
+        platform="android",
+        handle=handle,
+    )
+    _regimen(client, household, channels=["push"], acknowledge_concurrent=True)
+    advanced = client.post(
+        "/api/v1/reminders/advance",
+        headers=household["headers"],
+    )
+    assert advanced.status_code == 200, advanced.text
+
+    with db.session_scope() as session:
+        subscription = session.scalar(
+            select(PushSubscription).where(PushSubscription.opaque_handle == handle)
+        )
+        assert subscription is not None
+        assert subscription.auth_session_id is not None
+        assert (
+            session.scalar(
+                select(NotificationDelivery).where(
+                    NotificationDelivery.channel == "push",
+                    NotificationDelivery.recipient_key == handle,
+                    NotificationDelivery.status == "pending",
+                )
+            )
+            is not None
+        )
+
+    signed_out = client.post(
+        "/api/v1/auth/logout",
+        headers=household["headers"],
+    )
+    assert signed_out.status_code == 204, signed_out.text
+
+    unregistered: list[str] = []
+    monkeypatch.setattr(
+        "dosehearth.notification_delivery.unregister_push_subscription",
+        lambda _settings, *, opaque_handle: unregistered.append(opaque_handle),
+    )
+    with db.session_scope() as session:
+        result = process_notification_deliveries(session)
+        subscription = session.scalar(
+            select(PushSubscription).where(PushSubscription.opaque_handle == handle)
+        )
+        delivery = session.scalar(
+            select(NotificationDelivery).where(
+                NotificationDelivery.channel == "push",
+                NotificationDelivery.recipient_key == handle,
+            )
+        )
+        assert subscription is not None and subscription.enabled is False
+        assert delivery is not None and delivery.status == "cancelled"
+
+    assert result.delivered == 0
+    assert result.cancelled == 1
+    assert unregistered == [handle]
 
 
 def test_fixed_configuration_queues_real_destination_and_retires_placeholder(
@@ -1121,14 +1201,10 @@ def test_fixed_configuration_queues_real_destination_and_retires_placeholder(
     household: dict[str, Any],
 ) -> None:
     _regimen(client, household, channels=["webhook"])
-    first_advance = client.post(
-        "/api/v1/reminders/advance", headers=household["headers"]
-    )
+    first_advance = client.post("/api/v1/reminders/advance", headers=household["headers"])
     assert first_advance.status_code == 200
     assert first_advance.json()["deliveries_queued"] == 0
-    missing = client.get(
-        "/api/v1/reminders/deliveries", headers=household["headers"]
-    ).json()
+    missing = client.get("/api/v1/reminders/deliveries", headers=household["headers"]).json()
     assert len(missing) == 1
     assert missing[0]["status"] == "failed"
     assert "not configured" in missing[0]["last_error"]
@@ -1143,15 +1219,11 @@ def test_fixed_configuration_queues_real_destination_and_retires_placeholder(
         },
     )
     assert configured.status_code == 200, configured.text
-    second_advance = client.post(
-        "/api/v1/reminders/advance", headers=household["headers"]
-    )
+    second_advance = client.post("/api/v1/reminders/advance", headers=household["headers"])
     assert second_advance.status_code == 200
     assert second_advance.json()["deliveries_queued"] == 1
 
-    deliveries = client.get(
-        "/api/v1/reminders/deliveries", headers=household["headers"]
-    ).json()
+    deliveries = client.get("/api/v1/reminders/deliveries", headers=household["headers"]).json()
     assert {item["status"] for item in deliveries} == {"cancelled", "pending"}
     cancelled = next(item for item in deliveries if item["status"] == "cancelled")
     assert cancelled["last_error"] == "configuration resolved; real destinations queued"
@@ -1172,9 +1244,7 @@ def test_manager_can_retry_only_a_failed_real_delivery(
     )
     _regimen(client, household, channels=["webhook"])
     client.post("/api/v1/reminders/advance", headers=household["headers"])
-    delivery = client.get(
-        "/api/v1/reminders/deliveries", headers=household["headers"]
-    ).json()[0]
+    delivery = client.get("/api/v1/reminders/deliveries", headers=household["headers"]).json()[0]
 
     pending_retry = client.post(
         f"/api/v1/reminders/deliveries/{delivery['id']}/retry",
@@ -1290,9 +1360,7 @@ def test_caregiver_attention_inbox_is_profile_capability_scoped(
 
     _regimen(client, household)
     client.post("/api/v1/reminders/advance", headers=household["headers"])
-    alert = client.get(
-        "/api/v1/reminders/inbox", headers=household["headers"]
-    ).json()[0]
+    alert = client.get("/api/v1/reminders/inbox", headers=household["headers"]).json()[0]
 
     assert client.get("/api/v1/reminders/inbox", headers=caregiver).json() == []
     registration_status = client.get(
@@ -1302,10 +1370,13 @@ def test_caregiver_attention_inbox_is_profile_capability_scoped(
     )
     assert registration_status.status_code == 200
     assert registration_status.json()["enabled"] is False
-    assert client.post(
-        f"/api/v1/reminders/inbox/{alert['id']}/acknowledge",
-        headers=caregiver,
-    ).status_code == 404
+    assert (
+        client.post(
+            f"/api/v1/reminders/inbox/{alert['id']}/acknowledge",
+            headers=caregiver,
+        ).status_code
+        == 404
+    )
 
     granted = client.post(
         f"/api/v1/members/{invited.json()['account_id']}/profile-grants",
@@ -1350,17 +1421,10 @@ def test_caregiver_attention_inbox_is_profile_capability_scoped(
         channels=["push"],
         acknowledge_concurrent=True,
     )
-    advanced = client.post(
-        "/api/v1/reminders/advance", headers=household["headers"]
-    )
+    advanced = client.post("/api/v1/reminders/advance", headers=household["headers"])
     assert advanced.status_code == 200, advanced.text
-    deliveries = client.get(
-        "/api/v1/reminders/deliveries", headers=household["headers"]
-    ).json()
-    assert any(
-        item["channel"] == "push" and item["status"] == "pending"
-        for item in deliveries
-    )
+    deliveries = client.get("/api/v1/reminders/deliveries", headers=household["headers"]).json()
+    assert any(item["channel"] == "push" and item["status"] == "pending" for item in deliveries)
 
 
 def test_a_caregivers_default_grant_can_read_and_acknowledge_the_attention_inbox(
@@ -1457,9 +1521,9 @@ def test_webhook_url_is_rejected_beyond_the_delivery_recipient_column(
         },
     )
     assert response.status_code == 422
-    assert any(
-        item["loc"][-1] == "webhook_url" for item in response.json()["detail"]
-    ), response.text
+    assert any(item["loc"][-1] == "webhook_url" for item in response.json()["detail"]), (
+        response.text
+    )
 
     # A URL that fits the column is still accepted unchanged.
     fits = "https://hooks.example.test/" + ("a" * 400)
@@ -1475,3 +1539,47 @@ def test_webhook_url_is_rejected_beyond_the_delivery_recipient_column(
     )
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["webhook_url"] == fits
+
+
+def test_escalation_rechecks_dose_state_after_building_the_projection(
+    client: TestClient,
+    household: dict,
+    monkeypatch,
+) -> None:
+    from dosehearth import services
+    from dosehearth.models import CaregiverAlert
+
+    _regimen(client, household)
+    project = services.build_schedule
+
+    def resolve_after_projection(session, household_id, *args, **kwargs):
+        items = project(session, household_id, *args, **kwargs)
+        assert items
+        item = items[0]
+        services.record_dose(
+            session,
+            household_id=household_id,
+            actor_account_id=None,
+            regimen=item.regimen,
+            occurrence_id=item.occurrence.occurrence_id,
+            occurrence_kind="scheduled",
+            rule_id=item.occurrence.rule_id,
+            dose_variant_id=None,
+            scheduled_at=item.occurrence.scheduled_at,
+            expected_revision=0,
+            action="taken",
+            occurred_at=datetime.now(UTC),
+            device_id=uuid4(),
+            device_sequence=1,
+        )
+        return items
+
+    monkeypatch.setattr(services, "build_schedule", resolve_after_projection)
+    with db.session_scope() as session:
+        from dosehearth.models import Household
+
+        household_id = session.scalar(select(Household.id))
+        result = services.advance_reminders(session, household_id)
+        assert result.alerts_created == 0
+        assert result.deliveries_queued == 0
+        assert session.scalar(select(CaregiverAlert.id)) is None

@@ -120,10 +120,15 @@ class IoDoseHearthDataApi
           .toList(growable: false);
 
   @override
-  Future<List<MobileRegimen>> regimens(String accessToken) async =>
-      (await _getList('/api/v1/regimens?include_stopped=true', accessToken))
-          .map(MobileRegimen.fromJson)
-          .toList(growable: false);
+  Future<List<MobileRegimen>> regimens(String accessToken) async {
+    final DateTime now = DateTime.now().toUtc();
+    final Uri uri = Uri(path: '/api/v1/regimens', queryParameters: <String, String>{
+      'include_stopped': 'true',
+      'window_start': now.subtract(const Duration(days: 21)).toIso8601String(),
+      'window_end': now.add(const Duration(days: 41)).toIso8601String(),
+    });
+    return (await _getList(uri.toString(), accessToken)).map(MobileRegimen.fromJson).toList(growable: false);
+  }
 
   @override
   Future<List<MobileScheduledDose>> today(String accessToken) async {

@@ -8,7 +8,7 @@ from uuid import UUID
 import pytest
 from alembic import command
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 
 from dosehearth import api, db
 from dosehearth import migrate as migrate_module
@@ -16,12 +16,15 @@ from dosehearth.backup import (
     MAGIC,
     BackupArtifact,
     BackupError,
+    _validate_backup_destination,
     create_verified_backup,
     opened_backup,
     restore_sqlite_backup,
     verify_backup,
 )
+from dosehearth.backup_service import run_backup
 from dosehearth.document_store import read_document
+from dosehearth.models import BackupSettings
 from dosehearth.secrets import encrypt_secret
 
 PASSPHRASE = "test-recovery-passphrase-keep-safe"
@@ -73,9 +76,7 @@ def test_backup_settings_secrets_are_encrypted_and_run_is_restore_verified(
     assert stored.startswith("dh1:")
     assert PASSPHRASE not in stored
 
-    downloaded = client.get(
-        f"/api/v1/backups/runs/{run['id']}/download", headers=manager
-    )
+    downloaded = client.get(f"/api/v1/backups/runs/{run['id']}/download", headers=manager)
     assert downloaded.status_code == 200, downloaded.text
     assert downloaded.content == path.read_bytes()
     assert downloaded.headers["X-Content-SHA256"] == run["sha256"]
@@ -104,9 +105,7 @@ def test_verified_backup_restores_database_documents_and_master_key_atomically(
         content=clear,
     )
     assert uploaded.status_code == 201, uploaded.text
-    _, backup_path = _configure_and_run(
-        client, household["headers"], tmp_path / "backups"
-    )
+    _, backup_path = _configure_and_run(client, household["headers"], tmp_path / "backups")
 
     target_database = tmp_path / "restored" / "dosehearth.sqlite3"
     target_database.parent.mkdir()
@@ -307,16 +306,10 @@ def test_pre_upgrade_backup_reuses_the_encrypted_configured_passphrase(
     )
     with migration_engine.begin() as connection:
         connection.execute(
-            text(
-                "CREATE TABLE backup_settings "
-                "(encryption_passphrase VARCHAR(4096))"
-            )
+            text("CREATE TABLE backup_settings (encryption_passphrase VARCHAR(4096))")
         )
         connection.execute(
-            text(
-                "INSERT INTO backup_settings (encryption_passphrase) "
-                "VALUES (:passphrase)"
-            ),
+            text("INSERT INTO backup_settings (encryption_passphrase) VALUES (:passphrase)"),
             {"passphrase": encrypt_secret(PASSPHRASE)},
         )
 
@@ -360,9 +353,7 @@ def test_pre_upgrade_backup_is_not_skipped_for_a_populated_unversioned_database(
     the promised verified recovery snapshot."""
 
     url = f"sqlite+pysqlite:///{tmp_path / 'legacy.sqlite3'}"
-    command.upgrade(
-        migrate_module.alembic_config(url), migrate_module.LEGACY_BASELINE_REVISION
-    )
+    command.upgrade(migrate_module.alembic_config(url), migrate_module.LEGACY_BASELINE_REVISION)
     migration_engine = create_engine(url, future=True)
     with migration_engine.begin() as connection:
         connection.execute(text("DROP TABLE alembic_version"))
@@ -408,9 +399,7 @@ def test_create_verified_backup_succeeds_for_a_legacy_pre_alembic_database(
     use) must succeed rather than raise on the missing table."""
 
     url = f"sqlite+pysqlite:///{tmp_path / 'legacy.sqlite3'}"
-    command.upgrade(
-        migrate_module.alembic_config(url), migrate_module.LEGACY_BASELINE_REVISION
-    )
+    command.upgrade(migrate_module.alembic_config(url), migrate_module.LEGACY_BASELINE_REVISION)
     engine = create_engine(url, future=True)
     with engine.begin() as connection:
         connection.execute(text("DROP TABLE alembic_version"))
@@ -481,3 +470,67 @@ def test_changing_the_backup_interval_retimes_the_next_run(
 
     assert hourly_next_run < monthly_next_run
     assert hourly_next_run <= datetime.now(UTC) + timedelta(hours=1, minutes=1)
+
+
+def test_backup_kernel_rejects_every_live_state_destination(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    documents = state / "documents"
+    backups = state / "backups"
+    documents.mkdir(parents=True)
+    backups.mkdir()
+    database = state / "dosehearth.sqlite3"
+    key_file = state / "master.key"
+    engine = create_engine(f"sqlite+pysqlite:///{database}")
+    monkeypatch.setenv("DOSEHEARTH_STATE_DIR", str(state))
+    monkeypatch.setenv("DOSEHEARTH_DOCUMENT_DIR", str(documents))
+    monkeypatch.setenv("DOSEHEARTH_MASTER_KEY_FILE", str(key_file))
+
+    unsafe = (
+        database,
+        Path(f"{database}-wal"),
+        key_file,
+        documents / "new.dhbackup",
+        state / "not-yet-created" / "new.dhbackup",
+    )
+    for destination in unsafe:
+        with pytest.raises(BackupError) as excinfo:
+            _validate_backup_destination(engine, destination.resolve())
+        assert excinfo.value.code == "unsafe_destination"
+
+    _validate_backup_destination(engine, (backups / "safe.dhbackup").resolve())
+    engine.dispose()
+
+
+def test_backup_claim_rejects_a_stale_settings_snapshot(
+    client: TestClient,
+    manager: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    configured = client.post(
+        "/api/v1/backups/settings",
+        headers=manager,
+        json={
+            "enabled": True,
+            "interval_hours": 12,
+            "retention_count": 3,
+            "local_directory": str(tmp_path / "backups"),
+            "encryption_passphrase": PASSPHRASE,
+        },
+    )
+    assert configured.status_code == 200, configured.text
+
+    with db.session_scope() as session:
+        stale = session.scalar(select(BackupSettings))
+        assert stale is not None and stale.next_run_at is not None
+        session.expunge(stale)
+    with db.session_scope() as session:
+        current = session.get(BackupSettings, stale.household_id)
+        assert current is not None and current.next_run_at is not None
+        current.next_run_at += timedelta(minutes=1)
+
+    with db.session_scope() as session, pytest.raises(BackupError) as excinfo:
+        run_backup(session, db.get_engine(), stale, kind="manual")
+    assert excinfo.value.code == "backup_in_progress"

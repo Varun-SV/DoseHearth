@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from dosehearth_relay.app import RelaySettings, _token_hash, create_app
 from dosehearth_relay.fcm import ProviderTokenInvalid
+from dosehearth_relay.store import RelayStore
 
 CLIENT_TOKEN = "relay-client-token-with-enough-randomness"
 OTHER_TOKEN = "another-relay-token-with-enough-randomness"
@@ -173,3 +176,44 @@ def test_relay_requests_prune_subscriptions_past_the_retention_window(
 def test_relay_master_key_example_is_exactly_32_bytes() -> None:
     encoded = base64.urlsafe_b64encode(b"r" * 32).decode()
     assert len(base64.urlsafe_b64decode(encoded)) == 32
+
+
+def test_concurrent_registration_returns_one_handle_without_a_uniqueness_race(
+    tmp_path: Path,
+) -> None:
+    store = RelayStore(tmp_path / "concurrent.sqlite3", b"r" * 32)
+    workers = 8
+    start = threading.Barrier(workers)
+
+    def register() -> str:
+        start.wait()
+        return store.register(
+            "client-id",
+            "ios",
+            "same-provider-registration-token",
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        handles = list(executor.map(lambda _index: register(), range(workers)))
+
+    assert len(set(handles)) == 1
+
+
+def test_registration_takes_a_write_lock_before_looking_up_a_token(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    store = RelayStore(tmp_path / "transaction.sqlite3", b"r" * 32)
+    original_connect = store._connect
+    statements: list[str] = []
+
+    def traced_connect() -> sqlite3.Connection:
+        connection = original_connect()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(store, "_connect", traced_connect)
+    store.register("client-id", "android", "provider-token")
+
+    assert statements[0] == "BEGIN IMMEDIATE"
+    assert statements[1].startswith("SELECT handle FROM subscriptions")

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 
 import httpx
 import pytest
 
+from dosehearth.ai_provider import local_request
 from dosehearth.document_extraction import (
     MAX_OCR_PDF_PAGES,
     ExtractionError,
@@ -46,12 +48,19 @@ def test_a_nonnumeric_page_number_from_the_model_does_not_raise(
         ]
     }
 
-    def fake_post(
-        self: httpx.Client, url: str, *, headers: object = None, json: object = None
+    def fake_request(
+        self: httpx.Client,
+        method: str,
+        url: str,
+        *,
+        headers: object = None,
+        extensions: object = None,
+        json: object = None,
     ) -> httpx.Response:
-        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+        del self, headers, extensions, json
+        return httpx.Response(200, json=body, request=httpx.Request(method, url))
 
-    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "request", fake_request)
 
     fields = structured_field_proposals(
         base_url="http://127.0.0.1:11434/v1",
@@ -70,6 +79,51 @@ def test_a_nonnumeric_page_number_from_the_model_does_not_raise(
             "warnings": [],
         }
     ]
+
+
+def test_local_ai_request_connects_to_the_address_that_was_validated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolutions = 0
+
+    def resolve(
+        hostname: str,
+        _port: object,
+        *,
+        type: socket.SocketKind,
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[str, int]]]:
+        nonlocal resolutions
+        assert hostname == "model.home.arpa"
+        assert type == socket.SOCK_STREAM
+        resolutions += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.40", 0))]
+
+    captured: dict[str, object] = {}
+
+    def request(
+        _self: httpx.Client,
+        method: str,
+        url: str,
+        **kwargs: object,
+    ) -> httpx.Response:
+        captured.update(method=method, url=url, **kwargs)
+        return httpx.Response(200, request=httpx.Request(method, url))
+
+    monkeypatch.setattr("dosehearth.ai_provider.socket.getaddrinfo", resolve)
+    monkeypatch.setattr(httpx.Client, "request", request)
+    with httpx.Client(trust_env=False) as client:
+        local_request(
+            client,
+            "GET",
+            "https://model.home.arpa:8443/v1/models",
+            headers={"Accept": "application/json"},
+        )
+
+    assert resolutions == 1
+    assert captured["method"] == "GET"
+    assert captured["url"] == "https://10.20.30.40:8443/v1/models"
+    assert httpx.Headers(captured["headers"])["Host"] == "model.home.arpa:8443"
+    assert captured["extensions"] == {"sni_hostname": "model.home.arpa"}
 
 
 def test_pdf_ocr_refuses_a_document_with_too_many_pages(

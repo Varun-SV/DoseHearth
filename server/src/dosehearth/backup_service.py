@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session
 
 from dosehearth.backup import (
@@ -129,6 +129,20 @@ def run_backup(
         raise BackupError(
             "missing_passphrase", "configure and retain a backup recovery passphrase first"
         )
+    previous_next = settings.next_run_at
+    claimed = session.execute(
+        update(BackupSettings)
+        .where(
+            BackupSettings.household_id == settings.household_id,
+            BackupSettings.next_run_at == previous_next
+            if previous_next is not None
+            else BackupSettings.next_run_at.is_(None),
+        )
+        .values(next_run_at=datetime.now(UTC) + timedelta(hours=settings.interval_hours))
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        raise BackupError("backup_in_progress", "another backup already claimed these settings")
     directory = backup_directory(settings).resolve()
     filename = backup_filename()
     run = BackupRun(
@@ -214,6 +228,13 @@ def process_due_backups(
     if household_id is not None:
         statement = statement.where(BackupSettings.household_id == household_id)
     settings_rows = list(session.scalars(statement))
+    completed = 0
     for settings in settings_rows:
-        run_backup(session, engine, settings, kind="scheduled")
-    return len(settings_rows)
+        try:
+            run_backup(session, engine, settings, kind="scheduled")
+        except BackupError as error:
+            if error.code != "backup_in_progress":
+                raise
+        else:
+            completed += 1
+    return completed

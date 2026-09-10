@@ -104,9 +104,7 @@ class Household(Base):
     default_timezone: Mapped[str] = mapped_column(Text, nullable=False, default="UTC")
     push_relay_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
-    reminders_advanced_through: Mapped[datetime | None] = mapped_column(
-        UtcDateTime, nullable=True
-    )
+    reminders_advanced_through: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
 
     profiles: Mapped[list[Profile]] = relationship(
         back_populates="household", cascade="all, delete-orphan"
@@ -225,9 +223,7 @@ class SessionTokenDirectory(Base):
 
     __tablename__ = "session_token_directory"
     __table_args__ = (
-        UniqueConstraint(
-            "auth_session_id", name="session_token_directory_auth_session_key"
-        ),
+        UniqueConstraint("auth_session_id", name="session_token_directory_auth_session_key"),
     )
 
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -341,9 +337,7 @@ class Regimen(Base):
     # Reminder delivery is administrative policy entered by the household,
     # not a clinical recommendation. Keeping it with the immutable regimen
     # version makes a historical escalation explainable.
-    reminder_policy: Mapped[dict[str, Any]] = mapped_column(
-        SaJSON, nullable=False, default=dict
-    )
+    reminder_policy: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
     # None means every DoseResolution value is permitted, matching the
     # historical behavior before this restriction existed.
     allowed_actions: Mapped[list[str] | None] = mapped_column(SaJSON)
@@ -717,6 +711,7 @@ class PushSubscription(Base):
         ),
         CheckConstraint("platform IN ('android', 'ios')", name="push_subscriptions_platform_check"),
         Index("push_subscriptions_household_idx", "household_id"),
+        Index("push_subscriptions_auth_session_idx", "auth_session_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
@@ -725,6 +720,13 @@ class PushSubscription(Base):
     )
     account_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    # A provider token is authority delegated by one signed-in device. Keep
+    # that authority bounded by the login session that performed the relay
+    # exchange; legacy rows are nullable only so the migration can fail them
+    # closed and require registration again.
+    auth_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("auth_sessions.id", ondelete="CASCADE")
     )
     device_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     platform: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -875,9 +877,7 @@ class Document(Base):
             "'rejected', 'failed')",
             name="documents_status_check",
         ),
-        UniqueConstraint(
-            "household_id", "profile_id", "sha256", name="documents_profile_hash_key"
-        ),
+        UniqueConstraint("household_id", "profile_id", "sha256", name="documents_profile_hash_key"),
         UniqueConstraint("storage_key", name="documents_storage_key_key"),
         Index("documents_household_profile_idx", "household_id", "profile_id"),
     )
@@ -1139,9 +1139,7 @@ class ShareTokenDirectory(Base):
     """Opaque-token routing record outside tenant RLS; contains no projection."""
 
     __tablename__ = "share_token_directory"
-    __table_args__ = (
-        UniqueConstraint("share_grant_id", name="share_token_directory_grant_key"),
-    )
+    __table_args__ = (UniqueConstraint("share_grant_id", name="share_token_directory_grant_key"),)
 
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     household_id: Mapped[uuid.UUID] = mapped_column(nullable=False)

@@ -118,9 +118,38 @@ function New-RandomBase64 {
     return [Convert]::ToBase64String($Bytes).Replace('+', '-').Replace('/', '_')
 }
 
+function Update-EnvironmentSecrets {
+    param([string]$EnvironmentPath)
+    $Content = [IO.File]::ReadAllText($EnvironmentPath)
+    $Values = [ordered]@{
+        DOSEHEARTH_POSTGRES_ADMIN_PASSWORD = New-RandomHex
+        DOSEHEARTH_RUNTIME_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_MIGRATION_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_BACKUP_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_RESTORE_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_MASTER_KEY = New-RandomBase64
+        DOSEHEARTH_BACKUP_PASSPHRASE = New-RandomHex
+        DOSEHEARTH_RELAY_MASTER_KEY = New-RandomBase64
+        DOSEHEARTH_RELAY_CLIENT_TOKENS = New-RandomHex
+    }
+    $Legacy = [regex]::Match($Content, '(?m)^DOSEHEARTH_POSTGRES_PASSWORD=([^\r\n]+)')
+    if ($Legacy.Success) { $Values.DOSEHEARTH_POSTGRES_ADMIN_PASSWORD = $Legacy.Groups[1].Value }
+    foreach ($Name in $Values.Keys) {
+        $Pattern = '(?m)^' + [regex]::Escape($Name) + '=([^\r\n]*)\r?$'
+        $Existing = [regex]::Match($Content, $Pattern)
+        if ($Existing.Success -and $Existing.Groups[1].Value.Trim().Length -gt 0) { continue }
+        $Content = [regex]::Replace($Content, $Pattern, '')
+        $Content = $Content.TrimEnd() + "`n" + $Name + '=' + $Values[$Name] + "`n"
+    }
+    $Temporary = $EnvironmentPath + '.tmp'
+    [IO.File]::WriteAllText($Temporary, $Content, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $Temporary -Destination $EnvironmentPath -Force
+}
+
 function Initialize-Environment {
     $EnvironmentPath = Join-Path $HomePath ".env"
     if (Test-Path $EnvironmentPath) {
+        Update-EnvironmentSecrets $EnvironmentPath
         return
     }
     $Template = Join-Path $HomePath ".env.example"
@@ -159,6 +188,7 @@ function Invoke-Doctor {
         }
     }
     Assert-Manifest $HomePath
+    Initialize-Environment
     Invoke-DockerCompose config --quiet
     Write-Host "DoseHearth setup checks passed for $HomePath"
 }

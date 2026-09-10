@@ -238,9 +238,7 @@ def _table_counts(connection) -> dict[str, int]:
 def _document_storage_keys(connection) -> set[str]:
     if "documents" not in inspect(connection).get_table_names():
         return set()
-    return {
-        str(row[0]) for row in connection.execute(text("SELECT storage_key FROM documents"))
-    }
+    return {str(row[0]) for row in connection.execute(text("SELECT storage_key FROM documents"))}
 
 
 def _sqlite_snapshot_counts(path: Path) -> tuple[dict[str, int], set[str]]:
@@ -321,9 +319,7 @@ def _payload(engine: Engine, target: Path) -> dict[str, Any]:
         if dialect == "sqlite":
             database_name = "database.sqlite3"
             _sqlite_snapshot(engine, root / database_name)
-            database_counts, document_storage_keys = _sqlite_snapshot_counts(
-                root / database_name
-            )
+            database_counts, document_storage_keys = _sqlite_snapshot_counts(root / database_name)
         elif dialect == "postgresql":
             database_name = "database.dump"
             database_counts, document_storage_keys = _postgres_snapshot(
@@ -442,9 +438,7 @@ def _verify_document_companions(
     rows: list[dict[str, Any]],
 ) -> None:
     try:
-        source_master_key = decode_master_key(
-            (root / "master.key").read_text(encoding="ascii")
-        )
+        source_master_key = decode_master_key((root / "master.key").read_text(encoding="ascii"))
     except (OSError, UnicodeError, MasterKeyError) as exc:
         raise BackupError("invalid_master_key", "backup master key is invalid") from exc
 
@@ -457,9 +451,7 @@ def _verify_document_companions(
             digest = str(row["sha256"])
             relative = str(row["storage_key"])
         except (KeyError, TypeError, ValueError) as exc:
-            raise BackupError(
-                "document_metadata", "restored document metadata is invalid"
-            ) from exc
+            raise BackupError("document_metadata", "restored document metadata is invalid") from exc
         if relative != storage_key(household_id, document_id):
             raise BackupError("document_metadata", "restored document storage key is invalid")
         expected_files.add(relative)
@@ -628,17 +620,13 @@ def _verify_postgres(
                 document_rows = (
                     list(
                         connection.execute(
-                            text(
-                                "SELECT id, household_id, sha256, storage_key FROM documents"
-                            )
+                            text("SELECT id, household_id, sha256, storage_key FROM documents")
                         ).mappings()
                     )
                     if "documents" in inspect(connection).get_table_names()
                     else []
                 )
-                _verify_document_companions(
-                    content_root, [dict(row) for row in document_rows]
-                )
+                _verify_document_companions(content_root, [dict(row) for row in document_rows])
         finally:
             disposable.dispose()
     except BackupError:
@@ -686,9 +674,7 @@ def verify_backup(source: Path, passphrase: str, engine: Engine) -> datetime:
         expected_counts = _database_counts(manifest)
         path = root / str(database.get("path", ""))
         if database.get("dialect") == "sqlite":
-            document_rows = _verify_sqlite(
-                path, manifest.get("schema_revision"), expected_counts
-            )
+            document_rows = _verify_sqlite(path, manifest.get("schema_revision"), expected_counts)
             _verify_document_companions(root, document_rows)
         elif database.get("dialect") == "postgresql":
             _verify_postgres(
@@ -713,12 +699,37 @@ def _database_counts(manifest: dict[str, Any]) -> dict[str, int]:
     return dict(raw_counts)
 
 
+def _validate_backup_destination(engine: Engine, destination: Path) -> None:
+    from dosehearth.secrets import _default_key_file
+
+    protected = {Path(os.getenv("DOSEHEARTH_MASTER_KEY_FILE", str(_default_key_file()))).resolve()}
+    if engine.dialect.name == "sqlite" and engine.url.database not in (None, "", ":memory:"):
+        database = Path(engine.url.database).resolve()
+        protected.update(
+            Path(str(database) + suffix) for suffix in ("", "-wal", "-shm", "-journal")
+        )
+    state = os.getenv("DOSEHEARTH_STATE_DIR") or os.getenv("DOSEHEARTH_DATA_DIR")
+    overlaps_state = False
+    if state:
+        state_root = Path(state).expanduser().resolve()
+        overlaps_state = destination.is_relative_to(state_root) and not destination.is_relative_to(
+            state_root / "backups"
+        )
+    if (
+        destination in protected
+        or destination.is_relative_to(document_root().resolve())
+        or overlaps_state
+    ):
+        raise BackupError("unsafe_destination", "backup output overlaps live installation state")
+
+
 def create_verified_backup(
     engine: Engine,
     destination: Path,
     passphrase: str,
 ) -> BackupArtifact:
     destination = destination.expanduser().resolve()
+    _validate_backup_destination(engine, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dosehearth-backup-") as temporary:
         payload = Path(temporary) / "payload.tar.gz"

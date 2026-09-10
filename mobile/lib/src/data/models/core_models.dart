@@ -43,6 +43,7 @@ class MobileRegimen {
     required this.homeTimezone,
     required this.timezoneBehavior,
     this.travelContextUnresolved = false,
+    this.allowedActions,
     this.schedule = const <String, Object?>{},
     this.reminderPolicy = const MobileReminderPolicy(),
     this.instructionsAsWritten,
@@ -72,6 +73,7 @@ class MobileRegimen {
       // on an older server; false is the safe default -- it means "do not
       // claim a travel timezone is missing", never a silently wrong time.
       travelContextUnresolved: json['travel_context_unresolved'] == true,
+      allowedActions: (json['allowed_actions'] as List<Object?>?)?.whereType<String>().toList(),
       reminderPolicy: rawPolicy is Map<Object?, Object?>
           ? MobileReminderPolicy.fromJson(Map<String, Object?>.from(rawPolicy))
           : const MobileReminderPolicy(),
@@ -98,6 +100,9 @@ class MobileRegimen {
   /// an empty occurrence list: a PRN-only or not-yet-due rule also produces
   /// no occurrences and needs no travel context at all.
   final bool travelContextUnresolved;
+  final List<String>? allowedActions;
+
+  bool allowsDoseAction(String action) => allowedActions?.contains(action) ?? true;
   final MobileReminderPolicy reminderPolicy;
   final String? instructionsAsWritten;
   final DateTime? startAt;
@@ -177,6 +182,7 @@ class MobileRegimen {
         'home_timezone': homeTimezone,
         'timezone_behavior': timezoneBehavior,
         'travel_context_unresolved': travelContextUnresolved,
+        'allowed_actions': allowedActions,
         'reminder_policy': reminderPolicy.toJson(),
         'instructions_as_written': instructionsAsWritten,
         'start_at': startAt?.toUtc().toIso8601String(),

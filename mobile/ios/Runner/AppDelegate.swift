@@ -584,23 +584,7 @@ private struct NativeReminderAction {
     // An explicit snooze always earns one follow-up alert. Beyond that, keep
     // the total automatic re-alert count within the regimen policy.
     let snoozeRequestCount = max(1, remainingReAlerts)
-    // Each snooze must use identifiers no earlier snooze of this occurrence
-    // has used. The delivered-marker key and the deterministic server event
-    // ID are both derived from the identifier alone, so restarting at
-    // "...snooze.0" every time means the second snooze is either swallowed
-    // by the first snooze's surviving marker (persistDeliveredNotification
-    // returns early, so the delivery is never recorded or emitted), or --
-    // once a schedule replacement has cleared those markers -- uploaded
-    // under the first delivery's event ID with a different timestamp, which
-    // the server rejects with a 409 that then blocks every later outbox
-    // command. The offset fix in notificationRequests() above does not
-    // reach this loop: it has its own identifier namespace.
-    //
-    // The snooze deadline differs for every snooze of an occurrence, so it
-    // separates the generations without a second persisted counter -- which
-    // matters because this path must keep working when the stored reminder
-    // record is unreadable, exactly when no such counter would exist.
-    let snoozeGeneration = Int64((Date().timeIntervalSince1970 + duration) * 1000)
+    let generation = UUID().uuidString
     cancelPendingRequests(id) {
       for offset in 0..<snoozeRequestCount {
         let content = UNMutableNotificationContent()
@@ -614,7 +598,7 @@ private struct NativeReminderAction {
         ]
         UNUserNotificationCenter.current().add(
           UNNotificationRequest(
-            identifier: "dosehearth.\(id).snooze.\(snoozeGeneration).\(offset)",
+            identifier: "dosehearth.\(id).snooze.\(generation).\(offset)",
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(
               timeInterval: max(1, duration + Double(offset) * snoozeInterval),

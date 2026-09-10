@@ -46,6 +46,7 @@ from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity 
 from dosehearth.models import (
     Account,
     AuditEvent,
+    AuthSession,
     CaregiverAlert,
     DoseEvent,
     Household,
@@ -228,6 +229,7 @@ def occurrences_for_regimen(
                     existing = by_id.get(occurrence.occurrence_id)
                     if existing is None or occurrence.scheduled_at < existing.scheduled_at:
                         by_id[occurrence.occurrence_id] = occurrence
+
             # Travelling east compresses the day, and a slot can fall through
             # every segment. Each segment only keeps occurrences landing
             # inside its own [start, end) window, so when the travel zone is
@@ -400,13 +402,15 @@ def load_routine_anchor(
         )
         .order_by(RoutineAnchorOverride.local_date)
     )
-    actual_events = list(session.scalars(
-        select(RoutineEvent).where(
-            RoutineEvent.household_id == household_id,
-            RoutineEvent.profile_id == profile_id,
-            RoutineEvent.routine_anchor_id == anchor.id,
+    actual_events = list(
+        session.scalars(
+            select(RoutineEvent).where(
+                RoutineEvent.household_id == household_id,
+                RoutineEvent.profile_id == profile_id,
+                RoutineEvent.routine_anchor_id == anchor.id,
+            )
         )
-    ))
+    )
     return DomainRoutineAnchor(
         anchor_id=anchor.id,
         label=anchor.label,
@@ -448,9 +452,7 @@ def build_schedule(
 
     events_by_occurrence = _events_by_occurrence(session, household_id, regimens)
     states_by_occurrence = _states_by_occurrence(session, household_id, regimens)
-    reminder_states_by_occurrence = _reminder_states_by_occurrence(
-        session, household_id, regimens
-    )
+    reminder_states_by_occurrence = _reminder_states_by_occurrence(session, household_id, regimens)
 
     scheduled: list[ScheduledDose] = []
     for regimen in regimens:
@@ -595,9 +597,7 @@ def _effective_taken_times(
         )
     )
     if excluding_occurrence_id is not None:
-        statement = statement.where(
-            OccurrenceState.occurrence_id != excluding_occurrence_id
-        )
+        statement = statement.where(OccurrenceState.occurrence_id != excluding_occurrence_id)
     return list(session.scalars(statement))
 
 
@@ -670,9 +670,7 @@ def _resolve_dose_occurrence(
             nominal_slot=current_event.nominal_slot,
         )
 
-    scheduled_rules = [
-        item for item in plan.rules if not isinstance(item, PrnScheduleRuleV2)
-    ]
+    scheduled_rules = [item for item in plan.rules if not isinstance(item, PrnScheduleRuleV2)]
     if occurrence_kind == "prn" or (occurrence_kind is None and not scheduled_rules):
         # Scheduled identities are UUIDv5 values derived from a logical slot.
         # A PRN administration has no predetermined slot, so an offline client
@@ -680,6 +678,11 @@ def _resolve_dose_occurrence(
         # the two identity spaces disjoint.
         if occurrence_id.version != 4:
             raise ServiceError("PRN occurrence_id must be a freshly generated UUIDv4")
+        if occurred_at < regimen.start_at or any(
+            boundary is not None and occurred_at >= boundary
+            for boundary in (regimen.end_at, regimen.stopped_at)
+        ):
+            raise ServiceError("PRN administration is outside the regimen effective period")
         prn_rule = _select_prn_rule(plan, rule_id)
         if dose_variant_id is not None and dose_variant_id != prn_rule.dose_variant_id:
             raise ServiceError("dose_variant_id does not match the selected PRN rule")
@@ -754,6 +757,16 @@ def record_dose(
     client replaying its outbox cannot double-log a dose.
     """
 
+    # Share the regimen lock with reminder advancement, including the first
+    # dose resolution when there is no occurrence-state row to lock yet.
+    session.scalar(
+        select(Regimen.id)
+        .where(
+            Regimen.id == regimen.id,
+            Regimen.household_id == household_id,
+        )
+        .with_for_update()
+    )
     existing_by_id = session.get(DoseEvent, event_id) if event_id is not None else None
     if existing_by_id is not None:
         same_request = (
@@ -761,18 +774,11 @@ def record_dose(
             and existing_by_id.device_id == device_id
             and existing_by_id.regimen_id == regimen.id
             and existing_by_id.occurrence_id == occurrence_id
-            and (
-                occurrence_kind is None
-                or existing_by_id.occurrence_kind == occurrence_kind
-            )
+            and (occurrence_kind is None or existing_by_id.occurrence_kind == occurrence_kind)
             and (rule_id is None or existing_by_id.rule_id == rule_id)
-            and (
-                dose_variant_id is None
-                or existing_by_id.dose_variant_id == dose_variant_id
-            )
+            and (dose_variant_id is None or existing_by_id.dose_variant_id == dose_variant_id)
             and existing_by_id.action == action
-            and existing_by_id.occurred_at.astimezone(UTC)
-            == occurred_at.astimezone(UTC)
+            and existing_by_id.occurred_at.astimezone(UTC) == occurred_at.astimezone(UTC)
             and existing_by_id.note == note
         )
         if not same_request:
@@ -782,8 +788,7 @@ def record_dose(
             )
         return RecordedDose(
             event=existing_by_id,
-            inventory_applied=existing_by_id.inventory_status
-            in {"applied", "compensated"},
+            inventory_applied=existing_by_id.inventory_status in {"applied", "compensated"},
             duplicate=True,
         )
 
@@ -807,10 +812,15 @@ def record_dose(
             # a new write or making invalid aliases bypass the conflict check.
             with suppress(ServiceError):
                 occurrence_id = _resolve_dose_occurrence(
-                    session, regimen, occurrence_id=occurrence_id,
-                    occurrence_kind=occurrence_kind, rule_id=rule_id,
-                    dose_variant_id=dose_variant_id, scheduled_at=scheduled_at,
-                    occurred_at=occurred_at, current_event=None,
+                    session,
+                    regimen,
+                    occurrence_id=occurrence_id,
+                    occurrence_kind=occurrence_kind,
+                    rule_id=rule_id,
+                    dose_variant_id=dose_variant_id,
+                    scheduled_at=scheduled_at,
+                    occurred_at=occurred_at,
+                    current_event=None,
                 ).occurrence_id
         same_request = (
             existing.regimen_id == regimen.id
@@ -859,18 +869,25 @@ def record_dose(
         # canonical state so both clients share revisions and stock effects.
         occurrence_id = resolved.occurrence_id
         state = session.scalar(
-            select(OccurrenceState).where(
+            select(OccurrenceState)
+            .where(
                 OccurrenceState.household_id == household_id,
                 OccurrenceState.occurrence_id == occurrence_id,
-            ).with_for_update()
+            )
+            .with_for_update()
         )
         current_event = session.get(DoseEvent, state.current_event_id) if state else None
         if current_event is not None:
             resolved = _resolve_dose_occurrence(
-                session, regimen, occurrence_id=occurrence_id,
-                occurrence_kind=occurrence_kind, rule_id=rule_id,
-                dose_variant_id=dose_variant_id, scheduled_at=scheduled_at,
-                occurred_at=occurred_at, current_event=current_event,
+                session,
+                regimen,
+                occurrence_id=occurrence_id,
+                occurrence_kind=occurrence_kind,
+                rule_id=rule_id,
+                dose_variant_id=dose_variant_id,
+                scheduled_at=scheduled_at,
+                occurred_at=occurred_at,
+                current_event=current_event,
             )
     current_revision = state.revision if state is not None else 0
     if expected_revision != current_revision:
@@ -891,9 +908,7 @@ def record_dose(
         session.execute(
             select(Regimen.id).where(Regimen.id == regimen.id).with_for_update()
         ).first()
-        prn_rule = _select_prn_rule(
-            parse_schedule_plan(regimen.schedule_rule), resolved.rule_id
-        )
+        prn_rule = _select_prn_rule(parse_schedule_plan(regimen.schedule_rule), resolved.rule_id)
         decision = evaluate_prn_policy(
             prn_rule.to_domain(),
             _effective_taken_times(
@@ -906,9 +921,7 @@ def record_dose(
         )
         if not decision.permitted:
             next_at = (
-                decision.next_permitted_at.isoformat()
-                if decision.next_permitted_at
-                else "unknown"
+                decision.next_permitted_at.isoformat() if decision.next_permitted_at else "unknown"
             )
             raise ServiceError(
                 "this dose exceeds the recorded as-needed limit "
@@ -942,7 +955,10 @@ def record_dose(
     _flush_dose_transition(session)
 
     previous_action = current_event.action if current_event is not None else None
-    if action == "taken" and previous_action != "taken":
+    consuming_actions = parse_schedule_plan(regimen.schedule_rule).inventory_consuming_actions
+    consumes = action in consuming_actions
+    previously_consumed = previous_action in consuming_actions
+    if consumes and not previously_consumed:
         event.inventory_status = _consume_for_dose(
             session,
             household_id,
@@ -950,7 +966,7 @@ def record_dose(
             resolved.variant,
             event,
         )
-    elif action != "taken" and previous_action == "taken":
+    elif not consumes and previously_consumed:
         event.inventory_status = _compensate_for_dose(
             session,
             household_id,
@@ -960,7 +976,7 @@ def record_dose(
                 state.inventory_status if state is not None else "not_required"
             ),
         )
-    elif action == "taken" and state is not None:
+    elif consumes and state is not None:
         event.inventory_status = state.inventory_status
 
     if state is None:
@@ -1096,9 +1112,7 @@ def record_reminder_interaction(
 ) -> RecordedReminderInteraction:
     """Persist a reminder action without resolving the medicine occurrence."""
 
-    existing_by_id = (
-        session.get(ReminderInteraction, event_id) if event_id is not None else None
-    )
+    existing_by_id = session.get(ReminderInteraction, event_id) if event_id is not None else None
     if existing_by_id is not None:
         same_request = (
             existing_by_id.household_id == household_id
@@ -1106,15 +1120,13 @@ def record_reminder_interaction(
             and existing_by_id.regimen_id == regimen.id
             and existing_by_id.occurrence_id == occurrence_id
             and existing_by_id.interaction == interaction
-            and existing_by_id.occurred_at.astimezone(UTC)
-            == occurred_at.astimezone(UTC)
+            and existing_by_id.occurred_at.astimezone(UTC) == occurred_at.astimezone(UTC)
             and (
                 (existing_by_id.snooze_until is None and snooze_until is None)
                 or (
                     existing_by_id.snooze_until is not None
                     and snooze_until is not None
-                    and existing_by_id.snooze_until.astimezone(UTC)
-                    == snooze_until.astimezone(UTC)
+                    and existing_by_id.snooze_until.astimezone(UTC) == snooze_until.astimezone(UTC)
                 )
             )
         )
@@ -1151,8 +1163,7 @@ def record_reminder_interaction(
                 or (
                     existing.snooze_until is not None
                     and snooze_until is not None
-                    and existing.snooze_until.astimezone(UTC)
-                    == snooze_until.astimezone(UTC)
+                    and existing.snooze_until.astimezone(UTC) == snooze_until.astimezone(UTC)
                 )
             )
         )
@@ -1171,9 +1182,7 @@ def record_reminder_interaction(
             raise ServiceError("reminder state is missing", status_code=409)
         return RecordedReminderInteraction(existing, state, True)
 
-    occurrence = _scheduled_occurrence_for_reminder(
-        session, regimen, occurrence_id, scheduled_at
-    )
+    occurrence = _scheduled_occurrence_for_reminder(session, regimen, occurrence_id, scheduled_at)
     state = session.scalar(
         select(ReminderState)
         .where(
@@ -1217,9 +1226,7 @@ def record_reminder_interaction(
     next_alert_at: datetime | None = None
     re_alert_count = state.re_alert_count if state is not None else 0
     terminal_status = (
-        state.status
-        if state is not None and state.status in {"acknowledged", "resolved"}
-        else None
+        state.status if state is not None and state.status in {"acknowledged", "resolved"} else None
     )
     status = "resolved" if dose_state is not None else (terminal_status or "due")
     if dose_state is not None or terminal_status is not None:
@@ -1230,9 +1237,7 @@ def record_reminder_interaction(
     elif interaction == "re_alerted":
         re_alert_count += 1
         if re_alert_count < policy.max_re_alerts:
-            next_alert_at = occurred_at + timedelta(
-                minutes=policy.re_alert_interval_minutes
-            )
+            next_alert_at = occurred_at + timedelta(minutes=policy.re_alert_interval_minutes)
     elif re_alert_count < policy.max_re_alerts:
         next_alert_at = occurred_at + timedelta(minutes=policy.re_alert_interval_minutes)
     state_snoozed_until = snooze_until if status == "snoozed" else None
@@ -1289,6 +1294,8 @@ def _subscription_can_receive(
     alert: CaregiverAlert,
     moment: datetime,
 ) -> bool:
+    if not _subscription_session_is_usable(session, subscription, moment):
+        return False
     membership = session.scalar(
         select(Membership).where(
             Membership.household_id == subscription.household_id,
@@ -1314,16 +1321,27 @@ def _subscription_can_receive(
             ProfileAccessGrant.profile_id == alert.profile_id,
             ProfileAccessGrant.revoked_at.is_(None),
             ProfileAccessGrant.valid_from <= moment,
-            (
-                ProfileAccessGrant.expires_at.is_(None)
-                | (ProfileAccessGrant.expires_at > moment)
-            ),
+            (ProfileAccessGrant.expires_at.is_(None) | (ProfileAccessGrant.expires_at > moment)),
         )
     )
+    return bool(grant and "view_attention" in grant.actions and "doses" in grant.record_categories)
+
+
+def _subscription_session_is_usable(
+    session: Session,
+    subscription: PushSubscription,
+    moment: datetime,
+) -> bool:
+    """Keep a push grant within the session that registered the device."""
+
+    if subscription.auth_session_id is None:
+        return False
+    auth_session = session.get(AuthSession, subscription.auth_session_id)
     return bool(
-        grant
-        and "view_attention" in grant.actions
-        and "doses" in grant.record_categories
+        auth_session
+        and auth_session.account_id == subscription.account_id
+        and auth_session.household_id == subscription.household_id
+        and auth_session.is_usable(moment)
     )
 
 
@@ -1399,11 +1417,7 @@ def _queue_alert_deliveries(
     settings = session.get(NotificationSettings, alert.household_id)
     queued = 0
     if "push" in policy.channels:
-        push_ready = bool(
-            settings
-            and settings.relay_mode != "disabled"
-            and settings.relay_url
-        )
+        push_ready = bool(settings and settings.relay_mode != "disabled" and settings.relay_url)
         subscriptions = [
             item
             for item in session.scalars(
@@ -1451,9 +1465,7 @@ def _queue_alert_deliveries(
         if smtp_ready and settings is not None:
             _cancel_configuration_placeholder(session, alert, "smtp")
             for recipient in settings.smtp_recipients:
-                queued += int(
-                    _add_delivery(session, alert, "smtp", recipient, moment)
-                )
+                queued += int(_add_delivery(session, alert, "smtp", recipient, moment))
         else:
             _add_delivery(
                 session,
@@ -1465,9 +1477,7 @@ def _queue_alert_deliveries(
             )
 
     if "webhook" in policy.channels:
-        webhook_ready = bool(
-            settings and settings.webhook_enabled and settings.webhook_url
-        )
+        webhook_ready = bool(settings and settings.webhook_enabled and settings.webhook_url)
         if webhook_ready and settings is not None and settings.webhook_url is not None:
             _cancel_configuration_placeholder(session, alert, "webhook")
             queued += int(
@@ -1500,6 +1510,19 @@ def advance_reminders(
     """Advance unresolved occurrences into the caregiver Attention inbox."""
 
     moment = now or datetime.now(UTC)
+    # Take locks in a stable order before touching reminder or alert rows.
+    # Dose recording uses the same lock order and cannot race an escalation
+    # created from a projection that predates the committed dose outcome.
+    list(
+        session.scalars(
+            select(Regimen.id)
+            .where(
+                Regimen.household_id == household_id,
+            )
+            .order_by(Regimen.id)
+            .with_for_update()
+        )
+    )
     alerts_resolved = 0
     open_alerts = list(
         session.scalars(
@@ -1509,21 +1532,21 @@ def advance_reminders(
             )
         )
     )
-    resolved_ids = set(
-        session.scalars(
-            select(OccurrenceState.occurrence_id).where(
-                OccurrenceState.household_id == household_id,
-                OccurrenceState.occurrence_id.in_(
-                    [item.occurrence_id for item in open_alerts]
-                ),
+    resolved_ids = (
+        set(
+            session.scalars(
+                select(OccurrenceState.occurrence_id).where(
+                    OccurrenceState.household_id == household_id,
+                    OccurrenceState.occurrence_id.in_([item.occurrence_id for item in open_alerts]),
+                )
             )
         )
-    ) if open_alerts else set()
+        if open_alerts
+        else set()
+    )
     for alert in open_alerts:
         if alert.occurrence_id in resolved_ids:
-            _resolve_reminder_after_dose(
-                session, household_id, alert.occurrence_id, moment
-            )
+            _resolve_reminder_after_dose(session, household_id, alert.occurrence_id, moment)
             alerts_resolved += 1
 
     household = session.get(Household, household_id)
@@ -1551,6 +1574,16 @@ def advance_reminders(
     deliveries_queued = 0
     for item in scheduled:
         if item.recorded_action is not None:
+            continue
+        if (
+            session.scalar(
+                select(OccurrenceState.current_event_id).where(
+                    OccurrenceState.household_id == household_id,
+                    OccurrenceState.occurrence_id == item.occurrence.occurrence_id,
+                )
+            )
+            is not None
+        ):
             continue
         policy = parse_reminder_policy(item.regimen.reminder_policy)
         if not policy.enabled or item.occurrence.scheduled_at > moment:
@@ -1614,9 +1647,7 @@ def advance_reminders(
                 {"occurrence_id": str(alert.occurrence_id)},
             )
         if alert.status == "open":
-            deliveries_queued += _queue_alert_deliveries(
-                session, alert, policy, moment
-            )
+            deliveries_queued += _queue_alert_deliveries(session, alert, policy, moment)
             if not was_notified:
                 state.status = "notified"
                 state.revision += 1
@@ -1812,7 +1843,12 @@ def _compensate_for_dose(
         return (
             "not_required"
             if previous_inventory_status
-            in {"not_required", "needs_stock_reconciliation", "conversion_error"}
+            in {
+                "not_required",
+                "needs_stock_reconciliation",
+                "conversion_error",
+                "manually_reconciled",
+            }
             else "compensation_error"
         )
 
@@ -1872,6 +1908,9 @@ def _regimen_consumption_events(
     canonical_unit: str,
     window_start: datetime,
     window_end: datetime,
+    *,
+    rule_ids: set[UUID] | None = None,
+    exclude_resolved: bool = False,
 ) -> list[tuple[datetime, Decimal]]:
     """Each of a regimen's scheduled occurrences in the window, as a
     (scheduled_at, canonical-unit quantity) event -- the actual, possibly
@@ -1890,29 +1929,23 @@ def _regimen_consumption_events(
     occurrences = occurrences_for_regimen(
         session, regimen, window_start, window_end, now=window_start
     )
-    # The dashboard lets a household resolve an occurrence before its
-    # scheduled instant, so a window that starts at "now" can still contain
-    # occurrences that are already decided. Projecting those as future
-    # consumption counts a taken dose twice -- it already reduced the stock
-    # this forecast starts from -- and subtracts a skipped dose that consumes
-    # nothing at all, in both cases predicting an early runout. Anything with
-    # an authoritative OccurrenceState is settled: its effect on stock is
-    # already recorded, or explicitly flagged for a human, and it will never
-    # be consumed again.
-    resolved_ids: set[UUID] = set()
-    projected_ids = [occurrence.occurrence_id for occurrence in occurrences]
-    if projected_ids:
-        resolved_ids = set(
+    resolved_ids = (
+        set(
             session.scalars(
                 select(OccurrenceState.occurrence_id).where(
                     OccurrenceState.household_id == regimen.household_id,
-                    OccurrenceState.occurrence_id.in_(projected_ids),
+                    OccurrenceState.regimen_id == regimen.id,
                 )
             )
         )
+        if exclude_resolved
+        else set()
+    )
     events: list[tuple[datetime, Decimal]] = []
     for occurrence in occurrences:
         if occurrence.occurrence_id in resolved_ids:
+            continue
+        if rule_ids is not None and occurrence.rule_id not in rule_ids:
             continue
         variant = plan.variant(occurrence.dose_variant)
         try:
@@ -1931,6 +1964,9 @@ def projected_daily_use(
     medication_id: UUID,
     *,
     profile_ids: set[UUID] | None = None,
+    as_of: datetime | None = None,
+    continuing_after: datetime | None = None,
+    exclude_resolved: bool = True,
 ) -> Decimal:
     """Canonical-unit daily consumption over a 90-day schedule horizon.
 
@@ -1938,7 +1974,7 @@ def projected_daily_use(
     back to something the household entered.
     """
 
-    now = datetime.now(UTC)
+    now = as_of or datetime.now(UTC)
     window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
@@ -1963,8 +1999,27 @@ def projected_daily_use(
     total = Decimal(0)
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
+        continuing_rules = (
+            None
+            if continuing_after is None
+            else {
+                rule.rule_id
+                for rule in plan.rules
+                if _regimen_schedule_may_continue_past(
+                    regimen, plan.model_copy(update={"rules": [rule]}), continuing_after
+                )
+            }
+        )
         events = _regimen_consumption_events(
-            session, regimen, plan, graph, medication.canonical_unit, now, window_end
+            session,
+            regimen,
+            plan,
+            graph,
+            medication.canonical_unit,
+            now,
+            window_end,
+            rule_ids=continuing_rules,
+            exclude_resolved=exclude_resolved,
         )
         if not events:
             continue
@@ -2088,7 +2143,14 @@ def _scheduled_consumption_events(
         plan = parse_schedule_plan(regimen.schedule_rule)
         events.extend(
             _regimen_consumption_events(
-                session, regimen, plan, graph, medication.canonical_unit, now, window_end
+                session,
+                regimen,
+                plan,
+                graph,
+                medication.canonical_unit,
+                now,
+                window_end,
+                exclude_resolved=True,
             )
         )
         if not continues_beyond_horizon and _regimen_schedule_may_continue_past(
@@ -2123,15 +2185,9 @@ def _forecastability(
         for item in session.scalars(statement)
         if item.is_active_at(moment)
     ]
-    has_prn = any(
-        isinstance(rule, PrnScheduleRuleV2)
-        for plan in plans
-        for rule in plan.rules
-    )
+    has_prn = any(isinstance(rule, PrnScheduleRuleV2) for plan in plans for rule in plan.rules)
     has_scheduled = any(
-        not isinstance(rule, PrnScheduleRuleV2)
-        for plan in plans
-        for rule in plan.rules
+        not isinstance(rule, PrnScheduleRuleV2) for plan in plans for rule in plan.rules
     )
     if has_prn and has_scheduled:
         return "scheduled_only_prn_excluded"
@@ -2173,7 +2229,19 @@ def forecast_medication(
         )
         for lot in lots
     ]
-    daily = projected_daily_use(session, household_id, medication.id, profile_ids=profile_ids)
+    daily = projected_daily_use(
+        session, household_id, medication.id, profile_ids=profile_ids, as_of=moment
+    )
+    horizon_end = moment + timedelta(days=_FORECAST_HORIZON_DAYS)
+    tail_daily = projected_daily_use(
+        session,
+        household_id,
+        medication.id,
+        profile_ids=profile_ids,
+        as_of=moment,
+        continuing_after=horizon_end,
+        exclude_resolved=False,
+    )
     forecastability = _forecastability(
         session,
         household_id,
@@ -2196,6 +2264,8 @@ def forecast_medication(
             expiry_warning_days=expiry_warning_days,
             scheduled_consumption=scheduled_consumption,
             schedule_continues_beyond_events=schedule_continues_beyond_events,
+            post_horizon_daily_use=tail_daily,
+            scheduled_horizon_end=horizon_end,
         )
     except ValueError as error:
         raise ServiceError(str(error)) from error

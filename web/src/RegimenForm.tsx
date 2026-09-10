@@ -8,6 +8,7 @@ import {
   type ReminderChannel,
   type RoutineAnchor,
   type SchedulePlanV2,
+  type DoseAction,
   type ScheduleRuleV2,
 } from "./api";
 
@@ -199,6 +200,9 @@ export function AddRegimenDialog({
   const [maxReAlerts, setMaxReAlerts] = useState("2");
   const [escalationAfterMinutes, setEscalationAfterMinutes] = useState("90");
   const [reminderChannels, setReminderChannels] = useState<ReminderChannel[]>(["in_app"]);
+
+
+  const [consumingActions, setConsumingActions] = useState<DoseAction[]>(["taken"]);
   const [acknowledgeConcurrent, setAcknowledgeConcurrent] = useState(false);
   const [preview, setPreview] = useState<OccurrencePreview[]>([]);
   const [previewVariantLabels, setPreviewVariantLabels] = useState<Record<string, string>>({});
@@ -228,6 +232,7 @@ export function AddRegimenDialog({
     setPreviewVariantLabels({});
     setPreviewError(null);
   }, [
+    consumingActions,
     profileId,
     medicationId,
     kind,
@@ -297,7 +302,7 @@ export function AddRegimenDialog({
 
     if (kind === "alternating") {
       return {
-        version: 2,
+        version: 2, inventory_consuming_actions: consumingActions,
         dose_variants: [
           baseVariant(),
           {
@@ -331,7 +336,7 @@ export function AddRegimenDialog({
     if (kind === "taper") {
       let cursor = startDate;
       return {
-        version: 2,
+        version: 2, inventory_consuming_actions: consumingActions,
         dose_variants: phases.map((phase) => ({
           variant_id: phase.id,
           label: phase.label.trim(),
@@ -341,9 +346,12 @@ export function AddRegimenDialog({
           inventory_unit: phase.inventoryUnit.trim(),
         })),
         rules: phases.map((phase) => {
-          const duration = Number.parseInt(phase.days, 10);
+          const duration = Number(phase.days);
+          if (!Number.isInteger(duration) || duration <= 0) {
+            throw new Error("Each taper phase must last a positive whole number of days.");
+          }
           const activeFrom = cursor;
-          const activeUntil = addDays(cursor, Math.max(duration - 1, 0));
+          const activeUntil = addDays(cursor, duration - 1);
           cursor = addDays(cursor, duration);
           return {
             kind: "calendar" as const,
@@ -409,7 +417,7 @@ export function AddRegimenDialog({
                 : { kind: "daily" as const, anchor_date: startDate };
       rule = calendarRule({ ...common, recurrence });
     }
-    return { version: 2, dose_variants: [baseVariant()], rules: [rule] };
+    return { version: 2, inventory_consuming_actions: consumingActions, dose_variants: [baseVariant()], rules: [rule] };
   }
 
   function behavior(): "home" | "travel_local" | "elapsed" {
@@ -614,11 +622,19 @@ export function AddRegimenDialog({
           {kind === "prn" && <fieldset className="dialog-fieldset"><legend>Limits exactly as prescribed</legend><div className="field-row two-column"><label>Maximum doses<input value={maxDoses} onChange={(event) => setMaxDoses(event.target.value)} inputMode="numeric" required /></label><label>Rolling window (hours)<input value={windowHours} onChange={(event) => setWindowHours(event.target.value)} inputMode="decimal" required /></label></div><label>Minimum gap (hours)<input value={minimumGap} onChange={(event) => setMinimumGap(event.target.value)} inputMode="decimal" /></label></fieldset>}
           {kind === "cycle" && <fieldset className="dialog-fieldset"><legend>Cycle</legend><div className="field-row two-column"><label>Days on<input value={cycleOnDays} onChange={(event) => setCycleOnDays(event.target.value)} inputMode="numeric" required /></label><label>Days off<input value={cycleOffDays} onChange={(event) => setCycleOffDays(event.target.value)} inputMode="numeric" required /></label></div></fieldset>}
           {kind === "alternating" && <fieldset className="dialog-fieldset"><legend>Alternate-day dose</legend><div className="field-row two-column"><label>Prescribed amount<input value={alternateQuantity} onChange={(event) => setAlternateQuantity(event.target.value)} inputMode="decimal" required /></label><label>Inventory amount<input value={alternateInventoryQuantity} onChange={(event) => setAlternateInventoryQuantity(event.target.value)} inputMode="decimal" required /></label></div><small className="field-hint">Uses the prescribed and inventory units from the standard dose above.</small></fieldset>}
-          {kind === "taper" && <fieldset className="dialog-fieldset"><legend>Phases</legend>{phases.map((phase, index) => <div className="phase-card" key={phase.id}><div className="field-row two-column"><label>Phase label<input value={phase.label} onChange={(event) => updatePhase(index, { label: event.target.value })} /></label><label>Days<input value={phase.days} onChange={(event) => updatePhase(index, { days: event.target.value })} inputMode="numeric" /></label></div><div className="field-row two-column"><label>Prescribed amount<span className="field-row"><input value={phase.prescribedQuantity} onChange={(event) => updatePhase(index, { prescribedQuantity: event.target.value })} /><input aria-label={`Phase ${index + 1} prescribed unit`} value={phase.prescribedUnit} onChange={(event) => updatePhase(index, { prescribedUnit: event.target.value })} /></span></label><label>Inventory amount<span className="field-row"><input value={phase.inventoryQuantity} onChange={(event) => updatePhase(index, { inventoryQuantity: event.target.value })} /><input aria-label={`Phase ${index + 1} inventory unit`} value={phase.inventoryUnit} onChange={(event) => updatePhase(index, { inventoryUnit: event.target.value })} /></span></label></div>{phases.length > 1 && <button type="button" onClick={() => setPhases((current) => current.filter((_, phaseIndex) => phaseIndex !== index))}>Remove phase</button>}</div>)}<button type="button" onClick={() => setPhases((current) => [...current, newPhase(current.length, selectedMedication())])}>＋ Add phase</button></fieldset>}
+          {kind === "taper" && <fieldset className="dialog-fieldset"><legend>Phases</legend>{phases.map((phase, index) => <div className="phase-card" key={phase.id}><div className="field-row two-column"><label>Phase label<input value={phase.label} onChange={(event) => updatePhase(index, { label: event.target.value })} /></label><label>Days<input type="number" min="1" step="1" required value={phase.days} onChange={(event) => updatePhase(index, { days: event.target.value })} inputMode="numeric" /></label></div><div className="field-row two-column"><label>Prescribed amount<span className="field-row"><input value={phase.prescribedQuantity} onChange={(event) => updatePhase(index, { prescribedQuantity: event.target.value })} /><input aria-label={`Phase ${index + 1} prescribed unit`} value={phase.prescribedUnit} onChange={(event) => updatePhase(index, { prescribedUnit: event.target.value })} /></span></label><label>Inventory amount<span className="field-row"><input value={phase.inventoryQuantity} onChange={(event) => updatePhase(index, { inventoryQuantity: event.target.value })} /><input aria-label={`Phase ${index + 1} inventory unit`} value={phase.inventoryUnit} onChange={(event) => updatePhase(index, { inventoryUnit: event.target.value })} /></span></label></div>{phases.length > 1 && <button type="button" onClick={() => setPhases((current) => current.filter((_, phaseIndex) => phaseIndex !== index))}>Remove phase</button>}</div>)}<button type="button" onClick={() => setPhases((current) => [...current, newPhase(current.length, selectedMedication())])}>＋ Add phase</button></fieldset>}
 
           {!(["elapsed_interval", "prn"] as ScheduleKind[]).includes(kind) && <label>Skip dates (optional, comma separated)<input value={excludedDates} onChange={(event) => setExcludedDates(event.target.value)} placeholder="2026-12-25" /></label>}
           <div className="field-row two-column"><label>Effective from<input type="datetime-local" value={startAt} onChange={(event) => setStartAt(event.target.value)} required /></label><label>Effective until (optional)<input type="datetime-local" value={endAt} onChange={(event) => setEndAt(event.target.value)} /></label></div>
           {kind !== "elapsed_interval" && <div className="field-row two-column"><label>Home timezone<input value={timezone} onChange={(event) => setTimezone(event.target.value)} required /></label><label>Timezone policy<select value={timezoneBehavior} onChange={(event) => setTimezoneBehavior(event.target.value as "home" | "travel_local")}><option value="home">Keep home clock</option><option value="travel_local">Follow verified travel context</option></select></label></div>}
+          <fieldset className="dialog-fieldset">
+            <legend>Outcomes that consume the recorded inventory amount</legend>
+            <p>Enter the stock handling specified for this prescription. Corrections reverse stock only when the new outcome no longer consumes it.</p>
+            {(["taken", "skipped", "refused", "held", "vomited", "other"] as DoseAction[]).map((action) =>
+              <label key={action}><input type="checkbox" checked={consumingActions.includes(action)} disabled={action === "taken"}
+                onChange={(event) => setConsumingActions((current) => event.target.checked ? [...current, action] : current.filter((item) => item !== action))} />{action}</label>,
+            )}
+          </fieldset>
           <label>Instructions exactly as written<textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} maxLength={1000} /></label>
 
           <fieldset className="dialog-fieldset">

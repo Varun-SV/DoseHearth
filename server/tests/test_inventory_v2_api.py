@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dosehearth import services
@@ -275,3 +277,56 @@ def test_forecast_ignores_an_occurrence_already_resolved_ahead_of_its_slot(
     assert Decimal(after.json()["projected_daily_use"]) < Decimal(
         baseline.json()["projected_daily_use"]
     )
+
+
+@pytest.mark.parametrize("action", ["taken", "skipped"])
+def test_forecast_does_not_consume_an_early_resolved_dose_again(
+    client: TestClient, household: dict, action: str,
+) -> None:
+    now = datetime.now(UTC)
+    start = now + timedelta(hours=1)
+    medication = client.post(
+        "/api/v1/medications", headers=household["headers"],
+        json={"exact_wording": "Forecast regression", "canonical_unit": "tablet"},
+    ).json()
+    lot = client.post(
+        "/api/v1/inventory/lots", headers=household["headers"],
+        json={"medication_id": medication["id"], "quantity": "1", "canonical_unit": "tablet"},
+    )
+    assert lot.status_code == 201, lot.text
+    regimen = client.post(
+        "/api/v1/regimens", headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"], "medication_id": medication["id"],
+            "schedule_rule": {"kind": "interval", "anchor_utc": start.isoformat(),
+                              "every_hours": "24"},
+            "dose_quantity": "1", "dose_unit": "tablet", "home_timezone": "UTC",
+            "timezone_behavior": "elapsed", "start_at": start.isoformat(),
+            "end_at": (start + timedelta(days=1, minutes=1)).isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+    schedule = client.get(
+        "/api/v1/schedule", headers=household["headers"],
+        params={"window_start": now.isoformat(),
+                "window_end": (now + timedelta(days=2)).isoformat()},
+    ).json()
+    assert len(schedule) == 2
+    target = schedule[0]
+    resolved = client.post(
+        "/api/v1/doses", headers=household["headers"],
+        json={
+            "regimen_id": regimen.json()["id"], "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled", "scheduled_at": target["scheduled_at"],
+            "expected_revision": 0, "action": action, "occurred_at": now.isoformat(),
+            "device_id": str(uuid4()), "device_sequence": 1,
+        },
+    )
+    assert resolved.status_code == 201, resolved.text
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{medication['id']}", headers=household["headers"],
+    ).json()
+    if action == "taken":
+        assert forecast["projected_runout_at"] == schedule[1]["scheduled_at"]
+    else:
+        assert forecast["projected_runout_at"] is None

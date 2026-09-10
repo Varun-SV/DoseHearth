@@ -893,6 +893,8 @@ def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
     returns ``None`` for those and the caller leaves them untouched.
     """
 
+    if set(plan.get("inventory_consuming_actions", ["taken"])) != {"taken"}:
+        return None
     rules = plan.get("rules")
     if not isinstance(rules, list) or len(rules) != 1:
         return None
@@ -1119,7 +1121,26 @@ def _reject_v2_only_dose_actions() -> None:
         )
 
 
+def _reject_revised_prn_history() -> None:
+    events = sa.table(
+        "dose_events", sa.column("regimen_id", sa.Uuid()),
+        sa.column("occurrence_kind", sa.String()), sa.column("revision", sa.Integer()),
+    )
+    revised = op.get_bind().scalar(
+        sa.select(events.c.regimen_id).where(
+            events.c.occurrence_kind == "prn", events.c.revision > 1
+        ).limit(1)
+    )
+    if revised is not None:
+        raise RuntimeError(
+            "cannot downgrade: revised PRN history requires occurrence_states; "
+            "V1 would count superseded administrations toward PRN limits"
+        )
+
+
 def downgrade() -> None:
+    _reject_revised_prn_history()
+    _reject_v2_only_dose_actions()
     # Reverse the schedule_rule rewrite and dose-event occurrence remapping
     # this migration's upgrade() performed, before the V2-only columns and
     # tables they depend on are dropped below. The previous (V1)

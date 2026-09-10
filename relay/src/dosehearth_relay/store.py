@@ -115,6 +115,7 @@ class RelayStore:
     def register(self, client_id: str, platform: str, provider_token: str) -> str:
         digest = self._token_digest(platform, provider_token)
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 "SELECT handle FROM subscriptions "
                 "WHERE client_id = ? AND platform = ? AND token_digest = ?",
