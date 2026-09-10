@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from unittest import TestCase
 from uuid import UUID
@@ -150,4 +150,26 @@ class ForecastTests(TestCase):
         self.assertEqual(result.days_remaining, Decimal("11.25"))
         self.assertEqual(
             result.projected_runout_at, datetime(2026, 8, 12, 18, 0, tzinfo=UTC)
+        )
+
+    def test_tail_rate_is_interleaved_with_a_known_finite_event(self) -> None:
+        as_of = datetime(2026, 8, 1, tzinfo=UTC)
+        result = forecast_runout(
+            [StockLot(LOT_A, Decimal("3"), "tablet")],
+            Decimal("0"),
+            "tablet",
+            ConversionGraph(),
+            as_of=as_of,
+            scheduled_consumption=[
+                (as_of + timedelta(days=20), Decimal("1")),
+            ],
+            schedule_continues_beyond_events=True,
+            post_horizon_daily_use=Decimal("0.1"),
+            scheduled_horizon_end=as_of + timedelta(days=10),
+        )
+
+        self.assertEqual(result.days_remaining, Decimal("30"))
+        self.assertEqual(
+            result.projected_runout_at,
+            as_of + timedelta(days=30),
         )
