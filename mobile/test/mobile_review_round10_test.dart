@@ -89,12 +89,15 @@ class _UnusedWriteApi implements DoseHearthDataApi, DoseHearthWriteApi {
 class _CapturingReminderGateway implements ReminderGateway {
   String? capturedOccurrenceId;
   Duration? capturedDuration;
+  final List<String> cancelledOccurrenceIds = <String>[];
 
   @override
   Future<void> replaceSchedule(List<ReminderOccurrence> occurrences) async {}
 
   @override
-  Future<void> cancelOccurrence(String occurrenceId) async {}
+  Future<void> cancelOccurrence(String occurrenceId) async {
+    cancelledOccurrenceIds.add(occurrenceId);
+  }
 
   @override
   Future<void> snoozeOccurrence(String occurrenceId, Duration duration) async {
@@ -268,5 +271,117 @@ void main() {
     // "now" happened to be when the drain finally ran.
     expect(pending.single.occurredAt, actualTap);
     controller.dispose();
+  });
+
+  test(
+      'a delegated grant lapsing offline narrows the cached scope without ending the session',
+      () async {
+    // A caregiver holds two grants: profile-1 expired an hour ago while this
+    // device was offline, profile-2 has no deadline at all. The lapsed grant
+    // must take its own profile's records and reminders with it and nothing
+    // else -- the session and the still-valid grant survive, because a grant
+    // is revocable independently of sign-out.
+    final FakeSecureStore store = FakeSecureStore();
+    final MobileSnapshotCache cache = MobileSnapshotCache(store);
+    final DateTime now = DateTime.now().toUtc();
+    final AuthSession session = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1', 'profile-2'],
+      capabilities: <ProfileCapability>[
+        ProfileCapability(
+          profileId: 'profile-1',
+          actions: const <String>['log_dose'],
+          recordCategories: const <String>['doses'],
+          expiresAt: now.subtract(const Duration(hours: 1)),
+        ),
+        const ProfileCapability(
+          profileId: 'profile-2',
+          actions: <String>['log_dose'],
+          recordCategories: <String>['doses'],
+        ),
+      ],
+    );
+
+    MobileScheduledDose doseFor(String profileId, String occurrenceId) =>
+        MobileScheduledDose(
+          occurrenceId: occurrenceId,
+          regimenId: 'regimen-$profileId',
+          profileId: profileId,
+          profileName: profileId,
+          medicationId: 'med-$profileId',
+          medicationWording: 'Metformin',
+          scheduledAt: now,
+          doseQuantity: 1,
+          doseUnit: 'tablet',
+          status: 'due',
+        );
+
+    await cache.save(
+      session,
+      MobileSnapshot(
+        householdId: session.householdId,
+        syncedAt: now,
+        profiles: const <MobileProfile>[
+          MobileProfile(id: 'profile-1', displayName: 'Amma', profileType: 'adult'),
+          MobileProfile(id: 'profile-2', displayName: 'Appa', profileType: 'adult'),
+        ],
+        medications: const <MobileMedication>[],
+        regimens: const <MobileRegimen>[],
+        today: <MobileScheduledDose>[
+          doseFor('profile-1', '00000000-0000-4000-8000-000000000101'),
+          doseFor('profile-2', '00000000-0000-4000-8000-000000000102'),
+        ],
+        doseHistory: const <MobileDoseRecord>[],
+        stockLots: const <MobileStockLot>[],
+      ),
+    );
+
+    final _CapturingReminderGateway gateway = _CapturingReminderGateway();
+    var rejectionCalls = 0;
+    final MobileDataController controller = MobileDataController(
+      session: session,
+      authorizationGeneration: 1,
+      cache: cache,
+      apiFactory: (_) => _UnusedWriteApi(),
+      authorizationOffline: true,
+      authorizationIsCurrent: (_) => true,
+      reminderGateway: gateway,
+      onAuthorizationRejected: () async {
+        rejectionCalls += 1;
+      },
+    );
+
+    await controller.initialize();
+
+    // The session is untouched: an expiring grant is not a sign-out.
+    expect(rejectionCalls, 0);
+
+    // Only the lapsed profile's reminder was cancelled.
+    expect(
+      gateway.cancelledOccurrenceIds,
+      <String>['00000000-0000-4000-8000-000000000101'],
+    );
+
+    // And only the lapsed profile's records left the snapshot.
+    final MobileSnapshot? narrowed = controller.snapshot;
+    expect(narrowed, isNotNull);
+    expect(
+      narrowed!.profiles.map((MobileProfile item) => item.id),
+      <String>['profile-2'],
+    );
+    expect(
+      narrowed.today.map((MobileScheduledDose item) => item.profileId),
+      <String>['profile-2'],
+    );
+
+    // The narrowing is committed, so a later cold start cannot read the
+    // lapsed profile back out of the encrypted cache.
+    final MobileSnapshot? reloaded = await cache.load(session);
+    expect(reloaded, isNotNull);
+    expect(
+      reloaded!.profiles.map((MobileProfile item) => item.id),
+      <String>['profile-2'],
+    );
   });
 }

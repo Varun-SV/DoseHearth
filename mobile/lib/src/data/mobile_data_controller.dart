@@ -242,6 +242,136 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
+  /// Restrict a snapshot to [allowed], dropping every record belonging to a
+  /// profile outside it. Used both when a scoped sync lands and when a
+  /// delegated grant expires on a device that may be offline.
+  MobileSnapshot _scopedToProfiles(MobileSnapshot source, Set<String> allowed) {
+    final List<MobileRegimen> regimens = source.regimens
+        .where((MobileRegimen item) => allowed.contains(item.profileId))
+        .toList();
+    final List<MobileScheduledDose> today = source.today
+        .where((MobileScheduledDose item) => allowed.contains(item.profileId))
+        .toList();
+    // A caregiver can be granted inventory access (view_inventory) without
+    // schedule access, so the server can authorize stock lots for medications
+    // that never appear in this account's regimens or today's schedule.
+    // Deriving medicationIds from schedule collections alone would then filter
+    // those lots (and their medication metadata) back out even though the
+    // server already scoped them correctly for this account.
+    final Set<String> medicationIds = <String>{
+      ...regimens.map((MobileRegimen item) => item.medicationId),
+      ...today.map((MobileScheduledDose item) => item.medicationId),
+      ...source.stockLots.map((MobileStockLot item) => item.medicationId),
+    };
+    return MobileSnapshot(
+      householdId: source.householdId,
+      syncedAt: source.syncedAt,
+      profiles: List<MobileProfile>.unmodifiable(
+        source.profiles.where((MobileProfile item) => allowed.contains(item.id)),
+      ),
+      medications: List<MobileMedication>.unmodifiable(
+        source.medications
+            .where((MobileMedication item) => medicationIds.contains(item.id)),
+      ),
+      regimens: List<MobileRegimen>.unmodifiable(regimens),
+      today: List<MobileScheduledDose>.unmodifiable(today),
+      doseHistory: List<MobileDoseRecord>.unmodifiable(
+        source.doseHistory
+            .where((MobileDoseRecord item) => allowed.contains(item.profileId)),
+      ),
+      stockLots: List<MobileStockLot>.unmodifiable(
+        source.stockLots.where(
+          (MobileStockLot item) => medicationIds.contains(item.medicationId),
+        ),
+      ),
+      caregiverInbox: List<MobileCaregiverAlert>.unmodifiable(
+        source.caregiverInbox
+            .where((MobileCaregiverAlert item) => allowed.contains(item.profileId)),
+      ),
+      todayUnavailableReason: source.todayUnavailableReason,
+    );
+  }
+
+  /// Profiles this account still holds at least one unexpired capability on.
+  /// A grant whose own `expiresAt` has passed contributes nothing, which is
+  /// what makes an expiry narrow the visible scope rather than end the
+  /// session.
+  Set<String> _profilesWithLiveCapability() {
+    if (session.profileScope.householdWide) {
+      return session.profileScope.profileIdSet;
+    }
+    final DateTime now = DateTime.now().toUtc();
+    return <String>{
+      for (final ProfileCapability capability in session.profileScope.capabilities)
+        if (capability.expiresAt == null || capability.expiresAt!.isAfter(now))
+          capability.profileId,
+    };
+  }
+
+  /// One delegated grant reaching its own `expiresAt` is not a sign-out.
+  ///
+  /// The session token and every other grant remain valid, so this narrows
+  /// the cached scope instead of ending the session: records for the lapsed
+  /// profiles are dropped from memory and re-committed out of the encrypted
+  /// cache, and their native reminders are cancelled so the device stops
+  /// alerting for a profile it may no longer display. The cache is rewritten
+  /// as one whole generation rather than having rows deleted from it, which
+  /// is what keeps the single-envelope commit point intact -- a partial
+  /// delete is exactly how a stale row resurrects a record a newer write
+  /// removed.
+  Future<void> _handleCapabilityExpiry() async {
+    if (!_valid) return;
+    // A household-wide session has no per-profile grants to lapse, and its
+    // profileIds list is empty by construction -- narrowing against it would
+    // erase a manager's whole cache. The expiry timer never arms in that mode;
+    // this guard keeps that from being the only thing standing between a
+    // future caller and that outcome.
+    if (session.profileScope.householdWide) return;
+    final Set<String> live = _profilesWithLiveCapability();
+    MobileSnapshot? current = _snapshot;
+    if (current == null) {
+      try {
+        current = await _cache.load(session);
+      } on Object {
+        current = null;
+      }
+      if (!_valid) return;
+    }
+    if (current != null) {
+      final Set<String> lapsed = <String>{
+        for (final MobileProfile profile in current.profiles)
+          if (!live.contains(profile.id)) profile.id,
+      };
+      if (lapsed.isNotEmpty) {
+        // Cancel before narrowing the snapshot: these are the only records
+        // that still name the occurrences whose alarms must go away.
+        for (final MobileScheduledDose dose in current.today) {
+          if (!lapsed.contains(dose.profileId)) continue;
+          try {
+            await _reminderGateway?.cancelOccurrence(dose.occurrenceId);
+          } on Object {
+            // Best effort: the snapshot narrowing below still blocks display,
+            // and a later replaceSchedule rebuilds from the narrowed set.
+          }
+        }
+        if (!_valid) return;
+      }
+      final MobileSnapshot narrowed = _scopedToProfiles(current, live);
+      _snapshot = narrowed;
+      _message = 'A delegated access grant expired. Showing only what is still authorized.';
+      _notify();
+      try {
+        await _cache.save(session, narrowed, stillValid: () => _valid);
+      } on Object {
+        // The in-memory view is already narrowed, which is what governs
+        // display; a failed rewrite is retried by the next successful sync.
+      }
+      if (!_valid) return;
+    }
+    // A later grant may still be pending its own deadline.
+    _scheduleCapabilityExpiryTransition();
+  }
+
   /// A delegated caregiver/guest's cached data is only as trustworthy as
   /// their narrowest still-active grant. Their session token can outlive an
   /// individual profile capability by design (grants are revocable
@@ -263,18 +393,29 @@ class MobileDataController extends ChangeNotifier {
   }
 
   /// Only schedules for a deadline still ahead. A deadline already in the
-  /// past is handled by [initialize] itself, which must await the
-  /// rejection (clearing the cache) before it goes on to read that same
-  /// cache back -- a Timer fired here with `unawaited` would race that read
-  /// and could lose, leaving the stale snapshot loaded anyway.
+  /// past is handled by [initialize] itself, which must await the narrowing
+  /// (rewriting the cache) before it goes on to read that same cache back --
+  /// a Timer fired here with `unawaited` would race that read and could
+  /// lose, leaving the stale snapshot loaded anyway.
   void _scheduleCapabilityExpiryTransition() {
     _capabilityExpiryTimer?.cancel();
-    final DateTime? earliest = _earliestCapabilityExpiry();
-    if (earliest == null) return;
-    final Duration remaining = earliest.difference(DateTime.now().toUtc());
-    if (remaining.isNegative) return;
-    _capabilityExpiryTimer = Timer(remaining, () {
-      unawaited(_handleAuthorizationRejection());
+    if (session.profileScope.householdWide) return;
+    // The earliest deadline *still ahead*, not the earliest overall. Once one
+    // grant has lapsed its timestamp stays in the scope, so scheduling from
+    // the global earliest would keep resolving to that past instant and never
+    // arm again -- a second grant expiring later would then never narrow the
+    // cache while the app stayed open. (The old behaviour ended the session,
+    // so there was never a next deadline to arm for.)
+    final DateTime now = DateTime.now().toUtc();
+    DateTime? next;
+    for (final ProfileCapability capability in session.profileScope.capabilities) {
+      final DateTime? expiresAt = capability.expiresAt;
+      if (expiresAt == null || !expiresAt.isAfter(now)) continue;
+      if (next == null || expiresAt.isBefore(next)) next = expiresAt;
+    }
+    if (next == null) return;
+    _capabilityExpiryTimer = Timer(next.difference(now), () {
+      unawaited(_handleCapabilityExpiry());
     });
   }
 
@@ -286,11 +427,14 @@ class MobileDataController extends ChangeNotifier {
       // own deadline passed; a background Timer would never have fired for
       // that case, so catch it here instead, before the cache this
       // controller is about to read back could still hold what that grant
-      // used to authorize.
-      await _handleAuthorizationRejection();
-      return;
+      // used to authorize. Awaiting is the point: the narrowed generation
+      // must be committed before the load below reads it. The handler
+      // re-arms the timer for whichever grant expires next.
+      await _handleCapabilityExpiry();
+      if (!_valid) return;
+    } else {
+      _scheduleCapabilityExpiryTransition();
     }
-    _scheduleCapabilityExpiryTransition();
     _listenForPushChanges();
     await _loadQueuedOutboxState();
     if (!_valid) return;
@@ -425,63 +569,21 @@ class MobileDataController extends ChangeNotifier {
       }
       if (!_valid) return;
 
-      List<MobileProfile> profiles = core.profiles;
-      List<MobileMedication> medications = core.medications;
-      List<MobileRegimen> regimens = core.regimens;
-      List<MobileScheduledDose> today = core.today;
-      List<MobileDoseRecord> history = core.doseHistory;
-      List<MobileStockLot> lots = core.stockLots;
-      List<MobileCaregiverAlert> caregiverInbox = core.caregiverInbox;
-
-      if (!session.profileScope.householdWide) {
-        final Set<String> allowed = session.profileScope.profileIdSet;
-        profiles = profiles
-            .where((MobileProfile item) => allowed.contains(item.id))
-            .toList();
-        regimens = regimens
-            .where((MobileRegimen item) => allowed.contains(item.profileId))
-            .toList();
-        today = today
-            .where((MobileScheduledDose item) => allowed.contains(item.profileId))
-            .toList();
-        history = history
-            .where((MobileDoseRecord item) => allowed.contains(item.profileId))
-            .toList();
-        // A caregiver can be granted inventory access (view_inventory)
-        // without schedule access, so the server can authorize stock lots
-        // for medications that never appear in this account's regimens or
-        // today's schedule. Deriving medicationIds from schedule
-        // collections alone would then filter those lots (and their
-        // medication metadata) back out even though the server already
-        // scoped them correctly for this account.
-        final Set<String> medicationIds = <String>{
-          ...regimens.map((MobileRegimen item) => item.medicationId),
-          ...today.map((MobileScheduledDose item) => item.medicationId),
-          ...lots.map((MobileStockLot item) => item.medicationId),
-        };
-        medications = medications
-            .where((MobileMedication item) => medicationIds.contains(item.id))
-            .toList();
-        lots = lots
-            .where((MobileStockLot item) => medicationIds.contains(item.medicationId))
-            .toList();
-        caregiverInbox = caregiverInbox
-            .where((MobileCaregiverAlert item) => allowed.contains(item.profileId))
-            .toList();
-      }
-
-      final MobileSnapshot next = MobileSnapshot(
+      MobileSnapshot next = MobileSnapshot(
         householdId: session.householdId,
         syncedAt: DateTime.now().toUtc(),
-        profiles: List<MobileProfile>.unmodifiable(profiles),
-        medications: List<MobileMedication>.unmodifiable(medications),
-        regimens: List<MobileRegimen>.unmodifiable(regimens),
-        today: List<MobileScheduledDose>.unmodifiable(today),
-        doseHistory: List<MobileDoseRecord>.unmodifiable(history),
-        stockLots: List<MobileStockLot>.unmodifiable(lots),
-        caregiverInbox: List<MobileCaregiverAlert>.unmodifiable(caregiverInbox),
+        profiles: core.profiles,
+        medications: core.medications,
+        regimens: core.regimens,
+        today: core.today,
+        doseHistory: core.doseHistory,
+        stockLots: core.stockLots,
+        caregiverInbox: core.caregiverInbox,
         todayUnavailableReason: core.todayUnavailableReason,
       );
+      if (!session.profileScope.householdWide) {
+        next = _scopedToProfiles(next, session.profileScope.profileIdSet);
+      }
       if (!_valid) return;
 
       // Valid live data is authoritative for the in-memory view. Encrypted
