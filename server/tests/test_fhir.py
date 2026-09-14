@@ -603,3 +603,66 @@ def test_fhir_export_keeps_a_course_active_until_its_end_passes(
     _set_regimen(fixed_regimen, end_at=datetime.now(UTC) + timedelta(days=30))
 
     assert _exported_request_status(client, household) == "active"
+
+
+def test_a_rejected_fhir_import_cannot_be_reviewed_back_into_life(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """Rejection is terminal. A review arriving afterwards must not write
+    "reviewed" over it, because a reviewed import can then be activated --
+    turning a source a manager explicitly refused into a live regimen."""
+
+    imported = client.post(
+        f"/api/v1/interoperability/fhir/R4/profiles/{household['profile']['id']}/imports",
+        headers=household["headers"],
+        json=_r4_import_bundle(household["medication"]["exact_wording"]),
+    )
+    assert imported.status_code == 201, imported.text
+    item = imported.json()
+
+    rejected = client.delete(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}",
+        headers=household["headers"],
+    )
+    assert rejected.status_code == 204, rejected.text
+
+    late_review = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/review",
+        headers=household["headers"],
+        json={
+            "request_index": 0,
+            "subject_profile_id": household["profile"]["id"],
+            "subject_confirmed": True,
+            "medication_exact_wording": household["medication"]["exact_wording"],
+            "instructions_as_written": "Take one tablet at 08:00",
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+        },
+    )
+    assert late_review.status_code == 409, late_review.text
+
+    imports = client.get(
+        "/api/v1/interoperability/fhir/imports", headers=household["headers"]
+    ).json()
+    assert next(row for row in imports if row["id"] == item["id"])["status"] == "rejected"
+
+    # And it stays unactivatable.
+    activated = client.post(
+        f"/api/v1/interoperability/fhir/imports/{item['id']}/activate",
+        headers=household["headers"],
+        json={
+            "regimen": {
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "instructions_as_written": "Take one tablet at 08:00",
+                "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+                "home_timezone": "Asia/Kolkata",
+                "dose_quantity": "1",
+                "dose_unit": "tablet",
+                "start_at": datetime.now(UTC).isoformat(),
+            }
+        },
+    )
+    assert activated.status_code == 409, activated.text
+    assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []

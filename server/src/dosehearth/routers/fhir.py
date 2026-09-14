@@ -606,7 +606,13 @@ def review_fhir_import(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> FhirImportResponse:
-    item = _get_import(session, principal.household_id, import_id)
+    # Lock before reading the status, as activation and rejection do. This is
+    # the third writer of that column, and leaving it unlocked kept the race
+    # the other two closed: a review overlapping a rejection reads
+    # "needs_review", passes the check below, and flushes "reviewed" over the
+    # terminal state the rejection just committed -- making an import a
+    # manager explicitly rejected activatable again.
+    item = _get_import(session, principal.household_id, import_id, for_update=True)
     if item.status != "needs_review":
         raise HTTPException(status_code=409, detail="FHIR import has already been reviewed")
     requests = item.proposed_fields.get("requests")
