@@ -292,6 +292,16 @@ class AuthController extends ChangeNotifier {
   ) async {
     if (!_operationIsCurrent(current, operationGeneration)) return false;
     final AuthSession next = current.withPrincipal(principal);
+    final bool scopeKeepsAllExistingProfiles =
+        next.profileScope.householdWide ||
+        (!current.profileScope.householdWide &&
+            next.profileScope.profileIdSet.containsAll(
+              current.profileScope.profileIdSet,
+            ));
+    final bool preserveAuthorizedCommands =
+        current.role == next.role &&
+        current.passwordResetRequired == next.passwordResetRequired &&
+        scopeKeepsAllExistingProfiles;
     final bool authorizationChanged =
         current.role != next.role ||
         current.passwordResetRequired != next.passwordResetRequired ||
@@ -341,7 +351,10 @@ class AuthController extends ChangeNotifier {
         }
       }
       await _persistence.clearSession();
-      await _pruneForScope(next.profileScope);
+      await _pruneForScope(
+        next.profileScope,
+        preserveAuthorizedCommands: preserveAuthorizedCommands,
+      );
     } on Object {
       await _failClosedAfterStorageFailure(
         message: 'Secure local authorization data could not be updated. Sign in again.',
@@ -377,10 +390,14 @@ class AuthController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _pruneForScope(ProfileScope scope) {
+  Future<void> _pruneForScope(
+    ProfileScope scope, {
+    bool preserveAuthorizedCommands = false,
+  }) {
     return _cachePruner.retainProfiles(
       scope.profileIdSet,
       householdWide: scope.householdWide,
+      preserveAuthorizedCommands: preserveAuthorizedCommands,
     );
   }
 

@@ -1074,12 +1074,15 @@ def _scheduled_occurrence_for_reminder(
     regimen: Regimen,
     occurrence_id: UUID,
     scheduled_at: datetime,
+    *,
+    now: datetime,
 ) -> Occurrence:
     candidates = occurrences_for_regimen(
         session,
         regimen,
         scheduled_at - timedelta(days=4),
         scheduled_at + timedelta(days=4),
+        now=now,
     )
     occurrence = next(
         (item for item in candidates if item.occurrence_id == occurrence_id),
@@ -1187,7 +1190,11 @@ def record_reminder_interaction(
         return RecordedReminderInteraction(existing, state, True)
 
     occurrence = _scheduled_occurrence_for_reminder(
-        session, regimen, occurrence_id, scheduled_at
+        session,
+        regimen,
+        occurrence_id,
+        scheduled_at,
+        now=occurred_at,
     )
     state = session.scalar(
         select(ReminderState)

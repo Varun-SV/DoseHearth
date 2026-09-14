@@ -266,6 +266,15 @@ export function App() {
       );
       await load(role);
     } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 409) {
+        // The row is no longer authoritative after a revision conflict. Reload
+        // before leaving it actionable so the next choice uses fresh state.
+        try {
+          await load(role);
+        } catch {
+          // Keep the original conflict notice if the refresh itself fails.
+        }
+      }
       setNotice(caught instanceof ApiError ? caught.message : "Could not record the dose.");
     }
   }

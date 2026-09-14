@@ -371,6 +371,11 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                                 onPressed: _controller.requestNotificationAuthorization,
                                 child: const Text('Enable'),
                               ),
+                              TextButton(
+                                key: const Key('open-notification-settings'),
+                                onPressed: _controller.openReminderPermissionSettings,
+                                child: const Text('Settings'),
+                              ),
                             ],
                           ),
                         ),
