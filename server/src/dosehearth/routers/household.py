@@ -18,6 +18,7 @@ from dosehearth.db import get_db
 from dosehearth.models import (
     AuditEvent,
     DoseEvent,
+    Household,
     Medication,
     Profile,
     Regimen,
@@ -27,6 +28,8 @@ from dosehearth.models import (
     TravelContext,
 )
 from dosehearth.schemas import (
+    HouseholdTimezoneResponse,
+    HouseholdTimezoneUpdate,
     MedicationCreate,
     MedicationResponse,
     ProfileCreate,
@@ -140,6 +143,72 @@ def mobile_data_revision(
     """
 
     return {"revision": _scoped_mobile_revision(session, principal)}
+
+
+@router.get("/household/timezone", response_model=HouseholdTimezoneResponse)
+def read_household_timezone(
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> HouseholdTimezoneResponse:
+    """Report the stored household timezone and whether this build resolves it.
+
+    An installation configured before the timezone was validated at setup can
+    be carrying a value that no longer resolves. Reporting it verbatim, with
+    the verdict alongside, lets a manager see what to correct without the
+    server having guessed on their behalf.
+    """
+
+    household = session.get(Household, principal.household_id)
+    if household is None:
+        raise HTTPException(status_code=404, detail="household not found")
+    try:
+        ZoneInfo(household.default_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        resolvable = False
+    else:
+        resolvable = True
+    return HouseholdTimezoneResponse(
+        default_timezone=household.default_timezone, resolvable=resolvable
+    )
+
+
+@router.put("/household/timezone", response_model=HouseholdTimezoneResponse)
+def repair_household_timezone(
+    payload: HouseholdTimezoneUpdate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> HouseholdTimezoneResponse:
+    """Set the household timezone to a validated IANA zone.
+
+    This is the repair path for an installation whose stored timezone this
+    build cannot resolve: schedules and inventory forecasts refuse to compute
+    against such a value rather than silently treating it as UTC, and only a
+    manager saying what the zone should be can clear that.
+    """
+
+    candidate = payload.default_timezone.strip()
+    try:
+        ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise HTTPException(
+            status_code=422, detail=f"unknown IANA timezone {candidate!r}"
+        ) from error
+    household = session.get(Household, principal.household_id)
+    if household is None:
+        raise HTTPException(status_code=404, detail="household not found")
+    previous = household.default_timezone
+    household.default_timezone = candidate
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "household.timezone_repaired",
+        "household",
+        household.id,
+        {"previous": previous, "current": candidate},
+    )
+    return HouseholdTimezoneResponse(default_timezone=candidate, resolvable=True)
 
 
 @router.get("/profiles", response_model=list[ProfileResponse])

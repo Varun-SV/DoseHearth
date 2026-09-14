@@ -391,6 +391,23 @@ class PrincipalResponse(BaseModel):
 # --------------------------------------------------------------------------
 
 
+class HouseholdTimezoneUpdate(BaseModel):
+    """A manager's explicit repair of the household timezone.
+
+    The value is only ever changed through a deliberate request like this
+    one: an installation carrying a timezone this build cannot resolve keeps
+    it until a person decides what it should have been, because guessing
+    would silently restate recorded dose times.
+    """
+
+    default_timezone: str = Field(min_length=1, max_length=64)
+
+
+class HouseholdTimezoneResponse(BaseModel):
+    default_timezone: str
+    resolvable: bool
+
+
 class ProfileCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=200)
     profile_type: Literal["adult", "child", "dependent_adult", "pet"]

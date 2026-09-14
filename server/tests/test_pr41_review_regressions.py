@@ -1430,3 +1430,93 @@ def test_dose_log_rejects_an_action_outside_the_regimens_allowed_actions(
         },
     )
     assert permitted.status_code == 201, permitted.text
+
+
+def _store_household_timezone(value: str) -> None:
+    """Write a household timezone the API would never accept.
+
+    /setup validates the zone, so the only way to reach the state a legacy
+    installation is in -- configured before that validation existed -- is to
+    put the value there directly.
+    """
+
+    from sqlalchemy import select
+
+    from dosehearth import db
+    from dosehearth.models import Household
+
+    with db.session_scope() as session:
+        household = session.scalars(select(Household)).one()
+        household.default_timezone = value
+
+
+def test_an_unresolvable_legacy_household_timezone_is_actionable_not_a_500(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """Forecasting must not crash on a timezone this build cannot resolve.
+
+    An installation set up before /setup validated the zone can be carrying
+    one that no longer resolves. `ZoneInfo(...)` on it raised straight out of
+    forecast_medication, past its error handling, as a 500 with nothing a
+    manager could act on -- and there was no route to repair the value.
+    """
+
+    _store_household_timezone("Mars/Olympus_Mons")
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 409, forecast.text
+    detail = forecast.json()["detail"]
+    # Actionable: it names the offending value and what must happen next.
+    assert "Mars/Olympus_Mons" in detail
+    assert "manager" in detail
+
+    # The stored value is preserved exactly as it was. Quietly reinterpreting
+    # it as UTC would restate every recorded and projected dose time.
+    current = client.get("/api/v1/household/timezone", headers=household["headers"])
+    assert current.status_code == 200, current.text
+    assert current.json() == {
+        "default_timezone": "Mars/Olympus_Mons",
+        "resolvable": False,
+    }
+
+
+def test_a_manager_can_repair_an_unresolvable_household_timezone(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The repair path: an explicit manager decision, then forecasting works."""
+
+    _store_household_timezone("Mars/Olympus_Mons")
+
+    rejected = client.put(
+        "/api/v1/household/timezone",
+        headers=household["headers"],
+        json={"default_timezone": "Also/Not_Real"},
+    )
+    assert rejected.status_code == 422, rejected.text
+
+    # Still untouched after a rejected repair.
+    assert (
+        client.get("/api/v1/household/timezone", headers=household["headers"]).json()[
+            "default_timezone"
+        ]
+        == "Mars/Olympus_Mons"
+    )
+
+    repaired = client.put(
+        "/api/v1/household/timezone",
+        headers=household["headers"],
+        json={"default_timezone": "Asia/Kolkata"},
+    )
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json() == {"default_timezone": "Asia/Kolkata", "resolvable": True}
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text

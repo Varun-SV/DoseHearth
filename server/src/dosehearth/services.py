@@ -14,7 +14,7 @@ from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -621,6 +621,35 @@ def _resolve_dose_occurrence(
         # the two identity spaces disjoint.
         if occurrence_id.version != 4:
             raise ServiceError("PRN occurrence_id must be a freshly generated UUIDv4")
+        # A V1 PRN occurrence_id was only ever unique within its own regimen,
+        # so the schedule-V2 migration stores it under a regimen-scoped
+        # identity and keeps the raw ID in nominal_slot. A device that queued
+        # this administration offline before the upgrade still replays the raw
+        # V1 UUID. Resolving it back to the migrated identity is what stops
+        # that replay from opening a second, parallel history for a dose the
+        # migration already carried across -- the same remapping the scheduled
+        # path does in _legacy_scheduled_occurrence. Scoped to this regimen,
+        # so two regimens that reused one raw ID stay independent.
+        migrated = session.scalar(
+            select(DoseEvent)
+            .where(
+                DoseEvent.regimen_id == regimen.id,
+                DoseEvent.occurrence_kind == "prn",
+                DoseEvent.nominal_slot == f"prn:{occurrence_id}",
+                DoseEvent.occurrence_id != occurrence_id,
+            )
+            .order_by(DoseEvent.revision.desc())
+            .limit(1)
+        )
+        if migrated is not None:
+            return ResolvedDoseOccurrence(
+                occurrence_id=migrated.occurrence_id,
+                kind="prn",
+                rule_id=migrated.rule_id,
+                variant=plan.variant(migrated.dose_variant_id),
+                scheduled_at=None,
+                nominal_slot=migrated.nominal_slot,
+            )
         if occurred_at < regimen.start_at or any(
             boundary is not None and occurred_at >= boundary
             for boundary in (regimen.end_at, regimen.stopped_at)
@@ -1455,6 +1484,28 @@ def _forecastability(
     return "deterministic_schedule"
 
 
+def household_zone(household: Household) -> ZoneInfo:
+    """The household's configured timezone, or a deterministic failure.
+
+    The pre-upgrade setup endpoint accepted any string here, so an existing
+    installation can carry a value this build cannot resolve -- a zone dropped
+    from the tz database, or simply a typo nobody validated. Falling back to
+    UTC would silently restate every projected dose time in an installation
+    whose whole purpose is an accurate medication record, so the stored value
+    is left exactly as it is and the caller is told what a manager must repair.
+    """
+
+    try:
+        return ZoneInfo(household.default_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ServiceError(
+            f"the household timezone {household.default_timezone!r} is not a known "
+            "IANA timezone; a manager must set a valid household timezone before "
+            "schedules and inventory forecasts can be computed",
+            status_code=409,
+        ) from error
+
+
 def forecast_medication(
     session: Session,
     household_id: UUID,
@@ -1467,7 +1518,7 @@ def forecast_medication(
     household = session.get(Household, household_id)
     if household is None:
         raise ServiceError("household not found", status_code=404)
-    moment = (as_of or datetime.now(UTC)).astimezone(ZoneInfo(household.default_timezone))
+    moment = (as_of or datetime.now(UTC)).astimezone(household_zone(household))
     lots = list(
         session.scalars(
             select(StockLot).where(

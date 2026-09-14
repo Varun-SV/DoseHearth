@@ -1776,3 +1776,153 @@ def test_upgrading_a_stopped_regimen_with_an_invalid_home_timezone_is_safe(
             assert migrated.inventory_status == "needs_stock_reconciliation"
     finally:
         engine.dispose()
+
+
+def test_legacy_prn_ids_reused_across_regimens_stay_independent(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A V1 PRN occurrence_id was created by the client for an unscheduled
+    administration and only ever had to be unique within its own regimen.
+
+    Two PRN regimens in one household that reuse the same raw UUID must not
+    end up sharing a V2 identity: the (household_id, occurrence_id, revision)
+    constraint would reject them as revision-1 twins, and the grouping done by
+    occurrence_id would merge their revision streams and OccurrenceState rows
+    into one. One regimen's administrations would then disappear from the
+    other's `_effective_taken_times`, letting its PRN ceiling be exceeded,
+    and a correction to either would land on the merged occurrence.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            schedule_rule = {
+                "kind": "prn",
+                "max_doses": 2,
+                "rolling_window_hours": "24",
+                "minimum_interval_hours": "4",
+            }
+            regimen_a_id = uuid.uuid4()
+            regimen_b_id = uuid.uuid4()
+            for regimen_id in (regimen_a_id, regimen_b_id):
+                connection.execute(
+                    tables["regimens"].insert().values(
+                        id=regimen_id,
+                        household_id=household_id,
+                        profile_id=profile_id,
+                        medication_id=medication_id,
+                        status="active",
+                        schedule_rule=schedule_rule,
+                        home_timezone="Asia/Kolkata",
+                        timezone_behavior="home",
+                        dose_quantity=Decimal("1"),
+                        dose_unit="tablet",
+                        start_at=start_at,
+                        created_at=start_at,
+                    )
+                )
+
+            # One client-supplied PRN UUID, legitimately reused by two
+            # regimens because V1 never required it to be unique beyond one.
+            shared_occurrence_id = uuid.uuid4()
+            dose_event_a_id = uuid.uuid4()
+            dose_event_b_id = uuid.uuid4()
+            for event_id, regimen_id, day in (
+                (dose_event_a_id, regimen_a_id, 2),
+                (dose_event_b_id, regimen_b_id, 3),
+            ):
+                connection.execute(
+                    tables["dose_events"].insert().values(
+                        id=event_id,
+                        household_id=household_id,
+                        profile_id=profile_id,
+                        regimen_id=regimen_id,
+                        occurrence_id=shared_occurrence_id,
+                        action="taken",
+                        occurred_at=datetime(2026, 1, day, 2, 30, tzinfo=UTC),
+                        recorded_at=datetime(2026, 1, day, 2, 30, tzinfo=UTC),
+                        device_id=uuid.uuid4(),
+                        device_sequence=1,
+                    )
+                )
+
+        # Must not raise: two unscoped revision-1 twins would violate the V2
+        # unique constraint the upgrade installs.
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("regimen_id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("occurrence_kind", sa.String()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("revision", sa.Integer()),
+            )
+            rows_by_id = {
+                row.id: row
+                for row in connection.execute(sa.select(v2_dose_events)).all()
+            }
+            row_a = rows_by_id[dose_event_a_id]
+            row_b = rows_by_id[dose_event_b_id]
+
+            # Distinct identities, neither of them the raw shared UUID.
+            assert row_a.occurrence_id != row_b.occurrence_id
+            assert row_a.occurrence_id != shared_occurrence_id
+            assert row_b.occurrence_id != shared_occurrence_id
+            # Each is scoped to its own regimen, so the identity is
+            # reproducible rather than merely unique.
+            assert row_a.occurrence_id == _derived_id(
+                regimen_a_id, f"prn:{shared_occurrence_id}"
+            )
+            assert row_b.occurrence_id == _derived_id(
+                regimen_b_id, f"prn:{shared_occurrence_id}"
+            )
+            # Both remain independent first revisions, not one merged stream.
+            assert row_a.revision == 1
+            assert row_b.revision == 1
+            assert row_a.occurrence_kind == "prn"
+            assert row_b.occurrence_kind == "prn"
+            # The raw V1 identity is retained verbatim for the downgrade.
+            assert row_a.nominal_slot == f"prn:{shared_occurrence_id}"
+            assert row_b.nominal_slot == f"prn:{shared_occurrence_id}"
+
+            # Each regimen keeps its own occurrence state; neither event was
+            # dropped and neither history was folded into the other.
+            occurrence_states = sa.table(
+                "occurrence_states",
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("regimen_id", sa.Uuid()),
+                sa.column("revision", sa.Integer()),
+            )
+            states = {
+                row.regimen_id: row
+                for row in connection.execute(sa.select(occurrence_states)).all()
+            }
+            assert set(states) == {regimen_a_id, regimen_b_id}
+            assert states[regimen_a_id].occurrence_id == row_a.occurrence_id
+            assert states[regimen_b_id].occurrence_id == row_b.occurrence_id
+            assert states[regimen_a_id].revision == 1
+            assert states[regimen_b_id].revision == 1
+
+        # Downgrading restores the raw V1 identity to both rows. That is a
+        # collision only V1 permitted, which is why the V2-only constraint is
+        # dropped first -- the point is faithfulness to the state they came
+        # from, not uniqueness.
+        command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        with engine.begin() as connection:
+            restored = {
+                row.id: row.occurrence_id
+                for row in connection.execute(
+                    sa.select(tables["dose_events"].c.id, tables["dose_events"].c.occurrence_id)
+                ).all()
+            }
+            assert restored[dose_event_a_id] == shared_occurrence_id
+            assert restored[dose_event_b_id] == shared_occurrence_id
+    finally:
+        engine.dispose()
