@@ -1,4 +1,19 @@
-"""Retryable outbound delivery for opaque push, SMTP, and webhooks."""
+"""Retryable outbound delivery for opaque push, SMTP, and webhooks.
+
+Delivery runs in three phases with a committed transaction boundary between
+them. The reason is that a household server has exactly one write lane: on
+SQLite there is a single writer, and on PostgreSQL ``advance_reminders`` holds
+``FOR UPDATE`` locks on every regimen in the household. An unreachable relay,
+webhook, or SMTP host blocks for its full timeout, and a run of 100 deliveries
+can therefore block for many minutes. Holding a write transaction open across
+that wait stalls ``record_dose`` for concurrent callers, so the phases are:
+
+1. Claim the due deliveries, resolve every cancellation, burn the attempt, and
+   take a short lease — all in one short transaction, which is then committed.
+2. Perform the network calls with **no transaction open** and no ORM object in
+   reach, working only from the plain-data snapshots taken in phase 1.
+3. Record each outcome in its own short transaction.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +22,9 @@ import hmac
 import json
 import smtplib
 import ssl
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -15,6 +33,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from dosehearth.db import session_scope
 from dosehearth.models import (
     Account,
     CaregiverAlert,
@@ -26,6 +45,14 @@ from dosehearth.models import (
 
 MAX_ATTEMPTS = 5
 
+# How long a claimed delivery is held before another run may pick it up. It
+# only has to outlast one attempt's network timeouts (15s for HTTP, 15s for
+# SMTP); it exists so a process that dies mid-attempt releases the delivery
+# instead of stranding it as permanently claimed.
+CLAIM_LEASE = timedelta(minutes=5)
+
+SessionScope = Callable[[], AbstractContextManager[Session]]
+
 
 @dataclass(frozen=True, slots=True)
 class DeliveryRunResult:
@@ -33,6 +60,67 @@ class DeliveryRunResult:
     delivered: int
     failed: int
     cancelled: int
+
+
+@dataclass(frozen=True, slots=True)
+class _AlertSnapshot:
+    """The alert fields an outbound payload needs, copied out of the session."""
+
+    id: uuid.UUID
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _SettingsSnapshot:
+    """The household's adapter configuration, copied out of the session."""
+
+    relay_mode: str
+    relay_url: str | None
+    relay_token: str | None
+    smtp_enabled: bool
+    smtp_host: str | None
+    smtp_port: int
+    smtp_security: str
+    smtp_username: str | None
+    smtp_password: str | None
+    smtp_from_address: str | None
+    webhook_enabled: bool
+    webhook_url: str | None
+    webhook_secret: str | None
+
+    @classmethod
+    def of(cls, settings: NotificationSettings) -> _SettingsSnapshot:
+        return cls(
+            relay_mode=settings.relay_mode,
+            relay_url=settings.relay_url,
+            relay_token=settings.relay_token,
+            smtp_enabled=settings.smtp_enabled,
+            smtp_host=settings.smtp_host,
+            smtp_port=settings.smtp_port,
+            smtp_security=settings.smtp_security,
+            smtp_username=settings.smtp_username,
+            smtp_password=settings.smtp_password,
+            smtp_from_address=settings.smtp_from_address,
+            webhook_enabled=settings.webhook_enabled,
+            webhook_url=settings.webhook_url,
+            webhook_secret=settings.webhook_secret,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _DeliveryPlan:
+    """Everything one outbound attempt needs, with no database handle.
+
+    Phase 2 runs outside any transaction, so it must not reach an ORM object:
+    a lazy attribute load there would open a transaction and hold it for the
+    length of the network call, which is exactly what this split prevents.
+    """
+
+    delivery_id: uuid.UUID
+    channel: str
+    recipient_key: str
+    alert: _AlertSnapshot
+    settings: _SettingsSnapshot | None
 
 
 def register_push_provider_token(
@@ -88,7 +176,7 @@ def register_push_provider_token(
             client.close()
 
 
-def _opaque_payload(alert: CaregiverAlert) -> dict[str, str]:
+def _opaque_payload(alert: _AlertSnapshot) -> dict[str, str]:
     return {
         "event_id": str(alert.id),
         "event_type": "caregiver_attention",
@@ -98,9 +186,9 @@ def _opaque_payload(alert: CaregiverAlert) -> dict[str, str]:
 
 def _deliver_push(
     client: httpx.Client,
-    settings: NotificationSettings,
-    delivery: NotificationDelivery,
-    alert: CaregiverAlert,
+    settings: _SettingsSnapshot,
+    recipient_key: str,
+    alert: _AlertSnapshot,
 ) -> None:
     if settings.relay_mode == "disabled" or not settings.relay_url:
         raise RuntimeError("push relay is not configured")
@@ -115,7 +203,7 @@ def _deliver_push(
         json={
             "operation": "wake",
             "wake_event_id": str(alert.id),
-            "subscription_handle": delivery.recipient_key,
+            "subscription_handle": recipient_key,
         },
     )
     response.raise_for_status()
@@ -123,8 +211,8 @@ def _deliver_push(
 
 def _deliver_webhook(
     client: httpx.Client,
-    settings: NotificationSettings,
-    alert: CaregiverAlert,
+    settings: _SettingsSnapshot,
+    alert: _AlertSnapshot,
 ) -> None:
     if not settings.webhook_enabled or not settings.webhook_url:
         raise RuntimeError("webhook is not configured")
@@ -142,9 +230,9 @@ def _deliver_webhook(
 
 
 def _deliver_smtp(
-    settings: NotificationSettings,
+    settings: _SettingsSnapshot,
     recipient: str,
-    alert: CaregiverAlert,
+    alert: _AlertSnapshot,
 ) -> None:
     if not settings.smtp_enabled or not settings.smtp_host or not settings.smtp_from_address:
         raise RuntimeError("SMTP is not configured")
@@ -206,14 +294,18 @@ def _push_recipient_is_current(
     )
 
 
-def process_notification_deliveries(
-    session: Session,
-    *,
-    now: datetime | None = None,
-    limit: int = 100,
-    http_client: httpx.Client | None = None,
-) -> DeliveryRunResult:
-    moment = now or datetime.now(UTC)
+def claim_due_deliveries(
+    session: Session, moment: datetime, limit: int
+) -> tuple[list[_DeliveryPlan], int]:
+    """Phase 1: resolve cancellations and claim the rest, inside one transaction.
+
+    Every decision that needs the database is made here, so that phase 2 has
+    nothing left to look up. Claiming burns the attempt up front and parks the
+    row on a lease. That makes a mid-attempt crash cost one attempt rather than
+    leaving the delivery eligible for an unbounded retry loop, and it keeps
+    ``MAX_ATTEMPTS`` an exact bound on how many times a recipient is contacted.
+    """
+
     deliveries = list(
         session.scalars(
             select(NotificationDelivery)
@@ -226,73 +318,133 @@ def process_notification_deliveries(
             .with_for_update(skip_locked=True)
         )
     )
+    plans: list[_DeliveryPlan] = []
+    cancelled = 0
+    for delivery in deliveries:
+        alert = session.get(CaregiverAlert, delivery.alert_id)
+        settings = session.get(NotificationSettings, delivery.household_id)
+        if alert is None or alert.status != "open":
+            delivery.status = "cancelled"
+            delivery.last_error = "alert no longer open"
+            cancelled += 1
+            continue
+        if delivery.channel == "push" and not _push_recipient_is_current(
+            session, delivery, alert, moment
+        ):
+            delivery.status = "cancelled"
+            delivery.last_error = "push recipient is no longer authorized"
+            cancelled += 1
+            continue
+        if settings is not None and delivery.recipient_key != "configuration-missing" and (
+            (delivery.channel == "webhook" and (
+                not settings.webhook_enabled or delivery.recipient_key != settings.webhook_url
+            )) or (delivery.channel == "smtp" and (
+                not settings.smtp_enabled
+                or delivery.recipient_key not in settings.smtp_recipients
+            ))
+        ):
+            delivery.status = "cancelled"
+            delivery.last_error = "delivery destination is no longer configured"
+            cancelled += 1
+            continue
+        delivery.attempts += 1
+        delivery.next_attempt_at = moment + CLAIM_LEASE
+        plans.append(
+            _DeliveryPlan(
+                delivery_id=delivery.id,
+                channel=delivery.channel,
+                recipient_key=delivery.recipient_key,
+                alert=_AlertSnapshot(id=alert.id, created_at=alert.created_at),
+                settings=_SettingsSnapshot.of(settings) if settings is not None else None,
+            )
+        )
+    session.flush()
+    return plans, cancelled
+
+
+def _attempt_delivery(client: httpx.Client, plan: _DeliveryPlan) -> Exception | None:
+    """Phase 2: the network call. Must not touch the database."""
+
+    if plan.settings is None:
+        return RuntimeError("notification settings are missing")
+    try:
+        if plan.channel == "push":
+            _deliver_push(client, plan.settings, plan.recipient_key, plan.alert)
+        elif plan.channel == "smtp":
+            _deliver_smtp(plan.settings, plan.recipient_key, plan.alert)
+        elif plan.channel == "webhook":
+            _deliver_webhook(client, plan.settings, plan.alert)
+        else:
+            raise RuntimeError("unsupported delivery channel")
+    except Exception as caught:  # adapters normalize below
+        return caught
+    return None
+
+
+def record_delivery_outcome(
+    session: Session, plan: _DeliveryPlan, moment: datetime, error: Exception | None
+) -> None:
+    """Phase 3: write one attempt's result in its own short transaction."""
+
+    delivery = session.get(NotificationDelivery, plan.delivery_id, with_for_update=True)
+    if delivery is None or delivery.status != "pending":
+        # Cancelled or resolved by someone else while the attempt was in
+        # flight. The attempt already happened; do not revive the row.
+        return
+    if error is None:
+        delivery.status = "delivered"
+        delivery.delivered_at = moment
+        delivery.last_error = None
+    else:
+        delivery.last_error = _error_text(error)
+        if delivery.attempts >= MAX_ATTEMPTS:
+            delivery.status = "failed"
+        else:
+            delay_minutes = min(60, 2 ** (delivery.attempts - 1))
+            delivery.next_attempt_at = moment + timedelta(minutes=delay_minutes)
+    session.flush()
+
+
+def process_notification_deliveries(
+    *,
+    session_factory: SessionScope | None = None,
+    now: datetime | None = None,
+    limit: int = 100,
+    http_client: httpx.Client | None = None,
+) -> DeliveryRunResult:
+    """Deliver queued caregiver notifications without holding a write lock.
+
+    This manages its own transactions rather than joining a caller's, because
+    the boundary between claiming and sending is the point of the exercise.
+    """
+
+    scope = session_factory or session_scope
+    moment = now or datetime.now(UTC)
+    with scope() as session:
+        plans, cancelled = claim_due_deliveries(session, moment, limit)
+    # The claim transaction is committed above. Every regimen, reminder, and
+    # delivery lock it held is released before the first byte goes out.
     owns_client = http_client is None
     client = http_client or httpx.Client(timeout=15, follow_redirects=False)
-    delivered = failed = cancelled = 0
+    delivered = failed = 0
     try:
-        for delivery in deliveries:
-            alert = session.get(CaregiverAlert, delivery.alert_id)
-            settings = session.get(NotificationSettings, delivery.household_id)
-            if alert is None or alert.status != "open":
-                delivery.status = "cancelled"
-                delivery.last_error = "alert no longer open"
-                cancelled += 1
-                continue
-            if delivery.channel == "push" and not _push_recipient_is_current(
-                session, delivery, alert, moment
-            ):
-                delivery.status = "cancelled"
-                delivery.last_error = "push recipient is no longer authorized"
-                cancelled += 1
-                continue
-            if settings is not None and delivery.recipient_key != "configuration-missing" and (
-                (delivery.channel == "webhook" and (
-                    not settings.webhook_enabled or delivery.recipient_key != settings.webhook_url
-                )) or (delivery.channel == "smtp" and (
-                    not settings.smtp_enabled
-                    or delivery.recipient_key not in settings.smtp_recipients
-                ))
-            ):
-                delivery.status = "cancelled"
-                delivery.last_error = "delivery destination is no longer configured"
-                cancelled += 1
-                continue
-            if settings is None:
-                error: Exception | None = RuntimeError("notification settings are missing")
-            else:
-                error = None
-                try:
-                    if delivery.channel == "push":
-                        _deliver_push(client, settings, delivery, alert)
-                    elif delivery.channel == "smtp":
-                        _deliver_smtp(settings, delivery.recipient_key, alert)
-                    elif delivery.channel == "webhook":
-                        _deliver_webhook(client, settings, alert)
-                    else:
-                        raise RuntimeError("unsupported delivery channel")
-                except Exception as caught:  # adapters normalize below
-                    error = caught
-
-            delivery.attempts += 1
+        for plan in plans:
+            error = _attempt_delivery(client, plan)
+            # A caller that pinned ``now`` wants a deterministic clock. Otherwise
+            # the backoff is measured from when this attempt actually finished,
+            # so a slow run does not schedule retries that are already overdue.
+            outcome_at = moment if now is not None else datetime.now(UTC)
+            with scope() as session:
+                record_delivery_outcome(session, plan, outcome_at, error)
             if error is None:
-                delivery.status = "delivered"
-                delivery.delivered_at = moment
-                delivery.last_error = None
                 delivered += 1
             else:
-                delivery.last_error = _error_text(error)
-                if delivery.attempts >= MAX_ATTEMPTS:
-                    delivery.status = "failed"
-                else:
-                    delay_minutes = min(60, 2 ** (delivery.attempts - 1))
-                    delivery.next_attempt_at = moment + timedelta(minutes=delay_minutes)
                 failed += 1
-        session.flush()
     finally:
         if owns_client:
             client.close()
     return DeliveryRunResult(
-        attempted=len(deliveries),
+        attempted=len(plans) + cancelled,
         delivered=delivered,
         failed=failed,
         cancelled=cancelled,

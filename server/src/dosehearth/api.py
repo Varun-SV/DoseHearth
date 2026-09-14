@@ -70,10 +70,17 @@ def _web_root() -> str | None:
 
 
 def _notification_tick() -> None:
+    # Reminder advancement takes FOR UPDATE locks on every regimen in the
+    # household — the same rows record_dose needs — and on SQLite it holds the
+    # single write lane. Delivery then makes outbound HTTP and SMTP calls that
+    # block for their full timeout, so running both in one transaction let an
+    # unreachable relay or mail host stall dose recording for minutes at a
+    # time. Committing the advancement here releases those locks before the
+    # first byte goes out; delivery manages its own short transactions.
     with session_scope() as session:
         for household_id in session.scalars(select(Household.id)):
             advance_reminders(session, household_id)
-        process_notification_deliveries(session)
+    process_notification_deliveries()
 
 
 async def _notification_worker() -> None:

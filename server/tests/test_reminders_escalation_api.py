@@ -370,8 +370,8 @@ def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
         return httpx.Response(204)
 
     transport = httpx.MockTransport(handler)
-    with httpx.Client(transport=transport) as outbound, db.session_scope() as session:
-        result = process_notification_deliveries(session, http_client=outbound)
+    with httpx.Client(transport=transport) as outbound:
+        result = process_notification_deliveries(http_client=outbound)
     assert result.delivered == 2
     assert len(sent) == 2
     for request in sent:
