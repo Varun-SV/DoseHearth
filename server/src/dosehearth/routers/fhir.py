@@ -322,7 +322,27 @@ def _medication_resource(medication: Medication) -> dict[str, Any]:
     return result
 
 
-def _request_resource(regimen: Regimen, version: FHIRVersion) -> dict[str, Any]:
+def _request_status(regimen: Regimen, moment: datetime) -> str:
+    """FHIR MedicationRequest.status for a DoseHearth regimen.
+
+    A finite course whose end_at has passed is no longer an active order even
+    though its row still reads "active": nothing sweeps that column when a
+    course simply runs out. FHIR separates the two endings -- "stopped" is an
+    order ended early, "completed" one that ran its planned course -- so a
+    system importing this bundle does not keep scheduling doses for a
+    prescription that finished on its own.
+    """
+
+    if regimen.status != "active":
+        return "stopped"
+    if regimen.end_at is not None and regimen.end_at <= moment:
+        return "completed"
+    return "active"
+
+
+def _request_resource(
+    regimen: Regimen, version: FHIRVersion, moment: datetime
+) -> dict[str, Any]:
     schedule = json.dumps(regimen.schedule_rule, separators=(",", ":"), sort_keys=True)
     # regimen.dose_quantity/dose_unit hold the first dose variant's inventory
     # consumption (what RegimenCreate._normalize_schedule stores there for
@@ -334,7 +354,7 @@ def _request_resource(regimen: Regimen, version: FHIRVersion) -> dict[str, Any]:
     request: dict[str, Any] = {
         "resourceType": "MedicationRequest",
         "id": str(regimen.id),
-        "status": "active" if regimen.status == "active" else "stopped",
+        "status": _request_status(regimen, moment),
         "intent": "order",
         "subject": {"reference": f"urn:uuid:{regimen.profile_id}"},
         "authoredOn": regimen.created_at.isoformat(),
@@ -416,6 +436,9 @@ def export_fhir_bundle(
         action="view_records",
         category="records",
     )
+    # One instant for the whole bundle, so every MedicationRequest in it is
+    # judged active or finished against the same moment.
+    exported_at = datetime.now(UTC)
     regimens = list(
         session.scalars(
             select(Regimen).where(
@@ -442,7 +465,7 @@ def export_fhir_bundle(
             "extension": [{"url": PROFILE_TYPE_EXTENSION, "valueCode": profile.profile_type}],
         },
         *[_medication_resource(item) for item in medications],
-        *[_request_resource(item, version) for item in regimens],
+        *[_request_resource(item, version, exported_at) for item in regimens],
     ]
     if include_dose_history:
         states = list(
@@ -746,7 +769,11 @@ def reject_fhir_import(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> None:
-    item = _get_import(session, principal.household_id, import_id)
+    # Lock before reading the status. Without it a reject that overlaps an
+    # activation reads "reviewed", passes the terminal check below, and
+    # overwrites the status the activation just wrote -- leaving an import
+    # marked rejected even though it already created a regimen.
+    item = _get_import(session, principal.household_id, import_id, for_update=True)
     if item.status in ("activated", "rejected"):
         raise HTTPException(
             status_code=409,

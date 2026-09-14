@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from dosehearth import db
+from dosehearth.models import Regimen
 
 
 def _resources(bundle: dict) -> dict[str, list[dict]]:
@@ -527,3 +528,78 @@ def test_fhir_import_rejects_unbounded_or_non_medication_bundles(
     )
     assert response.status_code == 422
     assert "no MedicationRequest" in response.json()["detail"]
+
+
+def _set_regimen(regimen: dict, **fields: object) -> None:
+    """Write regimen columns the API deliberately does not expose.
+
+    A course reaching its end_at is something time does, not something a
+    request does, so there is no endpoint that puts a regimen in that state.
+    """
+
+    with db.session_scope() as session:
+        row = session.get(Regimen, UUID(regimen["id"]))
+        assert row is not None
+        for name, value in fields.items():
+            setattr(row, name, value)
+
+
+def _exported_request_status(client: TestClient, household: dict) -> str:
+    bundle = client.get(
+        f"/api/v1/interoperability/fhir/R5/profiles/"
+        f"{household['profile']['id']}/export",
+        headers=household["headers"],
+    ).json()
+    return _resources(bundle)["MedicationRequest"][0]["status"]
+
+
+def test_fhir_export_reports_a_finished_course_as_completed_not_active(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """A finite course that has run past its end_at is not an active order.
+
+    Nothing sweeps `Regimen.status` when a course simply runs out, so the row
+    still reads "active" long after the last dose. Exporting that as FHIR
+    `active` tells the receiving system to keep scheduling doses for a
+    prescription that finished. FHIR separates the two endings, so a course
+    that ran its planned length is `completed` while one ended early stays
+    `stopped`.
+    """
+
+    assert _exported_request_status(client, household) == "active"
+
+    _set_regimen(fixed_regimen, end_at=datetime.now(UTC) - timedelta(days=1))
+
+    assert _exported_request_status(client, household) == "completed"
+
+
+def test_fhir_export_still_reports_a_regimen_stopped_early_as_stopped(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """The completed/stopped distinction must not collapse: a course ended by
+    hand is `stopped` whether or not an end_at has also passed."""
+
+    _set_regimen(
+        fixed_regimen,
+        status="stopped",
+        end_at=datetime.now(UTC) - timedelta(days=1),
+    )
+
+    assert _exported_request_status(client, household) == "stopped"
+
+
+def test_fhir_export_keeps_a_course_active_until_its_end_passes(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    """A finite course still running is active; the boundary is end_at, not
+    the mere presence of one."""
+
+    _set_regimen(fixed_regimen, end_at=datetime.now(UTC) + timedelta(days=30))
+
+    assert _exported_request_status(client, household) == "active"

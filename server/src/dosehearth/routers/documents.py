@@ -774,7 +774,15 @@ def approve_prescription(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> PrescriptionVersionResponse:
-    version = _get_prescription(session, principal.household_id, prescription_id)
+    # Lock before reading the status, for the same reason activation does.
+    # Two concurrent approvals would both read "draft" and both write the
+    # approval fields and the document status; worse, an approval overlapping
+    # any other status transition can overwrite the state that transition
+    # just committed. The lock makes the second request observe the first's
+    # write and fall into the 409 below.
+    version = _get_prescription(
+        session, principal.household_id, prescription_id, for_update=True
+    )
     if version.status != "draft":
         raise HTTPException(status_code=409, detail="only a draft prescription can be approved")
     document = session.get(Document, version.document_id)
