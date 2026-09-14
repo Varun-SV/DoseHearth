@@ -121,6 +121,10 @@ class _DeliveryPlan:
     recipient_key: str
     alert: _AlertSnapshot
     settings: _SettingsSnapshot | None
+    # The attempt number this claim burned. It advances by exactly one per
+    # claim, so it doubles as an ownership token: a worker may only record an
+    # outcome while the row still reads the attempt it claimed.
+    attempts: int
 
 
 def register_push_provider_token(
@@ -294,33 +298,36 @@ def _push_recipient_is_current(
     )
 
 
-def claim_due_deliveries(
-    session: Session, moment: datetime, limit: int
-) -> tuple[list[_DeliveryPlan], int]:
-    """Phase 1: resolve cancellations and claim the rest, inside one transaction.
+def _claim_next_delivery(
+    session: Session, moment: datetime, *, skip: set[uuid.UUID]
+) -> tuple[_DeliveryPlan | None, int, int]:
+    """Phase 1: claim exactly one delivery, settling anything ahead of it.
 
-    Every decision that needs the database is made here, so that phase 2 has
-    nothing left to look up. Claiming burns the attempt up front and parks the
-    row on a lease. That makes a mid-attempt crash cost one attempt rather than
-    leaving the delivery eligible for an unbounded retry loop, and it keeps
-    ``MAX_ATTEMPTS`` an exact bound on how many times a recipient is contacted.
+    One row per transaction, not a batch. A lease has to outlive the attempt
+    it protects, and a batch of up to ``limit`` sequential attempts at a 15s
+    timeout each runs far past any lease short enough to be useful for
+    recovering a crashed worker's rows. Claiming one at a time makes the lease
+    cover exactly one network call, which is a bound that actually holds.
+
+    Cancellations and rows already past the retry ceiling are settled here,
+    inside this transaction, so they cost no network call and cannot be
+    claimed again.
     """
 
-    deliveries = list(
-        session.scalars(
-            select(NotificationDelivery)
-            .where(
-                NotificationDelivery.status == "pending",
-                NotificationDelivery.next_attempt_at <= moment,
-            )
-            .order_by(NotificationDelivery.next_attempt_at, NotificationDelivery.id)
-            .limit(limit)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    plans: list[_DeliveryPlan] = []
     cancelled = 0
-    for delivery in deliveries:
+    exhausted = 0
+    statement = (
+        select(NotificationDelivery)
+        .where(
+            NotificationDelivery.status == "pending",
+            NotificationDelivery.next_attempt_at <= moment,
+        )
+        .order_by(NotificationDelivery.next_attempt_at, NotificationDelivery.id)
+        .with_for_update(skip_locked=True)
+    )
+    if skip:
+        statement = statement.where(NotificationDelivery.id.not_in(skip))
+    for delivery in session.scalars(statement):
         alert = session.get(CaregiverAlert, delivery.alert_id)
         settings = session.get(NotificationSettings, delivery.household_id)
         if alert is None or alert.status != "open":
@@ -347,19 +354,31 @@ def claim_due_deliveries(
             delivery.last_error = "delivery destination is no longer configured"
             cancelled += 1
             continue
+        if delivery.attempts >= MAX_ATTEMPTS:
+            # The ceiling is enforced here as well as on the outcome, because
+            # a worker that died mid-attempt leaves the row pending with its
+            # attempt already burned. Without this it would be claimed again
+            # and contact the recipient a sixth, seventh, nth time -- the
+            # ceiling would bound recorded outcomes but not actual sends.
+            delivery.status = "failed"
+            if not delivery.last_error:
+                delivery.last_error = "retry ceiling reached without a recorded outcome"
+            exhausted += 1
+            continue
         delivery.attempts += 1
         delivery.next_attempt_at = moment + CLAIM_LEASE
-        plans.append(
-            _DeliveryPlan(
-                delivery_id=delivery.id,
-                channel=delivery.channel,
-                recipient_key=delivery.recipient_key,
-                alert=_AlertSnapshot(id=alert.id, created_at=alert.created_at),
-                settings=_SettingsSnapshot.of(settings) if settings is not None else None,
-            )
+        plan = _DeliveryPlan(
+            delivery_id=delivery.id,
+            channel=delivery.channel,
+            recipient_key=delivery.recipient_key,
+            alert=_AlertSnapshot(id=alert.id, created_at=alert.created_at),
+            settings=_SettingsSnapshot.of(settings) if settings is not None else None,
+            attempts=delivery.attempts,
         )
+        session.flush()
+        return plan, cancelled, exhausted
     session.flush()
-    return plans, cancelled
+    return None, cancelled, exhausted
 
 
 def _attempt_delivery(client: httpx.Client, plan: _DeliveryPlan) -> Exception | None:
@@ -383,14 +402,25 @@ def _attempt_delivery(client: httpx.Client, plan: _DeliveryPlan) -> Exception | 
 
 def record_delivery_outcome(
     session: Session, plan: _DeliveryPlan, moment: datetime, error: Exception | None
-) -> None:
-    """Phase 3: write one attempt's result in its own short transaction."""
+) -> bool:
+    """Phase 3: write one attempt's result in its own short transaction.
+
+    Returns False when this worker no longer owns the row, having written
+    nothing.
+    """
 
     delivery = session.get(NotificationDelivery, plan.delivery_id, with_for_update=True)
     if delivery is None or delivery.status != "pending":
         # Cancelled or resolved by someone else while the attempt was in
         # flight. The attempt already happened; do not revive the row.
-        return
+        return False
+    if delivery.attempts != plan.attempts:
+        # The fence. This worker's lease lapsed and another claimed the row,
+        # advancing the attempt; that newer attempt owns the outcome now.
+        # Writing ours would stamp a stale result over a fresher one -- and if
+        # ours said "delivered", it would retire a row whose live attempt is
+        # still in flight.
+        return False
     if error is None:
         delivery.status = "delivered"
         delivery.delivered_at = moment
@@ -403,6 +433,7 @@ def record_delivery_outcome(
             delay_minutes = min(60, 2 ** (delivery.attempts - 1))
             delivery.next_attempt_at = moment + timedelta(minutes=delay_minutes)
     session.flush()
+    return True
 
 
 def process_notification_deliveries(
@@ -420,22 +451,40 @@ def process_notification_deliveries(
 
     scope = session_factory or session_scope
     moment = now or datetime.now(UTC)
-    with scope() as session:
-        plans, cancelled = claim_due_deliveries(session, moment, limit)
-    # The claim transaction is committed above. Every regimen, reminder, and
-    # delivery lock it held is released before the first byte goes out.
     owns_client = http_client is None
     client = http_client or httpx.Client(timeout=15, follow_redirects=False)
-    delivered = failed = 0
+    delivered = failed = cancelled = exhausted = 0
+    sent = 0
+    # Rows this run has already attempted. Their own status and backoff keep
+    # them out of the next claim anyway; this makes that independent of the
+    # clock the caller pinned.
+    handled: set[uuid.UUID] = set()
     try:
-        for plan in plans:
+        while sent < limit:
+            # Claim, send, record -- one row at a time, each database step in
+            # its own committed transaction. No lock is held across the
+            # network call, and the lease covers exactly one attempt.
+            with scope() as session:
+                plan, run_cancelled, run_exhausted = _claim_next_delivery(
+                    session, moment, skip=handled
+                )
+            cancelled += run_cancelled
+            exhausted += run_exhausted
+            if plan is None:
+                break
+            handled.add(plan.delivery_id)
+            sent += 1
             error = _attempt_delivery(client, plan)
             # A caller that pinned ``now`` wants a deterministic clock. Otherwise
             # the backoff is measured from when this attempt actually finished,
             # so a slow run does not schedule retries that are already overdue.
             outcome_at = moment if now is not None else datetime.now(UTC)
             with scope() as session:
-                record_delivery_outcome(session, plan, outcome_at, error)
+                recorded = record_delivery_outcome(session, plan, outcome_at, error)
+            if not recorded:
+                # Fenced out: the row moved on without us. Neither outcome is
+                # this run's to report.
+                continue
             if error is None:
                 delivered += 1
             else:
@@ -444,8 +493,10 @@ def process_notification_deliveries(
         if owns_client:
             client.close()
     return DeliveryRunResult(
-        attempted=len(plans) + cancelled,
+        attempted=sent + cancelled + exhausted,
         delivered=delivered,
-        failed=failed,
+        # A row retired at the ceiling without a live attempt is a failure of
+        # the delivery, even though this run never contacted the recipient.
+        failed=failed + exhausted,
         cancelled=cancelled,
     )

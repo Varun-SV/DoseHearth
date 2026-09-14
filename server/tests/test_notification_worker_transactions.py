@@ -28,7 +28,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from dosehearth import db
+from dosehearth import db, notification_delivery
 from dosehearth.models import CaregiverAlert, NotificationDelivery
 from dosehearth.notification_delivery import (
     CLAIM_LEASE,
@@ -242,8 +242,11 @@ def test_a_dose_can_be_recorded_while_a_delivery_is_in_flight(
     regimen, occurrence = _escalating_regimen(client, household)
 
     recorded: list[tuple[int, str]] = []
+    outbound_calls = 0
 
     def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal outbound_calls
+        outbound_calls += 1
         dose = client.post(
             "/api/v1/doses",
             headers=household["headers"],
@@ -261,14 +264,23 @@ def test_a_dose_can_be_recorded_while_a_delivery_is_in_flight(
         recorded.append((dose.status_code, dose.text))
         return httpx.Response(204)
 
-    results = _tick_through(monkeypatch, httpx.MockTransport(handler))
+    _tick_through(monkeypatch, httpx.MockTransport(handler))
 
     assert [status for status, _ in recorded] == [201], (
         f"record_dose was blocked by delivery I/O: {recorded}"
     )
     # The dose landed *during* the outbound call, not after it failed: the
-    # webhook still completed, so the two genuinely overlapped.
-    assert [result.delivered for result in results] == [1]
+    # webhook request was actually issued, so the two genuinely overlapped.
+    assert outbound_calls == 1
+
+    # The run reports no delivery, and that is correct rather than a miscount:
+    # recording the dose resolved the caregiver alert, which cancels its
+    # pending deliveries, so by the time this attempt's outcome is written the
+    # row is no longer pending and the ownership check declines to stamp
+    # "delivered" over "cancelled".
+    with db.session_scope() as session:
+        delivery = session.scalars(select(NotificationDelivery)).one()
+        assert delivery.status == "cancelled"
 
 
 def test_claiming_leases_the_row_before_the_attempt(
@@ -378,3 +390,158 @@ def test_an_alert_resolved_before_the_run_is_cancelled_without_calling_out(
         delivery = session.scalars(select(NotificationDelivery)).one()
         assert delivery.status == "cancelled"
         assert delivery.attempts == 0
+
+
+def test_a_stale_worker_cannot_record_over_a_newer_attempt(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The ownership fence.
+
+    A worker whose lease lapses mid-attempt must not write its outcome
+    afterwards. The newer attempt owns the row; stamping an older result over
+    it would retire a delivery the live attempt has not finished with.
+
+    The second attempt here *fails*, so the row is still ``pending`` when the
+    stalled worker returns. That matters: the status check alone cannot catch
+    this case, so the attempt fence is the only thing standing between a stale
+    "delivered" and a delivery that silently stops retrying.
+    """
+
+    _configure_webhook(client, household)
+    _escalating_regimen(client, household)
+    assert client.post(
+        "/api/v1/reminders/advance", headers=household["headers"]
+    ).status_code == 200
+
+    moment = datetime.now(UTC)
+
+    # Claim once, as a worker that is about to stall would.
+    with db.session_scope() as session:
+        stale_plan, _, _ = notification_delivery._claim_next_delivery(
+            session, moment, skip=set()
+        )
+    assert stale_plan is not None
+    assert stale_plan.attempts == 1
+
+    # Its lease lapses; a second worker claims the row and its attempt fails.
+    after_lease = moment + CLAIM_LEASE + timedelta(seconds=1)
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(503))
+    ) as outbound:
+        second = process_notification_deliveries(now=after_lease, http_client=outbound)
+    assert second.failed == 1
+
+    with db.session_scope() as session:
+        row = session.scalars(select(NotificationDelivery)).one()
+        assert row.status == "pending"
+        assert row.attempts == 2
+        scheduled_retry = row.next_attempt_at
+
+    # The stalled worker finally returns and reports success for attempt 1.
+    with db.session_scope() as session:
+        recorded = notification_delivery.record_delivery_outcome(
+            session, stale_plan, after_lease, None
+        )
+    assert recorded is False
+
+    with db.session_scope() as session:
+        row = session.scalars(select(NotificationDelivery)).one()
+        assert row.status == "pending", (
+            "a stale worker retired a delivery whose newer attempt had failed"
+        )
+        assert row.attempts == 2
+        assert row.next_attempt_at == scheduled_retry
+        assert row.delivered_at is None
+
+
+def test_a_delivery_that_died_at_the_ceiling_is_retired_without_another_send(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """A worker that dies mid-attempt leaves the row pending with its attempt
+    already burned. If the claim path only checked the ceiling when recording
+    an outcome, that row would be picked up again and contact the recipient a
+    sixth time -- the ceiling would bound recorded outcomes but not real sends.
+    """
+
+    _configure_webhook(client, household)
+    _escalating_regimen(client, household)
+    assert client.post(
+        "/api/v1/reminders/advance", headers=household["headers"]
+    ).status_code == 200
+
+    # Simulate the crash: the row is pending, due, and has already used every
+    # attempt the ceiling allows.
+    with db.session_scope() as session:
+        row = session.scalars(select(NotificationDelivery)).one()
+        row.attempts = MAX_ATTEMPTS
+        row.status = "pending"
+        row.next_attempt_at = datetime.now(UTC) - timedelta(minutes=1)
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as outbound:
+        result = process_notification_deliveries(http_client=outbound)
+
+    assert calls == [], "a delivery past the ceiling was sent again"
+    assert result.failed == 1
+    assert result.delivered == 0
+
+    with db.session_scope() as session:
+        row = session.scalars(select(NotificationDelivery)).one()
+        assert row.status == "failed"
+        assert row.attempts == MAX_ATTEMPTS
+
+    # And it stays terminal on the next run.
+    with httpx.Client(transport=httpx.MockTransport(handler)) as outbound:
+        again = process_notification_deliveries(http_client=outbound)
+    assert again.attempted == 0
+    assert calls == []
+
+
+def test_each_delivery_is_claimed_and_leased_for_its_own_attempt(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """Claims are per-row, so a lease covers exactly one network call.
+
+    Leasing a whole batch and then sending sequentially let the batch outlive
+    its own lease: 100 rows at a 15s timeout is 25 minutes against a 5-minute
+    lease, after which a second worker could resend rows still in flight.
+    """
+
+    _configure_webhook(client, household)
+    _escalating_regimen(client, household)
+    assert client.post(
+        "/api/v1/reminders/advance", headers=household["headers"]
+    ).status_code == 200
+
+    moment = datetime.now(UTC)
+    leases_seen: list[tuple[int, datetime]] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        probe = sqlite3.connect(_database_path(), timeout=0)
+        try:
+            for attempts, next_attempt_at in probe.execute(
+                "SELECT attempts, next_attempt_at FROM notification_deliveries"
+                " WHERE status = 'pending'"
+            ).fetchall():
+                leases_seen.append(
+                    (attempts, datetime.fromisoformat(next_attempt_at).replace(tzinfo=UTC))
+                )
+        finally:
+            probe.close()
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as outbound:
+        result = process_notification_deliveries(now=moment, http_client=outbound)
+
+    assert result.delivered == 1
+    # Exactly one row was under lease while the call was in flight, and its
+    # lease is this attempt's, not a batch's.
+    assert leases_seen == [(1, moment + CLAIM_LEASE)]
