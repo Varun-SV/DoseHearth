@@ -193,6 +193,13 @@ private struct NativeReminderAction {
   // iOS never queues more than this many pending local notification
   // requests per app; anything beyond it is silently dropped when added.
   private let maxPendingNotifications = 64
+  // Bumped whenever native reminder state is invalidated wholesale -- today
+  // that is a sign-out or authorization change, which Dart signals through
+  // clearAllReminderState. A snooze that began before such a reset must not
+  // reinstall reminders for the account that has since gone away, so every
+  // asynchronous hop in the snooze path re-checks this against the value it
+  // captured on entry. Only touched on the main queue.
+  private var reminderStateGeneration = 0
 
   override func application(
     _ application: UIApplication,
@@ -267,7 +274,11 @@ private struct NativeReminderAction {
               let millis = (args["durationMillis"] as? NSNumber)?.doubleValue else {
           return result(FlutterError(code: "invalid_argument", message: "Snooze arguments are required.", details: nil))
         }
-        snoozeOccurrence(id, duration: millis / 1000); result(nil)
+        // Completion, not fire-and-forget: Dart awaits this call and treats a
+        // failure as "could not reschedule the local alert". Returning before
+        // reconciliation, cancellation, and the rebuilt requests finish made
+        // that await meaningless and the failure branch unreachable.
+        snoozeOccurrence(id, duration: millis / 1000) { _ in result(nil) }
       case "clearAllReminderState": clearAllReminderState(result)
       case "exactSchedulingAvailable": result(true)
       case "notificationsAuthorized":
@@ -507,6 +518,7 @@ private struct NativeReminderAction {
   }
 
   private func clearAllReminderState(_ result: @escaping FlutterResult) {
+    reminderStateGeneration &+= 1
     let center = UNUserNotificationCenter.current()
     center.removeAllPendingNotificationRequests()
     center.removeAllDeliveredNotifications()
@@ -526,7 +538,42 @@ private struct NativeReminderAction {
     }
   }
 
-  private func snoozeOccurrence(_ id: String, duration: TimeInterval) {
+  /// How an occurrence's persisted reminder record reads right now.
+  private enum StoredReminder {
+    /// A readable record. Its policy drives the snooze.
+    case present([String: Any])
+    /// No record under this key. cancelOccurrence() deletes it when a dose is
+    /// resolved and clearAllReminderState() removes every one of them, so an
+    /// absent record means nothing may be reinstalled for this occurrence.
+    case absent
+    /// A record exists but could not be read. That is not evidence the
+    /// occurrence was resolved, so a generic snooze stays available.
+    case unreadable
+  }
+
+  private func storedReminder(_ id: String) -> StoredReminder {
+    do {
+      guard let raw = try secureStore.get("\(reminderPrefix)\(id)") else { return .absent }
+      guard let data = raw.data(using: .utf8),
+            let item = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return .unreadable
+      }
+      return .present(item)
+    } catch {
+      return .unreadable
+    }
+  }
+
+  private func snoozeOccurrence(
+    _ id: String,
+    duration: TimeInterval,
+    completion: @escaping (Bool) -> Void
+  ) {
+    // Captured before the first asynchronous hop. Every later step compares
+    // against it, so a sign-out that lands mid-snooze suppresses the rest of
+    // this sequence instead of reinstalling reminders for the account that
+    // just went away.
+    let generation = reminderStateGeneration
     // The persisted item's `reAlertCount` only reflects what Dart knew as of
     // the last `replaceSchedule` sync. Re-alerts iOS has since delivered
     // natively (while the app was backgrounded, or simply not yet synced
@@ -539,19 +586,41 @@ private struct NativeReminderAction {
           (notification.request.content.userInfo["deliveryAction"] as? String) == "re_alerted"
       }.count
       DispatchQueue.main.async {
-        self?.performSnooze(id, duration: duration, deliveredReAlerts: deliveredReAlerts)
+        guard let self else { return completion(false) }
+        guard self.reminderStateGeneration == generation else { return completion(false) }
+        self.performSnooze(
+          id,
+          duration: duration,
+          deliveredReAlerts: deliveredReAlerts,
+          generation: generation,
+          completion: completion
+        )
       }
     }
   }
 
-  private func performSnooze(_ id: String, duration: TimeInterval, deliveredReAlerts: Int) {
+  private func performSnooze(
+    _ id: String,
+    duration: TimeInterval,
+    deliveredReAlerts: Int,
+    generation: Int,
+    completion: @escaping (Bool) -> Void
+  ) {
     var interval: TimeInterval = 900
     var remainingReAlerts = 2
     var categoryIdentifier = "DOSEHEARTH_DOSE"
-    do {
-      if let raw = try secureStore.get("\(reminderPrefix)\(id)"),
-         let data = raw.data(using: .utf8),
-         var item = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    switch storedReminder(id) {
+    case .absent:
+      // Resolved, cancelled, or cleared while this snooze was in flight.
+      // Scheduling from a record that no longer exists would resurrect a
+      // reminder for an occurrence the user has already dealt with, so drop
+      // anything still pending for it and stop.
+      return cancelPendingRequests(id) { completion(false) }
+    case .unreadable:
+      // A generic snooze remains available if the persisted policy is unreadable.
+      break
+    case .present(var item):
+      do {
         interval = (item["reAlertIntervalSeconds"] as? NSNumber)?.doubleValue ?? interval
         let maximum = (item["maxReAlerts"] as? NSNumber)?.intValue ?? remainingReAlerts
         let syncedCompleted = (item["reAlertCount"] as? NSNumber)?.intValue ?? 0
@@ -574,18 +643,29 @@ private struct NativeReminderAction {
         item["hasBeenShown"] = true
         if let updated = try? JSONSerialization.data(withJSONObject: item),
            let encoded = String(data: updated, encoding: .utf8) {
-          try? secureStore.put("\(reminderPrefix)\(id)", encoded)
+          try secureStore.put("\(reminderPrefix)\(id)", encoded)
         }
+      } catch {
+        // Writing the consumed re-alert count back failed. The snooze itself
+        // is still worth scheduling; the refill below is what could duplicate
+        // alerts, so skip it rather than the snooze.
       }
-    } catch {
-      // A generic snooze remains available if the persisted policy is unreadable.
     }
     let snoozeInterval = interval
     // An explicit snooze always earns one follow-up alert. Beyond that, keep
     // the total automatic re-alert count within the regimen policy.
     let snoozeRequestCount = max(1, remainingReAlerts)
-    let generation = UUID().uuidString
-    cancelPendingRequests(id) {
+    // Distinct per snooze so a rebuilt alert never reuses a previous
+    // sequence's identifier, which iOS would treat as a replacement.
+    let notificationGeneration = UUID().uuidString
+    cancelPendingRequests(id) { [weak self] in
+      guard let self else { return completion(false) }
+      // cancelPendingRequests() hops through two UNUserNotificationCenter
+      // callbacks; a sign-out can land inside that window too.
+      guard self.reminderStateGeneration == generation else {
+        return completion(false)
+      }
+      let pending = DispatchGroup()
       for offset in 0..<snoozeRequestCount {
         let content = UNMutableNotificationContent()
         content.title = "DoseHearth reminder"
@@ -596,18 +676,24 @@ private struct NativeReminderAction {
           "occurrenceId": id,
           "deliveryAction": "re_alerted",
         ]
+        pending.enter()
         UNUserNotificationCenter.current().add(
           UNNotificationRequest(
-            identifier: "dosehearth.\(id).snooze.\(generation).\(offset)",
+            identifier: "dosehearth.\(id).snooze.\(notificationGeneration).\(offset)",
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(
               timeInterval: max(1, duration + Double(offset) * snoozeInterval),
               repeats: false
             )
           )
-        )
+        ) { _ in pending.leave() }
       }
-      self.refillScheduleIfNeeded()
+      // Only now is the snooze actually installed, so only now may the
+      // awaiting Dart caller be told it succeeded.
+      pending.notify(queue: .main) {
+        self.refillScheduleIfNeeded()
+        completion(true)
+      }
     }
   }
 
@@ -669,13 +755,25 @@ private struct NativeReminderAction {
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    defer { completionHandler() }
-    guard let id = response.notification.request.content.userInfo["occurrenceId"] as? String else { return }
+    guard let id = response.notification.request.content.userInfo["occurrenceId"] as? String else {
+      return completionHandler()
+    }
     if response.actionIdentifier == "snoozed" {
       let until = Int64(Date().addingTimeInterval(600).timeIntervalSince1970 * 1000)
-      snoozeOccurrence(id, duration: 600)
+      // Durable first: the encrypted action record is what Dart reconciles
+      // from, and it has to survive even when the native reschedule below is
+      // suppressed because the occurrence was already resolved or the account
+      // signed out.
       persistAndEmit(NativeReminderAction(occurrenceId: id, action: "snoozed", snoozeUntilMillis: until))
-    } else if response.actionIdentifier == "taken" {
+      // iOS may suspend the app as soon as this handler reports completion.
+      // The previous `defer` released it immediately, so the reschedule raced
+      // suspension and could be cut short; hold it until the rebuilt requests
+      // are actually installed.
+      snoozeOccurrence(id, duration: 600) { _ in completionHandler() }
+      return
+    }
+    defer { completionHandler() }
+    if response.actionIdentifier == "taken" {
       persistAndEmit(NativeReminderAction(occurrenceId: id, action: "taken"))
       cancelOccurrence(id) {}
     } else if response.actionIdentifier == UNNotificationDismissActionIdentifier {
