@@ -8,7 +8,8 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_medication_ids, accessible_profile_ids
@@ -203,8 +204,8 @@ def archive_profile(
     """Archive rather than delete: a profile's dose history is a record the
     household may need to keep."""
 
+    locked_archived_at = lock_profile(session, principal.household_id, profile_id)
     profile = _get_profile(session, principal.household_id, profile_id)
-    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     active_regimens = list(
         session.scalars(
             select(Regimen).where(
@@ -309,25 +310,40 @@ def _get_profile(session: Session, household_id: UUID, profile_id: UUID) -> Prof
 
 
 def lock_profile(session: Session, household_id: UUID, profile_id: UUID) -> datetime | None:
-    """Serialize profile archival against concurrent regimen creation.
+    """Serialize profile archival against concurrent schedule mutations.
 
-    Both paths are a plain check-then-write on ``profile.archived_at``:
-    without a lock, one manager archiving a profile and another creating a
-    regimen for it can each read it as unarchived and both commit, leaving
-    an archived profile with an active regimen that still appears in
-    schedule projection. Locking the profile row makes the check-then-write
-    atomic across transactions.
-
-    Returns ``archived_at`` read *after* the lock is acquired -- a value
-    already loaded onto a ``Profile`` object before this call may be stale
-    relative to it, so callers must use this return value for the
-    archival check rather than the object's own attribute.
+    PostgreSQL uses a row lock. SQLite ignores FOR UPDATE, so reserve its
+    single writer with a self-assignment update before reading archival state.
     """
-    return session.execute(
-        select(Profile.archived_at)
-        .where(Profile.id == profile_id, Profile.household_id == household_id)
-        .with_for_update()
-    ).scalar_one()
+
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            result = session.execute(
+                update(Profile)
+                .where(Profile.id == profile_id, Profile.household_id == household_id)
+                .values(archived_at=Profile.archived_at)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
+            return session.scalar(
+                select(Profile.archived_at).where(
+                    Profile.id == profile_id,
+                    Profile.household_id == household_id,
+                )
+            )
+        row = session.execute(
+            select(Profile.archived_at)
+            .where(Profile.id == profile_id, Profile.household_id == household_id)
+            .with_for_update()
+        ).first()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
+        return row[0]
+    except OperationalError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="another profile update is in progress; refresh and retry",
+        ) from error
 
 
 def get_medication(session: Session, household_id: UUID, medication_id: UUID) -> Medication:

@@ -7,8 +7,8 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_profile_ids, require_profile_access
@@ -16,6 +16,7 @@ from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import (
     Household,
+    OccurrenceState,
     Regimen,
     RoutineAnchor,
     RoutineAnchorOverride,
@@ -51,22 +52,38 @@ def _get_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> Routin
 def lock_anchor(session: Session, household_id: UUID, anchor_id: UUID) -> None:
     """Serialize writes that depend on an anchor's current state.
 
-    Used both for override upserts (a plain SELECT-then-INSERT/UPDATE:
-    without a lock, two concurrent requests for the same anchor and date
-    can each see no existing override and both try to INSERT, hitting the
-    unique constraint) and for archival vs. relative-regimen creation (one
-    manager archiving the anchor and another creating a regimen that
-    references it can each validate their precondition before either
-    writes, leaving an active regimen tied to an archived anchor). Locking
-    the anchor row makes each of those check-then-write sequences atomic
-    across transactions.
+    PostgreSQL locks the anchor row. SQLite ignores FOR UPDATE, so make a
+    no-op update before any anchor/profile/schedule read; this reserves its
+    single writer and turns a stale concurrent writer into a clean conflict.
     """
-    session.execute(
-        select(RoutineAnchor.id)
-        .where(RoutineAnchor.id == anchor_id, RoutineAnchor.household_id == household_id)
-        .with_for_update()
-    ).first()
 
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            result = session.execute(
+                update(RoutineAnchor)
+                .where(
+                    RoutineAnchor.id == anchor_id,
+                    RoutineAnchor.household_id == household_id,
+                )
+                .values(archived_at=RoutineAnchor.archived_at)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(status_code=404, detail="routine anchor not found")
+            return
+        if session.execute(
+            select(RoutineAnchor.id)
+            .where(
+                RoutineAnchor.id == anchor_id,
+                RoutineAnchor.household_id == household_id,
+            )
+            .with_for_update()
+        ).first() is None:
+            raise HTTPException(status_code=404, detail="routine anchor not found")
+    except OperationalError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="another routine update is in progress; refresh and retry",
+        ) from error
 
 @router.get("/anchors", response_model=list[RoutineAnchorResponse])
 def list_anchors(
@@ -106,8 +123,8 @@ def create_anchor(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RoutineAnchor:
+    locked_archived_at = lock_profile(session, principal.household_id, payload.profile_id)
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a routine to an archived profile")
     anchor = RoutineAnchor(
@@ -160,9 +177,30 @@ def _override_occurrences(
     # Include the maximum one-day relative offset plus timezone displacement.
     center = datetime.combine(payload.local_date, time(), tzinfo=UTC)
     result = {}
-    regimens = session.scalars(select(Regimen).where(
-        Regimen.household_id == anchor.household_id, Regimen.profile_id == anchor.profile_id,
-    ).order_by(Regimen.id).with_for_update())
+    statement = select(Regimen).where(
+        Regimen.household_id == anchor.household_id,
+        Regimen.profile_id == anchor.profile_id,
+    ).order_by(Regimen.id)
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            # FOR UPDATE is ignored on SQLite. This self-assignment is
+            # the matching regimen serialization point used by record_dose.
+            session.execute(
+                update(Regimen)
+                .where(
+                    Regimen.household_id == anchor.household_id,
+                    Regimen.profile_id == anchor.profile_id,
+                )
+                .values(status=Regimen.status)
+            )
+            regimens = session.scalars(statement.execution_options(populate_existing=True))
+        else:
+            regimens = session.scalars(statement.with_for_update())
+    except OperationalError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="another regimen update is in progress; refresh and retry",
+        ) from error
     for regimen in regimens:
         rules = {
             rule.rule_id for rule in parse_schedule_plan(regimen.schedule_rule).rules
@@ -189,8 +227,8 @@ def upsert_override(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RoutineAnchorOverride:
+    lock_anchor(session, principal.household_id, anchor_id)
     anchor = _get_anchor(session, principal.household_id, anchor_id)
-    lock_anchor(session, principal.household_id, anchor.id)
     # A relative rule's occurrence identity stays anchored to anchor_id +
     # date while time_on() recomputes scheduled_at from this override on
     # every read. Backdating one for a day that has already concluded --
@@ -234,14 +272,37 @@ def upsert_override(
         override.created_at = datetime.now(UTC)
     session.flush()
     after = _override_occurrences(session, anchor, payload, now)
+    changed_occurrence_ids: set[UUID] = set()
     for occurrence_id in before.keys() | after.keys():
         previous, proposed = before.get(occurrence_id), after.get(occurrence_id)
-        if previous != proposed and any(
-            instant is not None and instant <= now for instant in (previous, proposed)
-        ):
+        if previous == proposed:
+            continue
+        if any(instant is not None and instant <= now for instant in (previous, proposed)):
             raise HTTPException(
                 status_code=422,
                 detail="cannot change a routine override that moves or removes an already-due dose",
+            )
+        changed_occurrence_ids.add(occurrence_id)
+
+    # A caregiver may resolve a future dose early. Its stable occurrence ID
+    # must then be immutable too: moving or cancelling the anchor after that
+    # resolution would make history disagree with the recorded schedule.
+    if changed_occurrence_ids:
+        resolved = set(
+            session.scalars(
+                select(OccurrenceState.occurrence_id)
+                .where(
+                    OccurrenceState.household_id == principal.household_id,
+                    OccurrenceState.profile_id == anchor.profile_id,
+                    OccurrenceState.occurrence_id.in_(changed_occurrence_ids),
+                )
+                .with_for_update()
+            )
+        )
+        if resolved:
+            raise HTTPException(
+                status_code=409,
+                detail="cannot change a routine override for an already resolved dose",
             )
     record_audit(
         session,
@@ -264,8 +325,8 @@ def archive_anchor(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> None:
+    lock_anchor(session, principal.household_id, anchor_id)
     anchor = _get_anchor(session, principal.household_id, anchor_id)
-    lock_anchor(session, principal.household_id, anchor.id)
     now = datetime.now(UTC)
     active_regimens = session.scalars(
         select(Regimen).where(

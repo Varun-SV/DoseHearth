@@ -25,7 +25,13 @@ from dosehearth.schemas import (
     InventoryReconciliationMark,
     PrnCheckResponse,
 )
-from dosehearth.services import ServiceError, check_prn, record_audit, record_dose
+from dosehearth.services import (
+    ServiceError,
+    check_prn,
+    record_audit,
+    record_dose,
+    reserve_regimen_mutation,
+)
 
 router = APIRouter(prefix="/api/v1/doses", tags=["doses"])
 
@@ -74,6 +80,13 @@ def log_dose(
     creating a second one, so an offline client's outbox is safe to retry.
     """
 
+    # On SQLite this is an UPDATE-based writer reservation, intentionally
+    # taken before the access lookup so a dose cannot validate against a stale
+    # read snapshot and then promote into a competing writer.
+    try:
+        reserve_regimen_mutation(session, principal.household_id, payload.regimen_id)
+    except ServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
     regimen = require_regimen_access(session, principal, payload.regimen_id)
     try:
         recorded = record_dose(

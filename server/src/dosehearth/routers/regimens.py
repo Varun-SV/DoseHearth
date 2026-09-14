@@ -174,8 +174,8 @@ def create_regimen(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RegimenResponse:
+    locked_archived_at = lock_profile(session, principal.household_id, payload.profile_id)
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
     medication = get_medication(session, principal.household_id, payload.medication_id)
     if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a regimen to an archived profile")

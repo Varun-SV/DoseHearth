@@ -1668,6 +1668,7 @@ def test_the_travel_zone_sweep_is_bounded_but_never_budgets_the_home_zone() -> N
         start_at=datetime(2026, 1, 1, tzinfo=UTC),
         home_timezone="Asia/Kolkata",
         timezone_behavior="travel_local",
+        timezone_untrusted=False,
         rule_id=uuid.uuid4(),
         variant_id=uuid.uuid4(),
     )
@@ -1698,3 +1699,80 @@ def test_the_travel_zone_sweep_is_bounded_but_never_budgets_the_home_zone() -> N
     # The budget is consumed by the speculative zones actually swept, and is
     # shared across regimens so a household with many cannot multiply it.
     assert generous[0] < 1_000_000
+
+
+
+def test_upgrading_a_stopped_regimen_with_an_invalid_home_timezone_is_safe(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """Stopped invalid-zone history is preserved, but never guessed in UTC."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = uuid.uuid4()
+            dose_event_id = uuid.uuid4()
+            start_at = datetime(2026, 1, 1, tzinfo=UTC)
+            legacy_occurrence_id = uuid.uuid4()
+            connection.execute(
+                tables["regimens"].insert().values(
+                    id=regimen_id, household_id=household_id, profile_id=profile_id,
+                    medication_id=medication_id, status="stopped",
+                    schedule_rule={"kind": "fixed", "local_times": ["08:00"]},
+                    home_timezone="Not/AZone", timezone_behavior="home",
+                    dose_quantity=Decimal("1"), dose_unit="tablet",
+                    start_at=start_at, created_at=start_at,
+                )
+            )
+            connection.execute(
+                tables["dose_events"].insert().values(
+                    id=dose_event_id,
+                    household_id=household_id,
+                    profile_id=profile_id,
+                    regimen_id=regimen_id,
+                    occurrence_id=legacy_occurrence_id,
+                    action="taken",
+                    occurred_at=start_at,
+                    recorded_at=start_at,
+                    device_id=uuid.uuid4(),
+                    device_sequence=1,
+                )
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        with engine.begin() as connection:
+            regimens = sa.table(
+                "regimens", sa.column("id", sa.Uuid()),
+                sa.column("home_timezone", sa.Text()), sa.column("schedule_rule", sa.JSON()),
+            )
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("scheduled_at", dosehearth.db.UtcDateTime()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            row = connection.execute(
+                sa.select(regimens.c.home_timezone, regimens.c.schedule_rule)
+                .where(regimens.c.id == regimen_id)
+            ).one()
+            assert row.home_timezone == "UTC"
+            assert row.schedule_rule["version"] == 2
+
+            migrated = connection.execute(
+                sa.select(
+                    v2_dose_events.c.occurrence_id,
+                    v2_dose_events.c.scheduled_at,
+                    v2_dose_events.c.nominal_slot,
+                    v2_dose_events.c.inventory_status,
+                ).where(v2_dose_events.c.id == dose_event_id)
+            ).one()
+            assert migrated.occurrence_id != legacy_occurrence_id
+            assert migrated.scheduled_at is None
+            assert migrated.nominal_slot == f"legacy_unmapped:{legacy_occurrence_id}"
+            assert migrated.inventory_status == "needs_stock_reconciliation"
+    finally:
+        engine.dispose()

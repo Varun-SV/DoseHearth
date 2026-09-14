@@ -62,6 +62,10 @@ class _LegacyRegimen:
     start_at: datetime
     home_timezone: str
     timezone_behavior: str
+    # An invalid zone on a stopped legacy record is normalized only to make
+    # its V2 document parseable.  Its historical scheduled IDs cannot safely
+    # be reprojected through that substitute zone.
+    timezone_untrusted: bool
     rule_id: uuid.UUID
     variant_id: uuid.UUID
 
@@ -341,6 +345,7 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
         sa.column("dose_unit", sa.Text()),
         sa.column("home_timezone", sa.Text()),
         sa.column("timezone_behavior", sa.String()),
+        sa.column("status", sa.String()),
         sa.column("start_at", dosehearth.db.UtcDateTime()),
     )
     legacy_regimens: dict[uuid.UUID, _LegacyRegimen] = {}
@@ -353,12 +358,34 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
         variant_id = _derived_id(regimen_id, "default-variant")
         rule_id = _derived_id(regimen_id, "default-rule")
         start_at = _aware_datetime(row["start_at"])
+        home_timezone = str(row["home_timezone"])
+        timezone_untrusted = False
+        try:
+            home_zone = _legacy_zone(regimen_id, home_timezone)
+        except RuntimeError:
+            # A stopped legacy regimen cannot produce another dose, so a
+            # historical invalid zone should not strand the whole household at
+            # startup. Preserve its raw dose history through the existing
+            # quarantine path and normalize the inactive row to UTC solely so
+            # the V2 document remains parseable. Active records still fail
+            # clearly rather than silently changing an ongoing schedule.
+            if row["status"] != "stopped":
+                raise
+            home_timezone = "UTC"
+            timezone_untrusted = True
+            home_zone = ZoneInfo(home_timezone)
+            connection.execute(
+                regimens.update()
+                .where(regimens.c.id == row["id"])
+                .values(home_timezone=home_timezone)
+            )
         legacy_regimens[regimen_id] = _LegacyRegimen(
             regimen_id=regimen_id,
             schedule_rule=dict(raw),
             start_at=start_at,
-            home_timezone=row["home_timezone"],
+            home_timezone=home_timezone,
             timezone_behavior=row["timezone_behavior"],
+            timezone_untrusted=timezone_untrusted,
             rule_id=rule_id,
             variant_id=variant_id,
         )
@@ -372,7 +399,6 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
         }
         kind = raw.get("kind")
         if kind == "fixed":
-            home_zone = _legacy_zone(regimen_id, row["home_timezone"])
             anchor_date = start_at.astimezone(home_zone).date().isoformat()
             # A V1 fixed schedule's weekday list was interpreted through a
             # frozenset and so could validly contain duplicates (e.g.
@@ -520,8 +546,17 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
     ] = {}
     travel_budget = [_MAX_LEGACY_TRAVEL_ZONE_CANDIDATES]
     for regimen_id, target_ids in targets_by_regimen.items():
+        regimen = legacy_regimens[regimen_id]
+        if regimen.timezone_untrusted:
+            # A stopped legacy row with an invalid IANA zone was normalized to
+            # UTC solely to preserve an operable V2 document.  Using UTC to
+            # derive historical scheduled IDs would assert facts the source
+            # data cannot support, so let every scheduled event take the
+            # existing legacy_unmapped quarantine path below.
+            mappings_by_regimen[regimen_id] = {}
+            continue
         mappings_by_regimen[regimen_id] = _map_legacy_scheduled_occurrences(
-            legacy_regimens[regimen_id],
+            regimen,
             target_ids,
             horizon_by_regimen[regimen_id],
             travel_budget,

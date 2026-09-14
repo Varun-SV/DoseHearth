@@ -498,3 +498,364 @@ def test_prescription_consumption_policy_controls_correction_transitions(
         assert result.status_code == 201, result.text
         with db.session_scope() as session:
             assert session.scalars(select(StockLot)).one().quantity == quantity
+
+
+
+def test_inventory_consuming_prn_outcomes_enforce_prn_limits(client, household) -> None:
+    """A consuming PRN outcome counts until it is corrected away."""
+
+    from dosehearth.models import Regimen
+
+    now = datetime.now(UTC)
+    created = client.post("/api/v1/regimens", headers=household["headers"], json={
+        "profile_id": household["profile"]["id"],
+        "medication_id": household["medication"]["id"],
+        "schedule_rule": {"kind": "prn", "max_doses": 1, "rolling_window_hours": "24"},
+        "dose_quantity": "1", "dose_unit": "tablet", "home_timezone": "UTC",
+        "start_at": (now - timedelta(hours=1)).isoformat(),
+    })
+    assert created.status_code == 201, created.text
+    regimen_id = created.json()["id"]
+    with db.session_scope() as session:
+        regimen = session.get(Regimen, UUID(regimen_id))
+        assert regimen is not None
+        regimen.schedule_rule = {
+            **regimen.schedule_rule, "inventory_consuming_actions": ["taken", "vomited"]
+        }
+
+    first_occurrence_id = str(uuid4())
+    first_device_id = str(uuid4())
+    payload = {
+        "regimen_id": regimen_id, "occurrence_kind": "prn", "action": "taken",
+        "occurred_at": now.isoformat(), "device_sequence": 1,
+        "occurrence_id": first_occurrence_id, "device_id": first_device_id,
+    }
+    first = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert first.status_code == 201, first.text
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("2.9")
+
+    # A consuming-to-consuming correction is still a single administration:
+    # it must not spend stock twice or free a PRN slot.
+    consuming_correction = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            **payload,
+            "action": "vomited",
+            "expected_revision": 1,
+            "device_sequence": 2,
+        },
+    )
+    assert consuming_correction.status_code == 201, consuming_correction.text
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("2.9")
+
+    # The current occurrence state, rather than any historical consuming
+    # action, drives the limit. Correcting it away restores stock and makes
+    # room for a new administration.
+    correction = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            **payload,
+            "action": "skipped",
+            "expected_revision": 2,
+            "device_sequence": 3,
+        },
+    )
+    assert correction.status_code == 201, correction.text
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("3")
+
+    permitted = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": regimen_id,
+            "occurrence_kind": "prn",
+            "occurrence_id": str(uuid4()),
+            "action": "vomited",
+            "occurred_at": now.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert permitted.status_code == 201, permitted.text
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("2.9")
+
+    rejected = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": regimen_id,
+            "occurrence_kind": "prn",
+            "occurrence_id": str(uuid4()),
+            "action": "vomited",
+            "occurred_at": now.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert rejected.status_code == 409, rejected.text
+    with db.session_scope() as session:
+        assert session.scalars(select(StockLot)).one().quantity == Decimal("2.9")
+
+def _seed_file_sqlite_household(client: TestClient) -> dict:
+    setup = client.post(
+        "/api/v1/setup",
+        json={
+            "household_name": "Concurrent SQLite Household",
+            "default_timezone": "Asia/Kolkata",
+            "manager_login_name": "sqlite-manager",
+            "manager_display_name": "SQLite Manager",
+            "manager_password": "correct-horse-battery",
+        },
+    )
+    assert setup.status_code == 201, setup.text
+    headers = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+    profile = client.post(
+        "/api/v1/profiles",
+        headers=headers,
+        json={"display_name": "Amma", "profile_type": "adult", "timezone": "Asia/Kolkata"},
+    )
+    assert profile.status_code == 201, profile.text
+    medication = client.post(
+        "/api/v1/medications",
+        headers=headers,
+        json={
+            "exact_wording": "Metformin 500mg tablet",
+            "canonical_unit": "tablet",
+            "dose_form": "tablet",
+            "unit_conversions": [],
+        },
+    )
+    assert medication.status_code == 201, medication.text
+    return {"headers": headers, "profile": profile.json(), "medication": medication.json()}
+
+
+def test_sqlite_serializes_distinct_prn_administrations(tmp_path, monkeypatch) -> None:
+    """Two PRN UUIDs cannot both pass max_doses=1 on file-backed SQLite."""
+
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from dosehearth import services
+    from dosehearth.api import app
+    from dosehearth.models import DoseEvent, Regimen
+    from dosehearth.services import ServiceError, record_dose
+
+    engine = db.create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'prn-race.sqlite3'}")
+    db.configure(engine)
+    try:
+        with TestClient(app) as file_client:
+            household = _seed_file_sqlite_household(file_client)
+            now = datetime.now(UTC)
+            created = file_client.post(
+                "/api/v1/regimens",
+                headers=household["headers"],
+                json={
+                    "profile_id": household["profile"]["id"],
+                    "medication_id": household["medication"]["id"],
+                    "schedule_rule": {"kind": "prn", "max_doses": 1, "rolling_window_hours": "24"},
+                    "dose_quantity": "1",
+                    "dose_unit": "tablet",
+                    "home_timezone": "UTC",
+                    "start_at": (now - timedelta(hours=1)).isoformat(),
+                },
+            )
+            assert created.status_code == 201, created.text
+            regimen_id = UUID(created.json()["id"])
+
+            entered = Event()
+            release = Event()
+            real_effective_taken_times = services._effective_taken_times
+
+            def hold_first_policy_check(*args, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    assert release.wait(timeout=5), "test did not release the first writer"
+                return real_effective_taken_times(*args, **kwargs)
+
+            monkeypatch.setattr(services, "_effective_taken_times", hold_first_policy_check)
+
+            def attempt(device_id):
+                try:
+                    with db.session_scope() as session:
+                        regimen = session.get(Regimen, regimen_id)
+                        assert regimen is not None
+                        return record_dose(
+                            session,
+                            household_id=regimen.household_id,
+                            actor_account_id=None,
+                            regimen=regimen,
+                            occurrence_id=uuid4(),
+                            occurrence_kind="prn",
+                            rule_id=None,
+                            dose_variant_id=None,
+                            scheduled_at=None,
+                            expected_revision=0,
+                            action="taken",
+                            occurred_at=now,
+                            device_id=device_id,
+                            device_sequence=1,
+                        )
+                except ServiceError as error:
+                    return error
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(attempt, uuid4())
+                assert entered.wait(timeout=5)
+                second = pool.submit(attempt, uuid4())
+                release.set()
+                outcomes = [first.result(timeout=5), second.result(timeout=5)]
+
+            successes = [item for item in outcomes if not isinstance(item, ServiceError)]
+            conflicts = [item for item in outcomes if isinstance(item, ServiceError)]
+            assert len(successes) == 1
+            assert len(conflicts) == 1
+            assert conflicts[0].status_code == 409
+            with db.session_scope() as session:
+                assert len(list(session.scalars(select(DoseEvent)))) == 1
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_serializes_early_dose_and_routine_override(tmp_path, monkeypatch) -> None:
+    """An override sees an early resolution instead of racing past it on SQLite."""
+
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from zoneinfo import ZoneInfo
+
+    from dosehearth import services
+    from dosehearth.api import app
+    from dosehearth.models import Regimen
+    from dosehearth.routers import routines as routine_router
+    from dosehearth.services import ServiceError, record_dose
+
+    engine = db.create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'routine-race.sqlite3'}")
+    db.configure(engine)
+    try:
+        with TestClient(app) as file_client:
+            household = _seed_file_sqlite_household(file_client)
+            now = datetime.now(UTC)
+            local_day = (now + timedelta(days=1)).astimezone(
+                ZoneInfo("Asia/Kolkata")
+            ).date()
+            anchor = file_client.post(
+                "/api/v1/routines/anchors",
+                headers=household["headers"],
+                json={
+                    "profile_id": household["profile"]["id"],
+                    "label": "Dinner",
+                    "default_local_time": "20:00:00",
+                },
+            )
+            assert anchor.status_code == 201, anchor.text
+            anchor_id = anchor.json()["id"]
+            variant_id = str(uuid4())
+            created = file_client.post(
+                "/api/v1/regimens",
+                headers=household["headers"],
+                json={
+                    "profile_id": household["profile"]["id"],
+                    "medication_id": household["medication"]["id"],
+                    "schedule": {
+                        "version": 2,
+                        "dose_variants": [{
+                            "variant_id": variant_id,
+                            "label": "After dinner",
+                            "prescribed_quantity": "1",
+                            "prescribed_unit": "tablet",
+                            "inventory_quantity": "1",
+                            "inventory_unit": "tablet",
+                        }],
+                        "rules": [{
+                            "kind": "relative",
+                            "dose_variant_id": variant_id,
+                            "routine_anchor_id": anchor_id,
+                            "offset_minutes": 30,
+                            "recurrence": {"kind": "daily", "anchor_date": local_day.isoformat()},
+                        }],
+                    },
+                    "home_timezone": "Asia/Kolkata",
+                    "start_at": now.isoformat(),
+                },
+            )
+            assert created.status_code == 201, created.text
+            regimen_id = created.json()["id"]
+            schedule = file_client.get(
+                "/api/v1/schedule",
+                headers=household["headers"],
+                params={"window_start": now.isoformat(), "window_end": (now + timedelta(days=3)).isoformat()},
+            )
+            assert schedule.status_code == 200, schedule.text
+            target = next(item for item in schedule.json() if item["regimen_id"] == regimen_id)
+
+            entered = Event()
+            release = Event()
+            override_started = Event()
+            real_resolve = services._resolve_dose_occurrence
+            real_lock_anchor = routine_router.lock_anchor
+
+            def hold_first_resolution(*args, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    assert release.wait(timeout=5), "test did not release the dose writer"
+                return real_resolve(*args, **kwargs)
+
+            def mark_override_start(*args, **kwargs):
+                override_started.set()
+                return real_lock_anchor(*args, **kwargs)
+
+            monkeypatch.setattr(services, "_resolve_dose_occurrence", hold_first_resolution)
+            monkeypatch.setattr(routine_router, "lock_anchor", mark_override_start)
+
+            def resolve_early():
+                try:
+                    with db.session_scope() as session:
+                        regimen = session.get(Regimen, UUID(regimen_id))
+                        assert regimen is not None
+                        return record_dose(
+                            session,
+                            household_id=regimen.household_id,
+                            actor_account_id=None,
+                            regimen=regimen,
+                            occurrence_id=UUID(target["occurrence_id"]),
+                            occurrence_kind=target["occurrence_kind"],
+                            rule_id=UUID(target["rule_id"]),
+                            dose_variant_id=UUID(target["dose_variant_id"]),
+                            scheduled_at=datetime.fromisoformat(target["scheduled_at"]),
+                            expected_revision=0,
+                            action="skipped",
+                            occurred_at=now,
+                            device_id=uuid4(),
+                            device_sequence=1,
+                        )
+                except ServiceError as error:
+                    return error
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                dose = pool.submit(resolve_early)
+                assert entered.wait(timeout=5)
+                override = pool.submit(
+                    file_client.post,
+                    f"/api/v1/routines/anchors/{anchor_id}/overrides",
+                    headers=household["headers"],
+                    json={"local_date": local_day.isoformat(), "local_time": "21:00:00"},
+                )
+                assert override_started.wait(timeout=5)
+                release.set()
+                dose_result = dose.result(timeout=5)
+                override_result = override.result(timeout=5)
+
+            assert not isinstance(dose_result, ServiceError)
+            assert override_result.status_code == 409, override_result.text
+            assert override_result.json()["detail"] in {
+                "cannot change a routine override for an already resolved dose",
+                "another routine update is in progress; refresh and retry",
+            }
+    finally:
+        engine.dispose()

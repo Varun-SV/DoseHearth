@@ -16,8 +16,8 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -520,13 +520,18 @@ def _effective_taken_times(
     rule_id: UUID,
     excluding_occurrence_id: UUID | None = None,
 ) -> list[datetime]:
+    # PRN limits describe actual administrations, not one display label.
+    # A prescription can explicitly make another outcome (for example, "vomited")
+    # inventory-consuming; that outcome must count toward its maximum and
+    # minimum interval exactly as "taken" does.
+    consuming_actions = parse_schedule_plan(regimen.schedule_rule).inventory_consuming_actions
     statement = (
         select(DoseEvent.occurred_at)
         .join(OccurrenceState, OccurrenceState.current_event_id == DoseEvent.id)
         .where(
             OccurrenceState.household_id == regimen.household_id,
             OccurrenceState.regimen_id == regimen.id,
-            OccurrenceState.action == "taken",
+            OccurrenceState.action.in_(consuming_actions),
             DoseEvent.rule_id == rule_id,
         )
     )
@@ -670,6 +675,66 @@ def _resolve_dose_occurrence(
     )
 
 
+def reserve_regimen_mutation(
+    session: Session,
+    household_id: UUID,
+    regimen_id: UUID,
+) -> None:
+    """Reserve the regimen's write serialization point.
+
+    PostgreSQL holds a row lock. SQLite ignores ``FOR UPDATE``, so its
+    self-assignment UPDATE deliberately acquires SQLite's single-writer
+    reservation before any mutable dose decision reads current state. A
+    competing stale reader cannot silently promote to a second writer; it is
+    returned as a retryable conflict instead.
+    """
+
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(
+                update(Regimen)
+                .where(
+                    Regimen.id == regimen_id,
+                    Regimen.household_id == household_id,
+                )
+                .values(status=Regimen.status)
+            )
+        else:
+            session.execute(
+                select(Regimen.id)
+                .where(
+                    Regimen.id == regimen_id,
+                    Regimen.household_id == household_id,
+                )
+                .with_for_update()
+            ).first()
+    except OperationalError as error:
+        raise ServiceError(
+            "another regimen update is in progress; refresh and retry",
+            status_code=409,
+        ) from error
+
+
+def lock_regimen_mutation(
+    session: Session,
+    household_id: UUID,
+    regimen_id: UUID,
+) -> Regimen:
+    """Reserve and refresh one regimen before deriving a mutable schedule."""
+
+    reserve_regimen_mutation(session, household_id, regimen_id)
+    regimen = session.scalar(
+        select(Regimen)
+        .where(
+            Regimen.id == regimen_id,
+            Regimen.household_id == household_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if regimen is None:
+        raise ServiceError("regimen not found", status_code=404)
+    return regimen
+
 def record_dose(
     session: Session,
     *,
@@ -693,6 +758,11 @@ def record_dose(
     Idempotent on ``(household_id, device_id, device_sequence)`` so an offline
     client replaying its outbox cannot double-log a dose.
     """
+
+    # This precedes the idempotency read too. Two identical offline retries
+    # must not both observe an absent device sequence and then each create a
+    # dose after the other transaction commits.
+    regimen = lock_regimen_mutation(session, household_id, regimen.id)
 
     if regimen.allowed_actions is not None and action not in regimen.allowed_actions:
         raise ServiceError(
@@ -787,20 +857,13 @@ def record_dose(
             status_code=409,
         )
 
-    if action == "taken" and resolved.kind == "prn":
-        # Each PRN dose gets a fresh, unrelated occurrence_id, so the
-        # per-occurrence lock above does not serialize two concurrent PRN
-        # doses against the same rule: both could read the same prior
-        # history, both pass the rolling/minimum-interval check, and both
-        # commit -- persisting more taken doses than the rule permits.
-        # Locking the regimen row serializes the check-then-record for
-        # every PRN dose against it.
-        session.execute(
-            select(Regimen.id).where(Regimen.id == regimen.id).with_for_update()
-        ).first()
-        prn_rule = _select_prn_rule(
-            parse_schedule_plan(regimen.schedule_rule), resolved.rule_id
-        )
+    plan = parse_schedule_plan(regimen.schedule_rule)
+    consuming_actions = plan.inventory_consuming_actions
+    if action in consuming_actions and resolved.kind == "prn":
+        # PRN administrations use distinct occurrence IDs.  The regimen lock
+        # above therefore serializes this rule-wide check with every other
+        # consuming PRN administration and with relative-routine rewrites.
+        prn_rule = _select_prn_rule(plan, resolved.rule_id)
         decision = evaluate_prn_policy(
             prn_rule.to_domain(),
             _effective_taken_times(
@@ -848,7 +911,6 @@ def record_dose(
     _flush_dose_transition(session)
 
     previous_action = current_event.action if current_event is not None else None
-    consuming_actions = parse_schedule_plan(regimen.schedule_rule).inventory_consuming_actions
     consumes = action in consuming_actions
     previously_consumed = previous_action in consuming_actions
     if consumes and not previously_consumed:

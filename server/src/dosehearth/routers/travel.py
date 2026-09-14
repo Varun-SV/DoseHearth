@@ -6,14 +6,15 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_profile_ids, require_profile_access
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import DoseEvent, OccurrenceState, Profile, Regimen, TravelContext
-from dosehearth.routers.household import _get_profile, lock_profile
+from dosehearth.routers.household import _get_profile
 from dosehearth.schemas import (
     TravelContextCreate,
     TravelContextEnd,
@@ -38,19 +39,83 @@ def _get_context(session: Session, household_id: UUID, context_id: UUID) -> Trav
 
 
 def _lock_profile_travel_contexts(session: Session, household_id: UUID, profile_id: UUID) -> None:
-    """Serialize travel-context writes for a profile.
+    """Serialize travel-context writes for a profile on both database profiles.
 
-    The overlap check below is a plain SELECT: without a lock, two
-    concurrent transactions for the same profile can each see no
-    conflicting row and both proceed to write, leaving overlapping
-    contexts. Locking the profile row makes the check-then-write atomic
-    across transactions.
+    PostgreSQL uses a row lock. SQLite ignores ``FOR UPDATE``, so acquire its
+    single-writer reservation with a harmless profile-row update before the
+    overlap query; callers invoke this before any profile/context read. The
+    second writer then observes the first committed context before it checks
+    for overlap instead of accepting two overlapping intervals.
     """
-    session.execute(
+    if session.get_bind().dialect.name == "sqlite":
+        try:
+            result = session.execute(
+                update(Profile)
+                .where(Profile.id == profile_id, Profile.household_id == household_id)
+                .values(archived_at=Profile.archived_at)
+            )
+        except OperationalError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="another travel-context update is in progress; refresh and retry",
+            ) from error
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="profile not found")
+        return
+    if session.execute(
         select(Profile.id)
         .where(Profile.id == profile_id, Profile.household_id == household_id)
         .with_for_update()
-    ).first()
+    ).first() is None:
+        raise HTTPException(status_code=404, detail="profile not found")
+
+
+def _lock_context_profile(session: Session, household_id: UUID, context_id: UUID) -> UUID:
+    """Acquire the same profile serialization point before ending a context."""
+    profile_for_context = (
+        select(TravelContext.profile_id)
+        .where(
+            TravelContext.id == context_id,
+            TravelContext.household_id == household_id,
+        )
+        .scalar_subquery()
+    )
+    if session.get_bind().dialect.name == "sqlite":
+        try:
+            result = session.execute(
+                update(Profile)
+                .where(
+                    Profile.household_id == household_id,
+                    Profile.id == profile_for_context,
+                )
+                .values(archived_at=Profile.archived_at)
+            )
+        except OperationalError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="another travel-context update is in progress; refresh and retry",
+            ) from error
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="travel context not found")
+        profile_id = session.scalar(
+            select(TravelContext.profile_id).where(
+                TravelContext.id == context_id,
+                TravelContext.household_id == household_id,
+            )
+        )
+    else:
+        profile_id = session.scalar(
+            select(TravelContext.profile_id)
+            .join(Profile, Profile.id == TravelContext.profile_id)
+            .where(
+                TravelContext.id == context_id,
+                TravelContext.household_id == household_id,
+            )
+            .with_for_update(of=Profile)
+        )
+    if profile_id is None:
+        raise HTTPException(status_code=404, detail="travel context not found")
+    return profile_id
 
 
 def _ensure_no_overlap(
@@ -146,17 +211,13 @@ def create_travel_context(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> TravelContext:
+    # Take the per-profile serialization point before reading anything on
+    # SQLite; a deferred read transaction cannot be safely promoted after a
+    # competing writer commits. The profile is then loaded after the lock, so
+    # its archival state is current for both SQLite and PostgreSQL.
+    _lock_profile_travel_contexts(session, principal.household_id, payload.profile_id)
     profile = _get_profile(session, principal.household_id, payload.profile_id)
-    # Locking the profile row also serializes the overlap check below
-    # against a concurrent travel-context write for the same profile (see
-    # _lock_profile_travel_contexts), so a separate lock call is not
-    # needed once this one is taken. Reading archived_at only after the
-    # lock -- rather than trusting the value already loaded onto
-    # `profile` -- closes the same race regimen creation already guards
-    # against: archival committing between the read above and this lock
-    # must not let a travel context attach to the now-archived profile.
-    locked_archived_at = lock_profile(session, principal.household_id, profile.id)
-    if locked_archived_at is not None:
+    if profile.archived_at is not None:
         raise HTTPException(
             status_code=409,
             detail="cannot add travel context to an archived profile",
@@ -290,10 +351,12 @@ def end_travel_context(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> TravelContext:
+    # The lock must precede the context read on SQLite, otherwise a deferred
+    # snapshot can become stale while a concurrent creator commits.
+    _lock_context_profile(session, principal.household_id, context_id)
     context = _get_context(session, principal.household_id, context_id)
     if payload.effective_until <= context.effective_from:
         raise HTTPException(status_code=422, detail="end must be after effective_from")
-    _lock_profile_travel_contexts(session, principal.household_id, context.profile_id)
     following = session.scalar(
         select(TravelContext.effective_from)
         .where(
