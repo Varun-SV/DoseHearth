@@ -192,3 +192,50 @@ class ForecastTests(TestCase):
             result.projected_runout_at,
             as_of + timedelta(days=30),
         )
+
+    def test_delayed_tail_is_interleaved_with_finite_events(self) -> None:
+        as_of = datetime(2026, 8, 1, tzinfo=UTC)
+        result = forecast_runout(
+            [StockLot(LOT_A, Decimal("3"), "tablet")],
+            Decimal("0"),
+            "tablet",
+            ConversionGraph(),
+            as_of=as_of,
+            scheduled_consumption=[
+                (as_of + timedelta(days=15), Decimal("1")),
+                (as_of + timedelta(days=25), Decimal("1")),
+            ],
+            schedule_continues_beyond_events=True,
+            post_horizon_daily_use_contributions=[
+                (as_of + timedelta(days=20), Decimal("0.1")),
+            ],
+            scheduled_horizon_end=as_of + timedelta(days=10),
+        )
+
+        self.assertEqual(result.days_remaining, Decimal("30"))
+        self.assertEqual(
+            result.projected_runout_at,
+            as_of + timedelta(days=30),
+        )
+
+    def test_staggered_tail_contributions_activate_independently(self) -> None:
+        as_of = datetime(2026, 8, 1, tzinfo=UTC)
+        result = forecast_runout(
+            [StockLot(LOT_A, Decimal("3"), "tablet")],
+            Decimal("0"),
+            "tablet",
+            ConversionGraph(),
+            as_of=as_of,
+            schedule_continues_beyond_events=True,
+            post_horizon_daily_use_contributions=[
+                (as_of + timedelta(days=20), Decimal("0.1")),
+                (as_of + timedelta(days=30), Decimal("0.1")),
+            ],
+            scheduled_horizon_end=as_of + timedelta(days=10),
+        )
+
+        self.assertEqual(result.days_remaining, Decimal("40"))
+        self.assertEqual(
+            result.projected_runout_at,
+            as_of + timedelta(days=40),
+        )

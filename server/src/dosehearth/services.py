@@ -1934,6 +1934,37 @@ def _regimen_consumption_events(
     return events
 
 
+def _projected_regimen_daily_use(
+    session: Session,
+    regimen: Regimen,
+    plan: SchedulePlanV2,
+    graph: ConversionGraph,
+    canonical_unit: str,
+    projection_start: datetime,
+) -> Decimal:
+    """Average one selected regimen plan over its effective projection window."""
+
+    window_end = projection_start + timedelta(days=_FORECAST_HORIZON_DAYS)
+    events = _regimen_consumption_events(
+        session,
+        regimen,
+        plan,
+        graph,
+        canonical_unit,
+        projection_start,
+        window_end,
+    )
+    if not events:
+        return Decimal(0)
+    quantity = sum((amount for _, amount in events), start=Decimal(0))
+    effective_start = max(projection_start, regimen.start_at)
+    effective_end = window_end
+    for boundary in (regimen.end_at, regimen.stopped_at):
+        if boundary is not None:
+            effective_end = min(effective_end, boundary)
+    return quantity / _elapsed_days(effective_end - effective_start)
+
+
 def projected_daily_use(
     session: Session,
     household_id: UUID,
@@ -1983,32 +2014,14 @@ def projected_daily_use(
                 continue
             selected_plan = plan.model_copy(update={"rules": continuing_rules})
             projection_start = max(continuing_after, regimen.start_at)
-        window_end = projection_start + timedelta(days=_FORECAST_HORIZON_DAYS)
-        events = _regimen_consumption_events(
+        total += _projected_regimen_daily_use(
             session,
             regimen,
             selected_plan,
             graph,
             medication.canonical_unit,
             projection_start,
-            window_end,
         )
-        if not events:
-            continue
-        quantity = sum((amount for _, amount in events), start=Decimal(0))
-        # Rate the regimen's own consumption over its own overlap with the
-        # horizon, not the full horizon: a regimen that only starts (or
-        # ends) partway through it would otherwise have its steady-state
-        # rate diluted by the idle days outside its validity period --
-        # exactly the same clamping occurrences_for_regimen already applies
-        # before generating anything, so this window can never be empty
-        # here.
-        effective_start = max(projection_start, regimen.start_at)
-        effective_end = window_end
-        for boundary in (regimen.end_at, regimen.stopped_at):
-            if boundary is not None:
-                effective_end = min(effective_end, boundary)
-        total += quantity / _elapsed_days(effective_end - effective_start)
     return total
 
 
@@ -2062,18 +2075,23 @@ def _scheduled_consumption_events(
     *,
     profile_ids: set[UUID] | None,
     now: datetime,
-) -> tuple[list[tuple[datetime, Decimal]], bool]:
+) -> tuple[
+    list[tuple[datetime, Decimal]],
+    bool,
+    tuple[tuple[datetime, Decimal], ...],
+]:
     """The medication's actual dose timeline over the forecast horizon, for
     simulating runout against the real schedule instead of a flat average.
 
     Also reports whether any contributing regimen's schedule still has
-    occurrences past that horizon, so a schedule that has genuinely
-    finished within it -- specific dates, a taper, an ``active_until`` --
-    isn't mistaken for one merely cut off by it.
+    occurrences past that horizon and the activation time and rate of each
+    unbounded tail. A schedule that has genuinely finished within it --
+    specific dates, a taper, an ``active_until`` -- is not mistaken for
+    one merely cut off by it.
     """
 
     if profile_ids is not None and not profile_ids:
-        return [], False
+        return [], False, ()
     window_end = now + timedelta(days=_FORECAST_HORIZON_DAYS)
     statement = select(Regimen).where(
         Regimen.household_id == household_id,
@@ -2085,6 +2103,7 @@ def _scheduled_consumption_events(
     graph = conversion_graph(medication)
     events: list[tuple[datetime, Decimal]] = []
     continues_beyond_horizon = False
+    tail_contributions: list[tuple[datetime, Decimal]] = []
     for regimen in session.scalars(statement):
         plan = parse_schedule_plan(regimen.schedule_rule)
         events.extend(
@@ -2093,16 +2112,30 @@ def _scheduled_consumption_events(
                 exclude_resolved=True,
             )
         )
+        unbounded_rules = []
         bounded_rules = []
         bounded_end: datetime | None = None
         for rule in plan.rules:
             if _rule_needs_unbounded_tail(regimen, rule):
                 continues_beyond_horizon = True
+                unbounded_rules.append(rule)
                 continue
             rule_end = _bounded_rule_projection_end(regimen, rule)
             if rule_end is not None and rule_end > window_end:
                 bounded_rules.append(rule)
                 bounded_end = max(bounded_end or rule_end, rule_end)
+        if unbounded_rules:
+            activation_at = max(window_end, regimen.start_at)
+            rate = _projected_regimen_daily_use(
+                session,
+                regimen,
+                plan.model_copy(update={"rules": unbounded_rules}),
+                graph,
+                medication.canonical_unit,
+                activation_at,
+            )
+            if rate > 0:
+                tail_contributions.append((activation_at, rate))
         if bounded_rules and bounded_end is not None:
             events.extend(
                 _regimen_consumption_events(
@@ -2117,7 +2150,8 @@ def _scheduled_consumption_events(
                 )
             )
     events.sort(key=lambda item: item[0])
-    return events, continues_beyond_horizon
+    tail_contributions.sort(key=lambda item: item[0])
+    return events, continues_beyond_horizon, tuple(tail_contributions)
 
 
 def _forecastability(
@@ -2202,11 +2236,11 @@ def forecast_medication(
         session, household_id, medication.id, profile_ids=profile_ids, as_of=moment
     )
     horizon_end = moment + timedelta(days=_FORECAST_HORIZON_DAYS)
-    tail_daily = projected_daily_use(
-        session, household_id, medication.id, profile_ids=profile_ids,
-        as_of=moment, continuing_after=horizon_end,
-    )
-    scheduled_consumption, schedule_continues_beyond_events = _scheduled_consumption_events(
+    (
+        scheduled_consumption,
+        schedule_continues_beyond_events,
+        tail_contributions,
+    ) = _scheduled_consumption_events(
         session, household_id, medication, profile_ids=profile_ids, now=moment
     )
     forecastability = _forecastability(
@@ -2216,7 +2250,7 @@ def forecast_medication(
         daily,
         profile_ids,
         moment,
-        bool(scheduled_consumption),
+        bool(scheduled_consumption) or schedule_continues_beyond_events,
     )
 
     try:
@@ -2229,7 +2263,7 @@ def forecast_medication(
             expiry_warning_days=expiry_warning_days,
             scheduled_consumption=scheduled_consumption,
             schedule_continues_beyond_events=schedule_continues_beyond_events,
-            post_horizon_daily_use=tail_daily,
+            post_horizon_daily_use_contributions=tail_contributions,
             scheduled_horizon_end=horizon_end,
         )
     except ValueError as error:
