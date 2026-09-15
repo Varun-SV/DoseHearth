@@ -1218,7 +1218,45 @@ def _reject_revised_prn_history() -> None:
         )
 
 
+def _reject_unresolvable_household_timezones() -> None:
+    """Refuse to roll back past the only route that can repair a bad timezone.
+
+    An installation configured before the setup endpoint validated the value
+    can hold a ``default_timezone`` this build cannot resolve. On V2 that is
+    survivable: inventory forecasting returns a deterministic 409 naming the
+    value, and a manager repairs it through PUT /api/v1/household/timezone.
+
+    The V1 build has neither. Its forecast path calls ZoneInfo() on the stored
+    value with no handling and returns a 500, and no endpoint exists to change
+    it -- so a rollback would strand the installation with a broken forecast
+    and no supported way out short of editing the database by hand. Refusing
+    here, while the repair route still exists, is the only point at which the
+    operator can still act.
+    """
+
+    connection = op.get_bind()
+    households = sa.table(
+        "households",
+        sa.column("id", sa.Uuid()),
+        sa.column("name", sa.String()),
+        sa.column("default_timezone", sa.String()),
+    )
+    for row in connection.execute(sa.select(households)).mappings():
+        value = row["default_timezone"]
+        try:
+            ZoneInfo(str(value))
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise RuntimeError(
+                f"cannot downgrade household {row['id']}: its stored timezone "
+                f"{value!r} is not a known IANA timezone, and the V1 build has no "
+                "way to repair it -- set a valid household timezone with "
+                "PUT /api/v1/household/timezone while still running this build, "
+                "then downgrade"
+            ) from error
+
+
 def downgrade() -> None:
+    _reject_unresolvable_household_timezones()
     _reject_revised_prn_history()
     _reject_v2_only_dose_actions()
     # Reverse the schedule_rule rewrite and dose-event occurrence remapping

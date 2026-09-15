@@ -1926,3 +1926,94 @@ def test_legacy_prn_ids_reused_across_regimens_stay_independent(
             assert restored[dose_event_b_id] == shared_occurrence_id
     finally:
         engine.dispose()
+
+
+def test_downgrade_refuses_while_a_household_timezone_cannot_resolve(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """Rolling back removes the only supported way to fix a bad timezone.
+
+    An installation set up before the value was validated can hold a zone this
+    build cannot resolve. On V2 that is survivable -- forecasting returns an
+    actionable 409 and a manager repairs it through the household timezone
+    route. V1 has neither: its forecast path raises straight out as a 500 and
+    there is no endpoint to change the value. So the downgrade must refuse
+    while the repair route still exists, rather than strand the installation.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, _profile_id, _medication_id = _seed_household(connection, tables)
+            # Only the pre-validation setup endpoint could ever have stored
+            # this, which is exactly the installation being protected.
+            connection.execute(
+                tables["households"].update()
+                .where(tables["households"].c.id == household_id)
+                .values(default_timezone="Mars/Olympus_Mons")
+            )
+
+        # The upgrade itself is untouched: a household timezone this build
+        # cannot resolve is not a reason to refuse moving forward, because the
+        # V2 build can report and repair it.
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with pytest.raises(RuntimeError) as caught:
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+        message = str(caught.value)
+        assert "Mars/Olympus_Mons" in message
+        assert "timezone" in message
+
+        # Refused means refused: the V2 schema is still in place, so the
+        # operator can repair the value and try again.
+        with engine.begin() as connection:
+            columns = {
+                row[1]
+                for row in connection.execute(sa.text("PRAGMA table_info(dose_events)"))
+            }
+        assert "nominal_slot" in columns, "downgrade partially applied before refusing"
+    finally:
+        engine.dispose()
+
+
+def test_downgrade_still_succeeds_once_the_timezone_is_repaired(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """The refusal is a gate, not a dead end."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, _profile_id, _medication_id = _seed_household(connection, tables)
+            connection.execute(
+                tables["households"].update()
+                .where(tables["households"].c.id == household_id)
+                .values(default_timezone="Mars/Olympus_Mons")
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        with pytest.raises(RuntimeError, match="Mars/Olympus_Mons"):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        # What a manager would do through the repair route. Written through
+        # the typed table so the UUID key binds the way the column stores it.
+        with engine.begin() as connection:
+            result = connection.execute(
+                tables["households"].update()
+                .where(tables["households"].c.id == household_id)
+                .values(default_timezone="Asia/Kolkata")
+            )
+            assert result.rowcount == 1
+
+        command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        with engine.begin() as connection:
+            columns = {
+                row[1]
+                for row in connection.execute(sa.text("PRAGMA table_info(dose_events)"))
+            }
+        assert "nominal_slot" not in columns
+    finally:
+        engine.dispose()
