@@ -1066,15 +1066,31 @@ def _consume_for_dose(
         for lot in lots
     ]
 
+    # Expiry is a household inventory decision, not a per-person one. The
+    # forecast decides what is still usable in the household timezone, so
+    # deciding it here in the profile's or regimen's zone lets the same lot
+    # read as expired in one view and usable in the other -- for a dose near
+    # local midnight, across zones far enough apart, on the same instant.
+    #
+    # An unresolvable household timezone cannot fail this call. The docstring
+    # above is explicit: the person took the medicine, and inventory trouble
+    # never refuses to record that. There is no honest day boundary to use, so
+    # the stock is left for the household to reconcile and the repair route
+    # (PUT /api/v1/household/timezone) fixes the cause.
+    household = session.get(Household, household_id)
+    if household is None:
+        return "needs_stock_reconciliation"
+    try:
+        inventory_zone = household_zone(household)
+    except ServiceError:
+        return "needs_stock_reconciliation"
     try:
         result = consume_confirmed_dose(
             domain_lots,
             variant.inventory_quantity,
             variant.inventory_unit,
             graph,
-            as_of=event.occurred_at.astimezone(
-                ZoneInfo(regimen.profile.timezone or regimen.home_timezone)
-            ).date(),
+            as_of=event.occurred_at.astimezone(inventory_zone).date(),
         )
     except InsufficientStockError:
         return "needs_stock_reconciliation"
