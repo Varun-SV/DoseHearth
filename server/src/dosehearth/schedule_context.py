@@ -81,7 +81,7 @@ def _verified_travel_occurrences(
     # boundary case. Do not apply the ordinary home-zone fallback here: doing
     # so would turn an arbitrary mid-trip or uncovered gap into a misleading
     # verified occurrence.
-    for previous, following in zip(contexts, contexts[1:]):
+    for previous, following in zip(contexts, contexts[1:], strict=False):
         boundary = previous.effective_until
         if (
             boundary is None

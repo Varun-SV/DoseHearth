@@ -393,7 +393,9 @@ def lock_profile(session: Session, household_id: UUID, profile_id: UUID) -> date
                 .values(archived_at=Profile.archived_at)
             )
             if result.rowcount != 1:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="profile not found"
+                )
             return session.scalar(
                 select(Profile.archived_at).where(
                     Profile.id == profile_id,

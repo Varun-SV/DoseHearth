@@ -789,7 +789,10 @@ def test_sqlite_serializes_early_dose_and_routine_override(tmp_path, monkeypatch
             schedule = file_client.get(
                 "/api/v1/schedule",
                 headers=household["headers"],
-                params={"window_start": now.isoformat(), "window_end": (now + timedelta(days=3)).isoformat()},
+                params={
+                    "window_start": now.isoformat(),
+                    "window_end": (now + timedelta(days=3)).isoformat(),
+                },
             )
             assert schedule.status_code == 200, schedule.text
             target = next(item for item in schedule.json() if item["regimen_id"] == regimen_id)
@@ -824,7 +827,9 @@ def test_sqlite_serializes_early_dose_and_routine_override(tmp_path, monkeypatch
                             actor_account_id=None,
                             regimen=regimen,
                             occurrence_id=UUID(target["occurrence_id"]),
-                            occurrence_kind=target["occurrence_kind"],
+                            # The schedule response carries no occurrence_kind
+                            # field; this target is a relative-rule occurrence.
+                            occurrence_kind="scheduled",
                             rule_id=UUID(target["rule_id"]),
                             dose_variant_id=UUID(target["dose_variant_id"]),
                             scheduled_at=datetime.fromisoformat(target["scheduled_at"]),

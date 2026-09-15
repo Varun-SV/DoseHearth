@@ -104,6 +104,22 @@ class RecordedDose:
 
 
 @dataclass(frozen=True, slots=True)
+class ProposedTravelContext:
+    """A travel context a caller is considering but has not persisted.
+
+    Projecting with one lets a preview run the *same* segmentation the
+    persisted read runs, instead of approximating it by applying the proposed
+    zone uniformly across the window. The two differ wherever segmentation
+    matters -- most visibly at an eastward boundary, where a slot falls
+    through both segments and only the home-zone fallback keeps it alive.
+    """
+
+    timezone: str
+    effective_from: datetime
+    effective_until: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedDoseOccurrence:
     occurrence_id: UUID
     kind: str
@@ -144,6 +160,7 @@ def occurrences_for_regimen(
     travel_timezone: str | None = None,
     now: datetime | None = None,
     schedule_plan: SchedulePlanV2 | None = None,
+    proposed_travel_context: ProposedTravelContext | None = None,
 ) -> list[Occurrence]:
     """Generate occurrences for one regimen, clamped to its validity period.
 
@@ -155,6 +172,10 @@ def occurrences_for_regimen(
     retime an occurrence the caller is about to display or persist against
     (see ``generate_relative_occurrences``). Callers should pass the same
     instant they attribute the result to.
+
+    ``proposed_travel_context`` projects a travel-local regimen as if that
+    context were already persisted alongside the stored ones, so a caller can
+    see exactly what saving it would produce.
     """
 
     plan = schedule_plan or parse_schedule_plan(regimen.schedule_rule)
@@ -185,6 +206,7 @@ def occurrences_for_regimen(
                 regimen,
                 effective_start - padding,
                 effective_end + padding,
+                proposed=proposed_travel_context,
             ):
                 for occurrence in _generate_plan_occurrences(
                     session,
@@ -312,8 +334,10 @@ def _travel_segments(
     regimen: Regimen,
     window_start: datetime,
     window_end: datetime,
+    *,
+    proposed: ProposedTravelContext | None = None,
 ) -> list[tuple[datetime, datetime, str]]:
-    contexts = list(
+    stored = list(
         session.scalars(
             select(TravelContext)
             .where(
@@ -328,6 +352,14 @@ def _travel_segments(
             .order_by(TravelContext.effective_from)
         )
     )
+    contexts: list[TravelContext | ProposedTravelContext] = list(stored)
+    if proposed is not None and proposed.effective_from < window_end and (
+        proposed.effective_until is None or proposed.effective_until > window_start
+    ):
+        # Callers only offer a proposal they have already checked for overlap
+        # against the stored contexts, so position is decided by start alone.
+        contexts.append(proposed)
+        contexts.sort(key=lambda item: item.effective_from)
     segments: list[tuple[datetime, datetime, str]] = []
     cursor = window_start
     for context in contexts:

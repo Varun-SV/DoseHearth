@@ -21,7 +21,11 @@ from dosehearth.schemas import (
     TravelContextResponse,
     TravelImpactResponse,
 )
-from dosehearth.services import occurrences_for_regimen, record_audit
+from dosehearth.services import (
+    ProposedTravelContext,
+    occurrences_for_regimen,
+    record_audit,
+)
 
 router = APIRouter(prefix="/api/v1/travel-contexts", tags=["travel"])
 
@@ -292,6 +296,21 @@ def preview_travel_context(
     # (or unchanged) purely because time_on()'s in-the-past freeze saw a
     # different `now` for "before" than for "after".
     preview_now = datetime.now(UTC)
+    # Project the "after" side through the persisted segmentation with this
+    # proposal merged in, rather than applying its zone uniformly across the
+    # window. The two disagree wherever segmentation decides the outcome:
+    # travelling east, the transition day's local slot lands after the
+    # outgoing context in its old zone and before the incoming one in its
+    # new zone, so no segment claims it and only the home-zone fallback keeps
+    # it. A uniform projection drops it, and the preview then promised a
+    # schedule that saving the very same proposal would not produce.
+    # _ensure_no_overlap above has already established this proposal can sit
+    # alongside the stored contexts, which is what makes merging it sound.
+    proposed = ProposedTravelContext(
+        timezone=payload.timezone,
+        effective_from=payload.effective_from,
+        effective_until=payload.effective_until,
+    )
     for regimen in regimens:
         before = {
             item.occurrence_id: item
@@ -310,8 +329,8 @@ def preview_travel_context(
                 regimen,
                 window_start,
                 window_end,
-                travel_timezone=payload.timezone,
                 now=preview_now,
+                proposed_travel_context=proposed,
             )
         }
         for occurrence_id in sorted(set(before) | set(after), key=str):

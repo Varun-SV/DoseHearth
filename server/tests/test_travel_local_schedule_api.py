@@ -329,6 +329,11 @@ def test_verified_travel_projection_is_independent_of_window_start(client, house
     with db.session_scope() as session:
         regimen = session.get(Regimen, UUID(created["id"]))
         regimen.start_at = boundary - timedelta(days=2)
+        # Move the daily recurrence onto the backdated start too, otherwise it
+        # yields no dates in this window and the comparison below is [] == [].
+        regimen.schedule_rule["rules"][0]["recurrence"]["anchor_date"] = (
+            (boundary - timedelta(days=2)).date().isoformat()
+        )
         for zone, start, end in [
             ("Asia/Kolkata", boundary - timedelta(days=2), boundary),
             ("Europe/London", boundary, None),
@@ -344,6 +349,8 @@ def test_verified_travel_projection_is_independent_of_window_start(client, house
             session, regimen, boundary - timedelta(days=1), end, now=boundary
         )
         narrow = _verified_travel_occurrences(session, regimen, boundary, end, now=boundary)
+        # Guard the comparison against silently degrading to [] == [] again.
+        assert wide and narrow
         assert [(d.occurrence_id, d.scheduled_at) for d in narrow] == [
             (d.occurrence_id, d.scheduled_at) for d in wide if boundary <= d.scheduled_at < end
         ]
@@ -371,7 +378,13 @@ def test_verified_travel_omission_keeps_an_eastbound_boundary_occurrence(
         # fallback would produce 17:00 UTC and must not leak into omit mode.
         regimen.home_timezone = "America/Anchorage"
         regimen.start_at = boundary - timedelta(days=2)
-        regimen.schedule_rule["rules"][0]["local_times"] = ["08:00"]
+        rule = regimen.schedule_rule["rules"][0]
+        rule["local_times"] = ["08:00"]
+        # The regimen was created "yesterday", so its daily recurrence is
+        # anchored there. Without moving the anchor onto the backdated start
+        # the rule generates no dates at all near the boundary, and every
+        # assertion below passes or fails for the wrong reason.
+        rule["recurrence"]["anchor_date"] = (boundary - timedelta(days=2)).date().isoformat()
         account_id = session.scalar(select(Account.id))
         assert account_id is not None
         session.add_all([

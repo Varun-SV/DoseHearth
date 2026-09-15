@@ -123,8 +123,10 @@ def create_anchor(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> RoutineAnchor:
+    # lock_profile already raises 404 for a profile that is not in this
+    # household, and returns the archival state read under the lock, so a
+    # second read here would add nothing.
     locked_archived_at = lock_profile(session, principal.household_id, payload.profile_id)
-    profile = _get_profile(session, principal.household_id, payload.profile_id)
     if locked_archived_at is not None:
         raise HTTPException(status_code=409, detail="cannot add a routine to an archived profile")
     anchor = RoutineAnchor(
@@ -171,12 +173,23 @@ def list_overrides(
     )
 
 
-def _override_occurrences(
-    session: Session, anchor: RoutineAnchor, payload: RoutineAnchorOverrideUpsert, now: datetime
+def _anchor_occurrences(
+    session: Session, anchor: RoutineAnchor, center: datetime, now: datetime
 ) -> dict[UUID, datetime]:
+    """Project every relative occurrence this anchor drives around ``center``.
+
+    Both anchor-timing writes -- a planned override and an observed event --
+    compare the same projection before and after their change, so a slot can
+    only appear "moved" because of the write itself. The window covers the
+    maximum one-day relative offset plus timezone displacement on either side.
+
+    Reading it also takes the regimen serialization point ``record_dose``
+    uses, so a caller that acquires this before its own write cannot have a
+    concurrent resolution land between its before and after snapshots.
+    """
+
     # Include the maximum one-day relative offset plus timezone displacement.
-    center = datetime.combine(payload.local_date, time(), tzinfo=UTC)
-    result = {}
+    result: dict[UUID, datetime] = {}
     statement = select(Regimen).where(
         Regimen.household_id == anchor.household_id,
         Regimen.profile_id == anchor.profile_id,
@@ -217,6 +230,44 @@ def _override_occurrences(
     return result
 
 
+def _resolved_occurrence_ids(
+    session: Session,
+    household_id: UUID,
+    profile_id: UUID,
+    occurrence_ids: set[UUID],
+) -> set[UUID]:
+    """Return which of these occurrences already carry a recorded outcome.
+
+    A caregiver may resolve a future dose early. Its stable occurrence ID must
+    then be immutable too: moving or cancelling the anchor after that
+    resolution would make history disagree with the recorded schedule.
+    """
+
+    if not occurrence_ids:
+        return set()
+    return set(
+        session.scalars(
+            select(OccurrenceState.occurrence_id)
+            .where(
+                OccurrenceState.household_id == household_id,
+                OccurrenceState.profile_id == profile_id,
+                OccurrenceState.occurrence_id.in_(occurrence_ids),
+            )
+            .with_for_update()
+        )
+    )
+
+
+def _changed_occurrence_ids(
+    before: dict[UUID, datetime], after: dict[UUID, datetime]
+) -> set[UUID]:
+    return {
+        occurrence_id
+        for occurrence_id in before.keys() | after.keys()
+        if before.get(occurrence_id) != after.get(occurrence_id)
+    }
+
+
 @router.post(
     "/anchors/{anchor_id}/overrides",
     response_model=RoutineAnchorOverrideResponse,
@@ -247,7 +298,8 @@ def upsert_override(
             detail="cannot create or edit a routine override for a date that has already concluded",
         )
     now = datetime.now(UTC)
-    before = _override_occurrences(session, anchor, payload, now)
+    center = datetime.combine(payload.local_date, time(), tzinfo=UTC)
+    before = _anchor_occurrences(session, anchor, center, now)
     override = session.scalar(
         select(RoutineAnchorOverride).where(
             RoutineAnchorOverride.household_id == principal.household_id,
@@ -271,39 +323,22 @@ def upsert_override(
         override.created_by = principal.account_id
         override.created_at = datetime.now(UTC)
     session.flush()
-    after = _override_occurrences(session, anchor, payload, now)
-    changed_occurrence_ids: set[UUID] = set()
-    for occurrence_id in before.keys() | after.keys():
+    after = _anchor_occurrences(session, anchor, center, now)
+    changed_occurrence_ids = _changed_occurrence_ids(before, after)
+    for occurrence_id in changed_occurrence_ids:
         previous, proposed = before.get(occurrence_id), after.get(occurrence_id)
-        if previous == proposed:
-            continue
         if any(instant is not None and instant <= now for instant in (previous, proposed)):
             raise HTTPException(
                 status_code=422,
                 detail="cannot change a routine override that moves or removes an already-due dose",
             )
-        changed_occurrence_ids.add(occurrence_id)
-
-    # A caregiver may resolve a future dose early. Its stable occurrence ID
-    # must then be immutable too: moving or cancelling the anchor after that
-    # resolution would make history disagree with the recorded schedule.
-    if changed_occurrence_ids:
-        resolved = set(
-            session.scalars(
-                select(OccurrenceState.occurrence_id)
-                .where(
-                    OccurrenceState.household_id == principal.household_id,
-                    OccurrenceState.profile_id == anchor.profile_id,
-                    OccurrenceState.occurrence_id.in_(changed_occurrence_ids),
-                )
-                .with_for_update()
-            )
+    if _resolved_occurrence_ids(
+        session, principal.household_id, anchor.profile_id, changed_occurrence_ids
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="cannot change a routine override for an already resolved dose",
         )
-        if resolved:
-            raise HTTPException(
-                status_code=409,
-                detail="cannot change a routine override for an already resolved dose",
-            )
     record_audit(
         session,
         principal.household_id,
@@ -404,6 +439,19 @@ def record_routine_event(
             update={"duplicate": True}
         )
 
+    # An observed event retimes a relative occurrence exactly as a planned
+    # override does -- generate_relative_occurrences reads both through
+    # time_on(). The planned path already refuses to move a dose someone
+    # resolved early; recording an observation had no such guard, so a
+    # caregiver logging "dinner was at 17:25" could shift an occurrence a
+    # DoseEvent had already been written against, leaving the recorded
+    # scheduled_at and the projected one disagreeing forever. Snapshot the
+    # projection either side of the insert and refuse that one case. Reading
+    # `before` first also takes the regimen serialization point, so a
+    # concurrent record_dose cannot resolve a dose between the two reads.
+    now = datetime.now(UTC)
+    before = _anchor_occurrences(session, anchor, payload.occurred_at, now)
+
     event = RoutineEvent(
         household_id=principal.household_id,
         profile_id=payload.profile_id,
@@ -423,6 +471,17 @@ def record_routine_event(
             status_code=409,
             detail="another request already used this routine-event device sequence",
         ) from error
+    after = _anchor_occurrences(session, anchor, payload.occurred_at, now)
+    if _resolved_occurrence_ids(
+        session,
+        principal.household_id,
+        anchor.profile_id,
+        _changed_occurrence_ids(before, after),
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="cannot record a routine event that moves an already resolved dose",
+        )
     record_audit(
         session,
         principal.household_id,
