@@ -337,7 +337,38 @@ class MobileDataController extends ChangeNotifier {
       }
       if (!_valid) return;
     }
-    if (current != null) {
+    if (current == null) {
+      // Nothing in memory and nothing readable from the cache -- it failed to
+      // decrypt, or this is a cold start with no saved generation. Native
+      // reminders can still be installed from a previous run, and without a
+      // snapshot there is no way to tell which of them belong to the lapsed
+      // grant. Fail closed and remove all of them: a reminder left firing for
+      // a profile this account may no longer be allowed to see is the one
+      // outcome that is never acceptable, and the next successful sync
+      // rebuilds the survivors from the narrowed scope.
+      _snapshot = null;
+      _usingCachedData = false;
+      _snapshotPersisted = false;
+      try {
+        await _reminderGateway?.clearAllReminderState();
+      } on Object {
+        // Best effort. The visible snapshot is empty either way.
+      }
+      try {
+        await _cache.clear(session);
+      } on Object {
+        // A cache that could not be read cannot be narrowed either. Clearing
+        // it stops a later readable generation from restoring exactly what
+        // the lapsed grant used to authorize.
+      }
+      _message =
+          'A delegated access grant expired. Reconnect to reload what is still authorized.';
+      _notify();
+      if (!_valid) return;
+      _scheduleCapabilityExpiryTransition();
+      return;
+    }
+    {
       final Set<String> lapsed = <String>{
         for (final MobileProfile profile in current.profiles)
           if (!live.contains(profile.id)) profile.id,

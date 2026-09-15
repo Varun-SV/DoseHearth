@@ -90,6 +90,7 @@ class _CapturingReminderGateway implements ReminderGateway {
   String? capturedOccurrenceId;
   Duration? capturedDuration;
   final List<String> cancelledOccurrenceIds = <String>[];
+  bool clearedAllReminderState = false;
 
   @override
   Future<void> replaceSchedule(List<ReminderOccurrence> occurrences) async {}
@@ -106,7 +107,9 @@ class _CapturingReminderGateway implements ReminderGateway {
   }
 
   @override
-  Future<void> clearAllReminderState() async {}
+  Future<void> clearAllReminderState() async {
+    clearedAllReminderState = true;
+  }
 
   @override
   Future<bool> get exactSchedulingAvailable async => true;
@@ -383,5 +386,60 @@ void main() {
       reloaded!.profiles.map((MobileProfile item) => item.id),
       <String>['profile-2'],
     );
+  });
+
+  test(
+      'a lapsed grant with no readable cache clears native reminders fail-closed',
+      () async {
+    // The narrowing path depends on a snapshot to tell which reminders belong
+    // to the lapsed profile. When the cache cannot be read -- a failed
+    // decrypt, or a cold start with no saved generation -- there is no such
+    // snapshot, and reminders installed by a previous run are still live on
+    // the device. Leaving them is the one outcome that is never acceptable:
+    // the device would keep alerting for a profile this account may no longer
+    // be allowed to see. With nothing to narrow against, everything goes.
+    final FakeSecureStore store = FakeSecureStore();
+    final MobileSnapshotCache cache = MobileSnapshotCache(store);
+    final DateTime now = DateTime.now().toUtc();
+    final AuthSession session = sessionFor(
+      role: 'caregiver',
+      mode: ProfileScopeMode.delegated,
+      profileIds: const <String>['profile-1'],
+      capabilities: <ProfileCapability>[
+        ProfileCapability(
+          profileId: 'profile-1',
+          actions: const <String>['log_dose'],
+          recordCategories: const <String>['doses'],
+          expiresAt: now.subtract(const Duration(hours: 1)),
+        ),
+      ],
+    );
+
+    // Deliberately nothing saved: cache.load returns null.
+    final _CapturingReminderGateway gateway = _CapturingReminderGateway();
+    var rejectionCalls = 0;
+    final MobileDataController controller = MobileDataController(
+      session: session,
+      authorizationGeneration: 1,
+      cache: cache,
+      apiFactory: (_) => _UnusedWriteApi(),
+      authorizationOffline: true,
+      authorizationIsCurrent: (_) => true,
+      reminderGateway: gateway,
+      onAuthorizationRejected: () async {
+        rejectionCalls += 1;
+      },
+    );
+
+    await controller.initialize();
+
+    expect(
+      gateway.clearedAllReminderState,
+      isTrue,
+      reason: 'native reminders survived a grant lapse with no readable cache',
+    );
+    expect(controller.snapshot, isNull);
+    // Still not a sign-out: the session and any unexpired grants stand.
+    expect(rejectionCalls, 0);
   });
 }
