@@ -2017,3 +2017,115 @@ def test_downgrade_still_succeeds_once_the_timezone_is_repaired(
         assert "nominal_slot" not in columns
     finally:
         engine.dispose()
+
+
+_ALLOWED_ACTIONS_REVISION = "5cb9b15fd8fa"
+
+_V2_REGIMENS = sa.table(
+    "regimens",
+    sa.column("id", sa.Uuid()),
+    sa.column("allowed_actions", sa.JSON()),
+)
+
+
+def _seed_regimen(connection, tables, household_id, profile_id, medication_id) -> uuid.UUID:
+    regimen_id = uuid.uuid4()
+    start_at = datetime(2026, 1, 1, tzinfo=UTC)
+    connection.execute(
+        tables["regimens"].insert().values(
+            id=regimen_id,
+            household_id=household_id,
+            profile_id=profile_id,
+            medication_id=medication_id,
+            status="active",
+            schedule_rule={
+                "kind": "fixed",
+                "local_times": ["08:00"],
+                "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                "ambiguous_time_policy": "earlier",
+            },
+            home_timezone="Asia/Kolkata",
+            timezone_behavior="home",
+            dose_quantity=Decimal("1"),
+            dose_unit="tablet",
+            start_at=start_at,
+            created_at=start_at,
+        )
+    )
+    return regimen_id
+
+
+def test_downgrade_refuses_to_drop_an_enforced_allowed_actions_policy(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """Dropping allowed_actions silently re-permits every dose outcome.
+
+    A non-null policy is a deliberate narrowing of what may be recorded
+    against a medication. The older schema has no column to read it from, so
+    rolling back does not merely lose a preference -- it restores permissions
+    the operator believes are still in force. That is the one thing a
+    downgrade must never do quietly.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            regimen_id = _seed_regimen(
+                connection, tables, household_id, profile_id, medication_id
+            )
+
+        command.upgrade(migrate.alembic_config(url), _ALLOWED_ACTIONS_REVISION)
+
+        # A manager restricts this regimen. Written through the typed table so
+        # the UUID binds the way the column stores it, and asserted so the test
+        # cannot pass by having restricted nothing.
+        with engine.begin() as connection:
+            result = connection.execute(
+                _V2_REGIMENS.update()
+                .where(_V2_REGIMENS.c.id == regimen_id)
+                .values(allowed_actions=["taken", "skipped"])
+            )
+            assert result.rowcount == 1
+
+        with pytest.raises(RuntimeError) as caught:
+            command.downgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        message = str(caught.value)
+        assert str(regimen_id) in message
+        assert "allowed_actions" in message
+
+        # Refused means refused: the column is still there, so the operator can
+        # clear the policy and retry.
+        with engine.begin() as connection:
+            columns = {
+                row[1] for row in connection.execute(sa.text("PRAGMA table_info(regimens)"))
+            }
+        assert "allowed_actions" in columns
+    finally:
+        engine.dispose()
+
+
+def test_downgrade_still_drops_the_column_when_no_regimen_restricts_actions(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """The compatible path is untouched: with no policy anywhere, the old and
+    new servers already agree, so there is nothing to lose by rolling back."""
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            household_id, profile_id, medication_id = _seed_household(connection, tables)
+            _seed_regimen(connection, tables, household_id, profile_id, medication_id)
+
+        command.upgrade(migrate.alembic_config(url), _ALLOWED_ACTIONS_REVISION)
+        command.downgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            columns = {
+                row[1] for row in connection.execute(sa.text("PRAGMA table_info(regimens)"))
+            }
+        assert "allowed_actions" not in columns
+    finally:
+        engine.dispose()
