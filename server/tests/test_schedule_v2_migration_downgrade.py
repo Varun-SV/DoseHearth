@@ -2129,3 +2129,182 @@ def test_downgrade_still_drops_the_column_when_no_regimen_restricts_actions(
         assert "allowed_actions" not in columns
     finally:
         engine.dispose()
+
+
+def _v2_plan(
+    variant_id: uuid.UUID,
+    *,
+    anchor_date: str,
+    prescribed: tuple[str, str] = ("1", "tablet"),
+    consumed: tuple[str, str] = ("1", "tablet"),
+) -> dict[str, object]:
+    """The exact shape ``upgrade()`` writes, with the two knobs under test."""
+
+    return {
+        "version": 2,
+        "inventory_consuming_actions": ["taken"],
+        "dose_variants": [
+            {
+                "variant_id": str(variant_id),
+                "label": "Default dose",
+                "prescribed_quantity": prescribed[0],
+                "prescribed_unit": prescribed[1],
+                "inventory_quantity": consumed[0],
+                "inventory_unit": consumed[1],
+            }
+        ],
+        "rules": [
+            {
+                "kind": "calendar",
+                "rule_id": str(uuid.uuid4()),
+                "dose_variant_id": str(variant_id),
+                "local_times": ["08:00"],
+                "recurrence": {
+                    "kind": "daily",
+                    "anchor_date": anchor_date,
+                    "interval": 1,
+                    "weekdays": [],
+                    "specific_dates": [],
+                    "on_days": None,
+                    "off_days": None,
+                },
+                "included_dates": [],
+                "excluded_dates": [],
+                "active_from": None,
+                "active_until": None,
+                "ambiguous_time_policy": "earlier",
+            }
+        ],
+    }
+
+
+def _seed_v1_fixed_regimen(engine, tables, *, start_at: datetime) -> uuid.UUID:
+    regimen_id = uuid.uuid4()
+    with engine.begin() as connection:
+        household_id, profile_id, medication_id = _seed_household(connection, tables)
+        connection.execute(
+            tables["regimens"].insert().values(
+                id=regimen_id,
+                household_id=household_id,
+                profile_id=profile_id,
+                medication_id=medication_id,
+                status="active",
+                schedule_rule={
+                    "kind": "fixed",
+                    "local_times": ["08:00"],
+                    "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                    "ambiguous_time_policy": "earlier",
+                },
+                home_timezone="Asia/Kolkata",
+                timezone_behavior="home",
+                dose_quantity=Decimal("1"),
+                dose_unit="tablet",
+                start_at=start_at,
+                created_at=start_at,
+            )
+        )
+    return regimen_id
+
+
+def _rewrite_plan(engine, regimen_id: uuid.UUID, plan: dict[str, object]) -> None:
+    v2_regimens = sa.table(
+        "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            v2_regimens.update().where(v2_regimens.c.id == regimen_id).values(schedule_rule=plan)
+        )
+
+
+def test_downgrading_a_split_prescribed_and_consumed_dose_refuses(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """V1 holds one dose amount per regimen, in regimens.dose_quantity/unit.
+
+    Separating the prescribed amount from the amount drawn from stock is the
+    V2-only capability this PR introduces, so a variant prescribing 10 mg
+    while consuming 2 tablets cannot be written back to that single V1 pair.
+    The V1 columns carry the *prescribed* figure, so the rolled-back server
+    administers correctly but would consume 10 mg from stock for a dose that
+    actually costs 2 tablets. Refuse rather than drop the half V1 cannot keep.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        start_at = datetime(2026, 1, 1, tzinfo=UTC)
+        regimen_id = _seed_v1_fixed_regimen(engine, tables, start_at=start_at)
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        variant_id = uuid.uuid4()
+
+        _rewrite_plan(
+            engine,
+            regimen_id,
+            _v2_plan(
+                variant_id,
+                anchor_date="2026-01-01",
+                prescribed=("10", "mg"),
+                consumed=("2", "tablet"),
+            ),
+        )
+        with pytest.raises(RuntimeError, match=str(regimen_id)):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        # A gate, not a dead end: once the two amounts agree again the same
+        # installation downgrades. Everything else about the plan is unchanged.
+        _rewrite_plan(engine, regimen_id, _v2_plan(variant_id, anchor_date="2026-01-01"))
+        command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        v1 = sa.table(
+            "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+        )
+        with engine.begin() as connection:
+            restored = connection.execute(
+                sa.select(v1.c.schedule_rule).where(v1.c.id == regimen_id)
+            ).scalar_one()
+        assert restored["kind"] == "fixed"
+    finally:
+        engine.dispose()
+
+
+def test_downgrading_a_recurrence_anchored_after_the_start_refuses(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """CalendarRecurrence.includes() rejects every date before anchor_date.
+
+    A regimen starting 1 Jan whose daily recurrence is anchored 10 Jan emits
+    nothing on 1-9 Jan under V2. The V1 fixed rule has nowhere to record that
+    lower bound and emits from the regimen's start_at, so downgrading silently
+    invents nine days of doses. The upgrade anchors on the regimen's own
+    start, so a migrated regimen still round-trips.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        start_at = datetime(2026, 1, 1, tzinfo=UTC)
+        regimen_id = _seed_v1_fixed_regimen(engine, tables, start_at=start_at)
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        variant_id = uuid.uuid4()
+
+        _rewrite_plan(engine, regimen_id, _v2_plan(variant_id, anchor_date="2026-01-10"))
+        with pytest.raises(RuntimeError, match=str(regimen_id)):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        # Anchored on the start date it describes, the same plan has an exact
+        # V1 form and downgrades. 2026-01-01T00:00Z is 05:30 on 1 Jan in
+        # Asia/Kolkata, so the regimen's local start date is 2026-01-01.
+        _rewrite_plan(engine, regimen_id, _v2_plan(variant_id, anchor_date="2026-01-01"))
+        command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+
+        v1 = sa.table(
+            "regimens", sa.column("id", sa.Uuid()), sa.column("schedule_rule", sa.JSON())
+        )
+        with engine.begin() as connection:
+            restored = connection.execute(
+                sa.select(v1.c.schedule_rule).where(v1.c.id == regimen_id)
+            ).scalar_one()
+        assert restored["kind"] == "fixed"
+        assert restored["weekdays"] == [0, 1, 2, 3, 4, 5, 6]
+    finally:
+        engine.dispose()

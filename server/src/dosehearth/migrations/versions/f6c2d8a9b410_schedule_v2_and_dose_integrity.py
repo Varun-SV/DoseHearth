@@ -12,7 +12,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
@@ -943,7 +943,34 @@ def upgrade() -> None:
         )
 
 
-def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
+def _regimen_local_start_date(home_timezone: object, start_at: object) -> date | None:
+    """A regimen's start as a date in its own home timezone.
+
+    ``None`` when that timezone does not resolve on this build. Callers treat
+    that as "no V1 form" rather than comparing an anchor against a guessed
+    boundary -- a downgrade is not the place to invent a clinical date.
+    """
+
+    try:
+        zone = ZoneInfo(str(home_timezone))
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    if not isinstance(start_at, datetime):
+        return None
+    moment = start_at if start_at.tzinfo is not None else start_at.replace(tzinfo=UTC)
+    return moment.astimezone(zone).date()
+
+
+def _exact_amount(value: object) -> Decimal | None:
+    try:
+        return Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return None
+
+
+def _v1_schedule_from_v2(
+    plan: dict[str, object], start_local_date: date | None
+) -> dict[str, object] | None:
     """Reverse exactly what ``_upgrade_schedule_documents`` can produce.
 
     A regimen this migration migrated always ends up with a single V2 rule
@@ -962,6 +989,33 @@ def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
     if not isinstance(rules, list) or len(rules) != 1:
         return None
     rule = rules[0]
+
+    # V1 carries exactly one dose amount per regimen, in regimens.dose_quantity
+    # /dose_unit. V2's whole point is that the prescribed amount and the amount
+    # drawn from stock are separate ("10 mg" administered, "2 tablet"
+    # consumed), and nothing in V1 can hold that second number. The upgrade
+    # only ever writes the two equal, so a migrated regimen round-trips; a
+    # regimen created afterwards can diverge, and writing it back to a single
+    # V1 pair silently drops whichever half V1 cannot keep -- here, the
+    # inventory amount, so the rolled-back server consumes the prescribed
+    # figure from stock instead. A plan with several variants, or whose rule
+    # points at a variant other than the one the V1 columns were written from,
+    # is unrepresentable for the same reason.
+    variants = plan.get("dose_variants")
+    if not isinstance(variants, list) or len(variants) != 1:
+        return None
+    variant = variants[0]
+    if not isinstance(variant, dict):
+        return None
+    if str(rule.get("dose_variant_id")) != str(variant.get("variant_id")):
+        return None
+    if str(variant.get("prescribed_unit")) != str(variant.get("inventory_unit")):
+        return None
+    prescribed = _exact_amount(variant.get("prescribed_quantity"))
+    consumed = _exact_amount(variant.get("inventory_quantity"))
+    if prescribed is None or consumed is None or prescribed != consumed:
+        return None
+
     kind = rule.get("kind")
     if kind == "calendar":
         recurrence = rule.get("recurrence") or {}
@@ -985,6 +1039,23 @@ def _v1_schedule_from_v2(plan: dict[str, object]) -> dict[str, object] | None:
             or rule.get("active_until") is not None
         ):
             return None
+        # CalendarRecurrence.includes() refuses any date before anchor_date, so
+        # an anchor later than the regimen's start is a real lower bound: V2
+        # emits nothing in between. A V1 "fixed" rule has nowhere to record
+        # one and starts emitting at the regimen's start_at, so downgrading
+        # such a regimen silently invents doses across that gap. The upgrade
+        # anchors on the regimen's own start, so migrated regimens round-trip.
+        anchor = recurrence.get("anchor_date")
+        if anchor is not None:
+            if start_local_date is None:
+                return None
+            try:
+                anchored_on = date.fromisoformat(str(anchor))
+            except ValueError:
+                return None
+            if anchored_on > start_local_date:
+                return None
+
         weekdays = (
             list(range(7))
             if recurrence["kind"] == "daily"
@@ -1031,19 +1102,27 @@ def _reject_v2_only_schedule_plans() -> None:
         "regimens",
         sa.column("id", sa.Uuid()),
         sa.column("schedule_rule", sa.JSON()),
+        sa.column("home_timezone", sa.Text()),
+        sa.column("start_at", dosehearth.db.UtcDateTime()),
     )
     incompatible_ids = [
         _uuid(row["id"])
         for row in connection.execute(sa.select(regimens)).mappings()
-        if _v1_schedule_from_v2(row["schedule_rule"]) is None
+        if _v1_schedule_from_v2(
+            row["schedule_rule"],
+            _regimen_local_start_date(row["home_timezone"], row["start_at"]),
+        )
+        is None
     ]
     if incompatible_ids:
         ids = ", ".join(str(item) for item in sorted(incompatible_ids, key=str))
         raise RuntimeError(
-            f"cannot downgrade: regimens {ids} use a schedule shape (multiple rules, "
-            "a relative rule, included/excluded dates, an active window, or a "
-            "recurrence interval above 1) that has no V1 form; reconcile or delete "
-            "these regimens before downgrading"
+            f"cannot downgrade: regimens {ids} use a schedule or dose shape that has "
+            "no V1 form -- multiple rules, a relative rule, included/excluded dates, "
+            "an active window, a recurrence interval above 1, a recurrence anchored "
+            "later than the regimen's start, more than one dose variant, or a dose "
+            "variant whose prescribed amount differs from the amount drawn from "
+            "stock; reconcile or delete these regimens before downgrading"
         )
 
 
@@ -1053,10 +1132,15 @@ def _downgrade_schedule_documents() -> dict[uuid.UUID, dict[str, object]]:
         "regimens",
         sa.column("id", sa.Uuid()),
         sa.column("schedule_rule", sa.JSON()),
+        sa.column("home_timezone", sa.Text()),
+        sa.column("start_at", dosehearth.db.UtcDateTime()),
     )
     restored: dict[uuid.UUID, dict[str, object]] = {}
     for row in connection.execute(sa.select(regimens)).mappings():
-        v1_rule = _v1_schedule_from_v2(row["schedule_rule"])
+        v1_rule = _v1_schedule_from_v2(
+            row["schedule_rule"],
+            _regimen_local_start_date(row["home_timezone"], row["start_at"]),
+        )
         if v1_rule is None:
             continue
         regimen_id = _uuid(row["id"])
