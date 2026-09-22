@@ -461,6 +461,15 @@ def record_routine_event(
         device_id=payload.device_id,
         device_sequence=payload.device_sequence,
         note=payload.note,
+        # Stamped here rather than left to the column's `default=_now`, which
+        # SQLAlchemy resolves during flush -- strictly after `now` above.
+        # generate_relative_occurrences() skips any observation recorded later
+        # than the instant it is projecting for, so a created_at even one
+        # microsecond past `now` made this event invisible to the `after`
+        # snapshot: nothing compared as changed and the guard below waved
+        # through the exact mutation it exists to refuse. Both operations must
+        # be attributed to one instant.
+        created_at=now,
     )
     session.add(event)
     try:

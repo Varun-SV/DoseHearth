@@ -241,3 +241,107 @@ def test_travel_preview_matches_the_schedule_that_saving_it_produces(
     assert saved.status_code == 201, saved.text
 
     assert predicted == _schedule_map(client, household, params)
+
+
+def test_resolved_dose_guard_survives_a_flush_assigned_recorded_at(
+    client: TestClient, household: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guard must not depend on the clock standing still across the flush.
+
+    RoutineEvent.created_at is `default=_now`, which SQLAlchemy evaluates
+    during session.flush() -- strictly after the router captured its own
+    comparison instant. generate_relative_occurrences() skips any observation
+    whose recorded_at is later than that instant, so the freshly inserted
+    event was invisible to the "after" projection: nothing looked changed and
+    the guard passed a mutation it exists to refuse. The earlier regression
+    missed this only because it froze the clock in dosehearth.models too,
+    which made created_at land exactly on the captured instant.
+
+    Here models' clock runs one microsecond ahead, which is what a real flush
+    does.
+    """
+
+    now = datetime(2026, 8, 21, 12, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    class FlushClock(datetime):
+        """models._now() resolves at flush, after the router's instant."""
+
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            moment = now + timedelta(microseconds=1)
+            return moment.astimezone(tz) if tz is not None else moment.replace(tzinfo=None)
+
+    for module in (
+        "schemas", "services", "schedule_context",
+        "routers.routines", "routers.schedule", "routers.regimens", "routers.doses",
+    ):
+        monkeypatch.setattr(f"dosehearth.{module}.datetime", Clock)
+    monkeypatch.setattr("dosehearth.models.datetime", FlushClock)
+
+    target_date = now.astimezone(KOLKATA).date()
+    target = target_date.isoformat()
+    next_day = (target_date + timedelta(days=1)).isoformat()
+
+    anchor = client.post(
+        "/api/v1/routines/anchors",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "label": "Dinner",
+            "default_local_time": "20:00:00",
+        },
+    )
+    assert anchor.status_code == 201, anchor.text
+    anchor_id = anchor.json()["id"]
+
+    regimen = _create_relative_regimen(
+        client,
+        household,
+        anchor_id,
+        anchor_date=target,
+        start_at=f"{(target_date - timedelta(days=1)).isoformat()}T00:00:00Z",
+    )
+
+    params = {"window_start": f"{target}T00:00:00Z", "window_end": f"{next_day}T00:00:00Z"}
+    dose = client.get(
+        "/api/v1/schedule", headers=household["headers"], params=params
+    ).json()[0]
+    assert dose["scheduled_at"] == "2026-08-21T15:00:00Z"
+
+    resolved = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": regimen["id"],
+            "occurrence_id": dose["occurrence_id"],
+            "scheduled_at": dose["scheduled_at"],
+            "action": "taken",
+            "occurred_at": now.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert resolved.status_code == 201, resolved.text
+
+    rejected = client.post(
+        "/api/v1/routines/events",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "routine_anchor_id": anchor_id,
+            "occurred_at": (now - timedelta(minutes=5)).isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert rejected.status_code == 409, rejected.text
+
+    after = client.get(
+        "/api/v1/schedule", headers=household["headers"], params=params
+    ).json()
+    assert after[0]["scheduled_at"] == dose["scheduled_at"]
