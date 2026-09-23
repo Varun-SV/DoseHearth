@@ -27,6 +27,7 @@ import dosehearth.db
 from dosehearth import migrate
 from dosehearth.domain.scheduling import _calendar_occurrence_id
 from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity import (
+    _MAX_LEGACY_SWEEP_DAYS,
     _derived_id,
     _legacy_fixed_id,
     _legacy_interval_id,
@@ -1722,6 +1723,7 @@ def test_the_travel_zone_sweep_is_bounded_but_never_budgets_the_home_zone() -> N
         timezone_untrusted=False,
         rule_id=uuid.uuid4(),
         variant_id=uuid.uuid4(),
+        projection_bound=None,
     )
     horizon = datetime(2026, 1, 10, tzinfo=UTC)
 
@@ -1741,11 +1743,17 @@ def test_the_travel_zone_sweep_is_bounded_but_never_budgets_the_home_zone() -> N
     )
     targets = {travel_id, home_id}
 
-    exhausted = _map_legacy_fixed_occurrences(regimen, targets, horizon, [0])
+    # Both budgets at zero: the home timezone's own history is still scanned
+    # in full, because it is the regimen's real projection rather than
+    # speculation. Only the other-zone search and the forward reach are
+    # budgeted, so the travel ID is the one left for quarantine.
+    exhausted = _map_legacy_fixed_occurrences(regimen, targets, horizon, horizon, [0], [0])
     assert set(exhausted) == {home_id}
 
     generous: list[int] = [1_000_000]
-    both = _map_legacy_fixed_occurrences(regimen, targets, horizon, generous)
+    both = _map_legacy_fixed_occurrences(
+        regimen, targets, horizon, horizon, generous, [_MAX_LEGACY_SWEEP_DAYS]
+    )
     assert set(both) == {travel_id, home_id}
     # The budget is consumed by the speculative zones actually swept, and is
     # shared across regimens so a household with many cannot multiply it.
@@ -2519,21 +2527,26 @@ def test_a_dose_resolved_days_before_its_slot_keeps_its_authoritative_state(
         engine.dispose()
 
 
-def test_a_dose_resolved_beyond_the_supported_window_is_still_quarantined_not_fatal(
+def test_a_dose_resolved_far_beyond_the_v1_window_width_still_maps(
     pre_v2_db: tuple[str, dict[str, sa.TableClause]],
 ) -> None:
-    """The horizon is V1's 62-day window, not unbounded.
+    """V1 limited a schedule window's WIDTH, never how far ahead it started.
 
-    A slot further out than any supported V1 client could have shown keeps the
-    existing quarantine path: the identity is preserved verbatim and flagged
-    for a human, rather than the migration aborting or guessing.
+    `GET /api/v1/schedule` rejected only `window_end - window_start > 62 days`,
+    so a supported client could ask for a one-day window 400 days out, receive
+    that occurrence ID, and resolve the dose immediately. An earlier version of
+    this fix measured 62 days from the event instant and quarantined exactly
+    that case -- which left the canonical future occurrence unresolved while
+    the V1 consumption had already been applied, so the same dose could
+    decrement stock twice. The sweep now reaches as far as its work budget
+    allows, so this maps.
     """
 
     url, tables = pre_v2_db
     engine = create_engine(url, future=True)
     try:
         with engine.begin() as connection:
-            _regimen_id, dose_event_id, _nominal = _seed_early_resolution(
+            regimen_id, dose_event_id, nominal = _seed_early_resolution(
                 connection, tables, days_early=400
             )
 
@@ -2543,16 +2556,24 @@ def test_a_dose_resolved_beyond_the_supported_window_is_still_quarantined_not_fa
             v2_dose_events = sa.table(
                 "dose_events",
                 sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
                 sa.column("nominal_slot", sa.String()),
                 sa.column("inventory_status", sa.String()),
             )
             migrated = connection.execute(
                 sa.select(
-                    v2_dose_events.c.nominal_slot, v2_dose_events.c.inventory_status
+                    v2_dose_events.c.occurrence_id,
+                    v2_dose_events.c.nominal_slot,
+                    v2_dose_events.c.inventory_status,
                 ).where(v2_dose_events.c.id == dose_event_id)
             ).one()
-            assert migrated.nominal_slot.startswith("legacy_unmapped:")
-            assert migrated.inventory_status == "needs_stock_reconciliation"
+            assert migrated.nominal_slot == nominal.isoformat()
+            rule_id = _derived_id(regimen_id, "default-rule")
+            variant_id = _derived_id(regimen_id, "default-variant")
+            assert migrated.occurrence_id == _calendar_occurrence_id(
+                regimen_id, rule_id, nominal.isoformat(), str(variant_id)
+            )
+            assert migrated.inventory_status == "applied"
     finally:
         engine.dispose()
 

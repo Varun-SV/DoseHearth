@@ -54,24 +54,37 @@ _MAX_LEGACY_INTERVAL_CANDIDATES = 2_000_000
 # exactly as an unmatchable ID already was.
 _MAX_LEGACY_TRAVEL_ZONE_CANDIDATES = 1_000_000
 
-# A V1 client could resolve a scheduled dose long before its slot arrived. The
-# pre-upgrade schedule endpoint served any window up to MAX_WINDOW = 62 days
-# wide, and the V1 dose endpoint accepted whatever occurrence_id that window
-# returned without checking that the slot had been reached. So the sweeps below
-# have to look *past* the newest event to find the slot it resolved.
+# A V1 client could resolve a scheduled dose long before its slot arrived, so
+# the sweeps below have to look *past* the newest event to find the slot it
+# resolved. How far past is not a matter of taste -- it is decided by what the
+# V1 API could actually issue:
 #
-# Stopping two days out quarantined every dose taken more than two days early:
-# after upgrade the occurrence came back as unresolved under a canonical ID
-# while its V1 inventory consumption had already been applied, so the dose
-# could be logged -- and the stock decremented -- a second time. That is the
-# double consumption this migration exists to prevent.
+#   * occurrences_for_regimen() clamped every projection to
+#     min(window_end, end_at, stopped_at). For a regimen carrying either
+#     boundary that is an EXACT upper bound: V1 could not mint an occurrence ID
+#     beyond it, so sweeping to it and stopping is complete, not a guess.
+#   * For an open-ended active regimen there is no such bound. V1's schedule
+#     endpoint limited only the WIDTH of a window (MAX_WINDOW = 62 days), never
+#     how far ahead it could start, so a client could legitimately ask for a
+#     one-day window years out and resolve that dose immediately. No finite
+#     horizon covers that, and an unbounded sweep is exactly the startup-timeout
+#     hazard the interval cap below exists to prevent.
 #
-# 62 days is V1's own maximum window, so it reaches every slot a supported
-# client could have displayed. An ID beyond it keeps the existing quarantine
-# path, which flags it for a human rather than losing it. The wider horizon
-# also enumerates more interval candidates; _MAX_LEGACY_INTERVAL_CANDIDATES
-# still bounds that, and a regimen pushed over the cap quarantines rather than
-# running unbounded.
+# So: sweep to the regimen's own boundary when it has one, and otherwise as far
+# as a fixed work budget reaches. An ID past that still takes the quarantine
+# path -- preserved under its own identity and flagged
+# needs_stock_reconciliation for a human -- rather than being lost or aborting
+# the upgrade. That residue is stated plainly here because the alternative,
+# pretending a round number is "every slot a client could have shown", is what
+# made the previous two-day horizon look correct while it silently quarantined
+# every dose given more than two days early.
+#
+# The budget is expressed in days for the calendar sweep and in indices for the
+# interval sweep, so a short interval does not shrink the reach into
+# uselessness. ~110 years of daily slots costs 40k hashes for a one-slot-a-day
+# regimen and under a million for a 24-slot one, comparable to the travel-zone
+# budget above.
+_MAX_LEGACY_SWEEP_DAYS = 40_000
 _LEGACY_EARLY_RESOLUTION_WINDOW = timedelta(days=62)
 
 
@@ -88,6 +101,11 @@ class _LegacyRegimen:
     timezone_untrusted: bool
     rule_id: uuid.UUID
     variant_id: uuid.UUID
+    # min(end_at, stopped_at) -- the instant past which V1's
+    # occurrences_for_regimen() clamped this regimen's projection, and so the
+    # last slot for which a legacy occurrence_id can exist. None means the
+    # regimen was open-ended and no exact bound is available.
+    projection_bound: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,11 +229,38 @@ def _v2_interval_id(regimen: _LegacyRegimen, index: int) -> uuid.UUID:
     return uuid.uuid5(_SCHEDULE_NAMESPACE, key)
 
 
+def _earliest_boundary(*values: object) -> datetime | None:
+    """The earliest real datetime among ``values``, or None if there is none."""
+
+    moments = [_aware_datetime(value) for value in values if isinstance(value, datetime)]
+    return min(moments) if moments else None
+
+
+def _sweep_horizon(regimen: _LegacyRegimen, event_horizon: datetime) -> datetime:
+    """How far past the newest event this regimen's slots can be searched.
+
+    ``event_horizon`` already covers the events themselves. Beyond it, the
+    regimen's own projection boundary is an exact stop when it has one; an
+    open-ended regimen instead gets the fixed day budget, which is a bound on
+    work rather than a claim about what V1 could issue. See
+    ``_MAX_LEGACY_SWEEP_DAYS``.
+    """
+
+    budgeted = event_horizon + timedelta(days=_MAX_LEGACY_SWEEP_DAYS)
+    if regimen.projection_bound is None:
+        return budgeted
+    # Never search past the boundary (no slot can exist there), and never past
+    # the budget either -- end_at is caller-supplied and can be centuries out.
+    return min(budgeted, max(event_horizon, regimen.projection_bound))
+
+
 def _map_legacy_fixed_occurrences(
     regimen: _LegacyRegimen,
     target_ids: set[uuid.UUID],
     horizon: datetime,
+    event_horizon: datetime,
     travel_budget: list[int],
+    reach_budget: list[int],
 ) -> dict[uuid.UUID, _MigratedOccurrence]:
     raw = regimen.schedule_rule
     local_times = tuple(time.fromisoformat(str(item)) for item in raw["local_times"])  # type: ignore[index]
@@ -235,8 +280,13 @@ def _map_legacy_fixed_occurrences(
 
     start_utc = regimen.start_at.astimezone(UTC)
     horizon_utc = horizon.astimezone(UTC)
-    # Only the speculative travel-zone sweep is budgeted. The regimen's own
-    # home timezone is its actual projection, so it is always scanned in full.
+    # The home timezone is the regimen's actual projection, so the days that
+    # cover its own history are always scanned in full. Two budgets bound the
+    # speculative work on top of that: travel_budget for the other-zone sweep
+    # (see _MAX_LEGACY_TRAVEL_ZONE_CANDIDATES) and reach_budget for days past
+    # the newest event (see _MAX_LEGACY_SWEEP_DAYS). Both are shared across the
+    # whole upgrade so a household with many regimens cannot multiply them.
+    event_horizon_utc = event_horizon.astimezone(UTC)
     for zone_name in zone_names:
         if not unresolved:
             break
@@ -246,10 +296,19 @@ def _map_legacy_fixed_occurrences(
         zone = ZoneInfo(zone_name)
         current = start_utc.astimezone(zone).date() - timedelta(days=1)
         final = horizon_utc.astimezone(zone).date() + timedelta(days=1)
+        # Days at or before this one cover the regimen's own history and are
+        # always scanned; days after it are the speculative forward reach and
+        # draw on the shared budget.
+        reach_from = event_horizon_utc.astimezone(zone).date()
         while current <= final and unresolved:
             if speculative and travel_budget[0] <= 0:
                 break
+            beyond_events = current > reach_from
+            if beyond_events and reach_budget[0] <= 0:
+                break
             if current.weekday() in weekdays:
+                if beyond_events:
+                    reach_budget[0] -= 1
                 for local_time in local_times:
                     if speculative:
                         travel_budget[0] -= 1
@@ -304,6 +363,7 @@ def _map_legacy_interval_occurrences(
     regimen: _LegacyRegimen,
     target_ids: set[uuid.UUID],
     horizon: datetime,
+    event_horizon: datetime,
 ) -> dict[uuid.UUID, _MigratedOccurrence]:
     raw = regimen.schedule_rule
     anchor = _aware_datetime(raw["anchor_utc"]).astimezone(UTC)  # type: ignore[arg-type,index]
@@ -319,7 +379,14 @@ def _map_legacy_interval_occurrences(
     horizon_utc = horizon.astimezone(UTC)
     horizon_us = _timedelta_microseconds(horizon_utc - anchor)
     last_index = horizon_us // interval_us if horizon_us >= 0 else -1
-    candidate_count = max(0, last_index - first_index + 1)
+    # The cap below is about a regimen whose OWN history is pathological, so
+    # measure it against the events rather than the forward reach. A long reach
+    # on a short interval multiplies into a lot of indices, and refusing the
+    # whole regimen for that would quarantine ordinary hourly schedules that
+    # migrate fine today.
+    event_us = _timedelta_microseconds(event_horizon.astimezone(UTC) - anchor)
+    event_last_index = event_us // interval_us if event_us >= 0 else -1
+    candidate_count = max(0, event_last_index - first_index + 1)
     if candidate_count > _MAX_LEGACY_INTERVAL_CANDIDATES:
         # V1 only required every_hours > 0, so a single decimal/unit slip
         # (every_hours=0.0005, say) produces tens of millions of candidates.
@@ -331,6 +398,10 @@ def _map_legacy_interval_occurrences(
         # and flagged needs_stock_reconciliation, exactly as every other
         # unmappable row in this migration is.
         return {}
+
+    # Search forward past the events, but never more indices than the cap.
+    reach_limit = first_index + _MAX_LEGACY_INTERVAL_CANDIDATES - 1
+    last_index = min(last_index, max(event_last_index, reach_limit))
 
     unresolved = set(target_ids)
     mappings: dict[uuid.UUID, _MigratedOccurrence] = {}
@@ -357,14 +428,20 @@ def _map_legacy_interval_occurrences(
 def _map_legacy_scheduled_occurrences(
     regimen: _LegacyRegimen,
     target_ids: set[uuid.UUID],
-    horizon: datetime,
+    event_horizon: datetime,
     travel_budget: list[int],
+    reach_budget: list[int],
 ) -> dict[uuid.UUID, _MigratedOccurrence]:
+    horizon = _sweep_horizon(regimen, event_horizon)
     kind = str(regimen.schedule_rule.get("kind"))
     if kind == "fixed":
-        return _map_legacy_fixed_occurrences(regimen, target_ids, horizon, travel_budget)
+        return _map_legacy_fixed_occurrences(
+            regimen, target_ids, horizon, event_horizon, travel_budget, reach_budget
+        )
     if kind == "interval":
-        return _map_legacy_interval_occurrences(regimen, target_ids, horizon)
+        return _map_legacy_interval_occurrences(
+            regimen, target_ids, horizon, event_horizon
+        )
     raise RuntimeError(
         f"cannot map scheduled occurrence IDs for legacy schedule kind {kind!r}"
     )
@@ -382,6 +459,8 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
         sa.column("timezone_behavior", sa.String()),
         sa.column("status", sa.String()),
         sa.column("start_at", dosehearth.db.UtcDateTime()),
+        sa.column("end_at", dosehearth.db.UtcDateTime()),
+        sa.column("stopped_at", dosehearth.db.UtcDateTime()),
     )
     legacy_regimens: dict[uuid.UUID, _LegacyRegimen] = {}
     rows = connection.execute(sa.select(regimens)).mappings()
@@ -423,6 +502,7 @@ def _upgrade_schedule_documents() -> dict[uuid.UUID, _LegacyRegimen]:
             timezone_untrusted=timezone_untrusted,
             rule_id=rule_id,
             variant_id=variant_id,
+            projection_bound=_earliest_boundary(row["end_at"], row["stopped_at"]),
         )
         variant = {
             "variant_id": str(variant_id),
@@ -580,6 +660,7 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
         uuid.UUID, dict[uuid.UUID, _MigratedOccurrence]
     ] = {}
     travel_budget = [_MAX_LEGACY_TRAVEL_ZONE_CANDIDATES]
+    reach_budget = [_MAX_LEGACY_SWEEP_DAYS]
     for regimen_id, target_ids in targets_by_regimen.items():
         regimen = legacy_regimens[regimen_id]
         if regimen.timezone_untrusted:
@@ -595,6 +676,7 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             target_ids,
             horizon_by_regimen[regimen_id],
             travel_budget,
+            reach_budget,
         )
 
     # occurrence_id on a V1 dose event was client-supplied and never
