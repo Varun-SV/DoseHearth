@@ -13,7 +13,7 @@ real V1-shaped rows, migrate up, and (where applicable) migrate back down.
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -171,6 +171,48 @@ def _upgrade_and_downgrade(url: str) -> None:
     config = migrate.alembic_config(url)
     command.upgrade(config, "f6c2d8a9b410")
     command.downgrade(config, _PRE_V2_REVISION)
+
+
+_UNRESOLVED_INVENTORY_STATUSES = (
+    "needs_stock_reconciliation",
+    "conversion_error",
+    "compensation_error",
+)
+
+
+def _clear_inventory_attention(engine) -> list[uuid.UUID]:
+    """Stand in for a manager working the attention queue on the V2 build.
+
+    downgrade() now refuses while any occurrence still carries an unresolved
+    inventory state, because dropping occurrence_states would delete the only
+    record that the stock count is suspect. A test that wants to reach a
+    *later* downgrade step therefore has to clear the queue first, exactly as
+    POST /api/v1/doses/attention/{occurrence_id}/mark-reconciled does.
+
+    Returns the occurrence IDs it cleared so callers can assert the queue was
+    not silently empty -- an empty clear would make the assertion that follows
+    it prove nothing about the refusal it is stepping past.
+    """
+
+    states = sa.table(
+        "occurrence_states",
+        sa.column("occurrence_id", sa.Uuid()),
+        sa.column("inventory_status", sa.String()),
+    )
+    with engine.begin() as connection:
+        cleared = list(
+            connection.scalars(
+                sa.select(states.c.occurrence_id).where(
+                    states.c.inventory_status.in_(_UNRESOLVED_INVENTORY_STATUSES)
+                )
+            )
+        )
+        connection.execute(
+            states.update()
+            .where(states.c.inventory_status.in_(_UNRESOLVED_INVENTORY_STATUSES))
+            .values(inventory_status="manually_reconciled")
+        )
+    return cleared
 
 
 @pytest.fixture()
@@ -756,6 +798,11 @@ def test_quarantined_occurrence_ids_stay_scoped_to_their_own_regimen(
             assert row_a.revision == 1
             assert row_b.revision == 1
 
+        # Both rows were quarantined, so upgrade() flagged them for stock
+        # reconciliation and downgrade() refuses until a manager has cleared
+        # them. Clear the queue the way the API does, then downgrade.
+        assert _clear_inventory_attention(engine)
+
         # Downgrading must restore both rows to the original shared raw ID
         # -- recoverable verbatim from nominal_slot -- without raising, even
         # though upgrade() stored two different derived identities for them.
@@ -1240,6 +1287,10 @@ def test_downgrading_a_travel_local_fixed_dose_event_refuses_to_guess(
             )
 
         command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+        # This dose has no inventory transaction, so the upgrade queues it for
+        # stock reconciliation and the attention preflight would refuse first.
+        # Clear that so the refusal under test is the one actually reached.
+        assert _clear_inventory_attention(engine)
         with pytest.raises(RuntimeError, match="travel timezone"):
             command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
     finally:
@@ -1909,6 +1960,11 @@ def test_legacy_prn_ids_reused_across_regimens_stay_independent(
             assert states[regimen_a_id].revision == 1
             assert states[regimen_b_id].revision == 1
 
+        # Both PRN doses are "taken" with no inventory transaction, so the
+        # upgrade queued them for stock reconciliation; clear that first, as
+        # the attention preflight otherwise refuses before this step.
+        assert _clear_inventory_attention(engine)
+
         # Downgrading restores the raw V1 identity to both rows. That is a
         # collision only V1 permitted, which is why the V2-only constraint is
         # dropped first -- the point is faithfulness to the state they came
@@ -2306,5 +2362,351 @@ def test_downgrading_a_recurrence_anchored_after_the_start_refuses(
             ).scalar_one()
         assert restored["kind"] == "fixed"
         assert restored["weekdays"] == [0, 1, 2, 3, 4, 5, 6]
+    finally:
+        engine.dispose()
+
+
+def _seed_early_resolution(
+    connection, tables, *, days_early: int
+) -> tuple[uuid.UUID, uuid.UUID, datetime]:
+    """Seed one V1 fixed regimen whose dose was logged ``days_early`` early.
+
+    V1's schedule endpoint served windows up to 62 days wide and its dose
+    endpoint accepted whatever occurrence_id that window returned, so this is
+    an ordinary supported history: the caregiver saw next week's dose, gave it
+    ahead of time, and logged it against that future slot.
+    """
+
+    household_id, profile_id, medication_id = _seed_household(connection, tables)
+    regimen_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    start_at = now - timedelta(days=30)
+    connection.execute(
+        tables["regimens"].insert().values(
+            id=regimen_id,
+            household_id=household_id,
+            profile_id=profile_id,
+            medication_id=medication_id,
+            status="active",
+            schedule_rule={
+                "kind": "fixed",
+                "local_times": ["08:00"],
+                "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                "ambiguous_time_policy": "earlier",
+            },
+            home_timezone="Asia/Kolkata",
+            timezone_behavior="home",
+            dose_quantity=Decimal("1"),
+            dose_unit="tablet",
+            start_at=start_at,
+            created_at=start_at,
+        )
+    )
+
+    zone = ZoneInfo("Asia/Kolkata")
+    nominal = datetime.combine(
+        now.astimezone(zone).date() + timedelta(days=days_early), time(8, 0)
+    )
+    scheduled_at = _resolve_local_time(nominal, zone, "earlier").astimezone(UTC)
+    legacy_occurrence_id = _legacy_fixed_id(regimen_id, nominal, "Asia/Kolkata", scheduled_at)
+
+    stock_lot_id = uuid.uuid4()
+    connection.execute(
+        tables["stock_lots"].insert().values(
+            id=stock_lot_id,
+            household_id=household_id,
+            medication_id=medication_id,
+            canonical_unit="tablet",
+            quantity=Decimal("30"),
+            created_at=start_at,
+        )
+    )
+    dose_event_id = uuid.uuid4()
+    connection.execute(
+        tables["dose_events"].insert().values(
+            id=dose_event_id,
+            household_id=household_id,
+            profile_id=profile_id,
+            regimen_id=regimen_id,
+            occurrence_id=legacy_occurrence_id,
+            action="taken",
+            # Recorded now, resolving a slot days_early days from now: this is
+            # the skew the mapping horizon has to reach across.
+            occurred_at=now,
+            recorded_at=now,
+            device_id=uuid.uuid4(),
+            device_sequence=1,
+        )
+    )
+    connection.execute(
+        tables["inventory_transactions"].insert().values(
+            id=uuid.uuid4(),
+            household_id=household_id,
+            stock_lot_id=stock_lot_id,
+            dose_event_id=dose_event_id,
+            transaction_type="consume",
+            quantity_delta=Decimal("-1"),
+            canonical_unit="tablet",
+            occurred_at=now,
+            created_at=now,
+        )
+    )
+    return regimen_id, dose_event_id, nominal
+
+
+def test_a_dose_resolved_days_before_its_slot_keeps_its_authoritative_state(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """An early resolution must migrate to the slot it actually resolved.
+
+    The mapping sweep used to stop two days past the newest event, so a dose
+    given more than two days ahead of its scheduled instant matched nothing,
+    was quarantined under its raw client-supplied ID, and came back after
+    upgrade as an unresolved canonical occurrence -- while its V1 inventory
+    consumption had already been applied. Logging that occurrence again would
+    decrement the same stock a second time, which is precisely the double
+    consumption Schedule V2 exists to prevent.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            regimen_id, dose_event_id, nominal = _seed_early_resolution(
+                connection, tables, days_early=10
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            migrated = connection.execute(
+                sa.select(
+                    v2_dose_events.c.occurrence_id,
+                    v2_dose_events.c.nominal_slot,
+                    v2_dose_events.c.inventory_status,
+                ).where(v2_dose_events.c.id == dose_event_id)
+            ).one()
+
+            # Matched to its real slot, not quarantined under the raw ID.
+            assert migrated.nominal_slot == nominal.isoformat()
+            rule_id = _derived_id(regimen_id, "default-rule")
+            variant_id = _derived_id(regimen_id, "default-variant")
+            assert migrated.occurrence_id == _calendar_occurrence_id(
+                regimen_id, rule_id, nominal.isoformat(), str(variant_id)
+            )
+            # The V1 consumption is carried over as applied, so the live
+            # service will not consume for this occurrence again.
+            assert migrated.inventory_status == "applied"
+
+            states = sa.table(
+                "occurrence_states",
+                sa.column("occurrence_id", sa.Uuid()),
+                sa.column("action", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            state = connection.execute(sa.select(states)).one()
+            assert state.occurrence_id == migrated.occurrence_id
+            assert state.action == "taken"
+            assert state.inventory_status == "applied"
+    finally:
+        engine.dispose()
+
+
+def test_a_dose_resolved_beyond_the_supported_window_is_still_quarantined_not_fatal(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """The horizon is V1's 62-day window, not unbounded.
+
+    A slot further out than any supported V1 client could have shown keeps the
+    existing quarantine path: the identity is preserved verbatim and flagged
+    for a human, rather than the migration aborting or guessing.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            _regimen_id, dose_event_id, _nominal = _seed_early_resolution(
+                connection, tables, days_early=400
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        with engine.begin() as connection:
+            v2_dose_events = sa.table(
+                "dose_events",
+                sa.column("id", sa.Uuid()),
+                sa.column("nominal_slot", sa.String()),
+                sa.column("inventory_status", sa.String()),
+            )
+            migrated = connection.execute(
+                sa.select(
+                    v2_dose_events.c.nominal_slot, v2_dose_events.c.inventory_status
+                ).where(v2_dose_events.c.id == dose_event_id)
+            ).one()
+            assert migrated.nominal_slot.startswith("legacy_unmapped:")
+            assert migrated.inventory_status == "needs_stock_reconciliation"
+    finally:
+        engine.dispose()
+
+
+def _seed_upgraded_household_with_attention(
+    url: str, tables: dict[str, sa.TableClause], engine, *, status: str
+) -> uuid.UUID:
+    """Upgrade a clean V1 household, then mark one occurrence as suspect.
+
+    ``status`` is set directly rather than through the migration so the only
+    reason the downgrade can refuse is the attention state itself --
+    ``conversion_error`` in particular is never produced by upgrade(), only by
+    the running V2 service, so it stands for a discrepancy that arose after
+    the upgrade and exists nowhere in the V1 data.
+    """
+
+    with engine.begin() as connection:
+        household_id, profile_id, medication_id = _seed_household(connection, tables)
+        regimen_id = uuid.uuid4()
+        start_at = datetime(2026, 1, 1, tzinfo=UTC)
+        connection.execute(
+            tables["regimens"].insert().values(
+                id=regimen_id,
+                household_id=household_id,
+                profile_id=profile_id,
+                medication_id=medication_id,
+                status="active",
+                schedule_rule={
+                    "kind": "fixed",
+                    "local_times": ["08:00"],
+                    "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                    "ambiguous_time_policy": "earlier",
+                },
+                home_timezone="Asia/Kolkata",
+                timezone_behavior="home",
+                dose_quantity=Decimal("1"),
+                dose_unit="tablet",
+                start_at=start_at,
+                created_at=start_at,
+            )
+        )
+        nominal = datetime(2026, 1, 2, 8, 0)
+        zone = ZoneInfo("Asia/Kolkata")
+        scheduled_at = _resolve_local_time(nominal, zone, "earlier").astimezone(UTC)
+        legacy_occurrence_id = _legacy_fixed_id(
+            regimen_id, nominal, "Asia/Kolkata", scheduled_at
+        )
+        stock_lot_id = uuid.uuid4()
+        connection.execute(
+            tables["stock_lots"].insert().values(
+                id=stock_lot_id,
+                household_id=household_id,
+                medication_id=medication_id,
+                canonical_unit="tablet",
+                quantity=Decimal("30"),
+                created_at=start_at,
+            )
+        )
+        dose_event_id = uuid.uuid4()
+        connection.execute(
+            tables["dose_events"].insert().values(
+                id=dose_event_id,
+                household_id=household_id,
+                profile_id=profile_id,
+                regimen_id=regimen_id,
+                occurrence_id=legacy_occurrence_id,
+                action="taken",
+                occurred_at=scheduled_at,
+                recorded_at=scheduled_at,
+                device_id=uuid.uuid4(),
+                device_sequence=1,
+            )
+        )
+        connection.execute(
+            tables["inventory_transactions"].insert().values(
+                id=uuid.uuid4(),
+                household_id=household_id,
+                stock_lot_id=stock_lot_id,
+                dose_event_id=dose_event_id,
+                transaction_type="consume",
+                quantity_delta=Decimal("-1"),
+                canonical_unit="tablet",
+                occurred_at=scheduled_at,
+                created_at=scheduled_at,
+            )
+        )
+
+    command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+    states = sa.table(
+        "occurrence_states",
+        sa.column("occurrence_id", sa.Uuid()),
+        sa.column("inventory_status", sa.String()),
+    )
+    with engine.begin() as connection:
+        # The clean upgrade leaves nothing outstanding, so the refusal below
+        # can only come from the state this line creates.
+        assert not list(
+            connection.scalars(
+                sa.select(states.c.occurrence_id).where(
+                    states.c.inventory_status.in_(_UNRESOLVED_INVENTORY_STATUSES)
+                )
+            )
+        )
+        connection.execute(states.update().values(inventory_status=status))
+    return legacy_occurrence_id
+
+
+def test_downgrade_refuses_while_a_dose_inventory_state_is_unresolved(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """The attention queue is the only record that a stock count is wrong.
+
+    downgrade() drops occurrence_states and dose_events.inventory_status, and
+    V1 has no equivalent anywhere, so rolling back would not fix the
+    discrepancy -- it would delete the sole indication that one exists and
+    leave the household dispensing against a number nobody knows is wrong.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        _seed_upgraded_household_with_attention(
+            url, tables, engine, status="conversion_error"
+        )
+        with pytest.raises(RuntimeError, match="unresolved inventory state"):
+            command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+    finally:
+        engine.dispose()
+
+
+def test_downgrade_still_succeeds_once_inventory_attention_is_cleared(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """Positive control for the refusal above.
+
+    Once a manager has corrected the stock and marked each item reconciled,
+    the same database downgrades and restores its V1 occurrence identity, so
+    the preflight blocks an unreviewed rollback rather than rollback itself.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        legacy_occurrence_id = _seed_upgraded_household_with_attention(
+            url, tables, engine, status="conversion_error"
+        )
+        assert _clear_inventory_attention(engine)
+
+        command.downgrade(migrate.alembic_config(url), _PRE_V2_REVISION)
+        with engine.begin() as connection:
+            restored = connection.execute(
+                sa.select(tables["dose_events"].c.occurrence_id)
+            ).scalar_one()
+            assert restored == legacy_occurrence_id
     finally:
         engine.dispose()

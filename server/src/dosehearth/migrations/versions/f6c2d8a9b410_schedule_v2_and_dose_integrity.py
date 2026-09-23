@@ -54,6 +54,26 @@ _MAX_LEGACY_INTERVAL_CANDIDATES = 2_000_000
 # exactly as an unmatchable ID already was.
 _MAX_LEGACY_TRAVEL_ZONE_CANDIDATES = 1_000_000
 
+# A V1 client could resolve a scheduled dose long before its slot arrived. The
+# pre-upgrade schedule endpoint served any window up to MAX_WINDOW = 62 days
+# wide, and the V1 dose endpoint accepted whatever occurrence_id that window
+# returned without checking that the slot had been reached. So the sweeps below
+# have to look *past* the newest event to find the slot it resolved.
+#
+# Stopping two days out quarantined every dose taken more than two days early:
+# after upgrade the occurrence came back as unresolved under a canonical ID
+# while its V1 inventory consumption had already been applied, so the dose
+# could be logged -- and the stock decremented -- a second time. That is the
+# double consumption this migration exists to prevent.
+#
+# 62 days is V1's own maximum window, so it reaches every slot a supported
+# client could have displayed. An ID beyond it keeps the existing quarantine
+# path, which flags it for a human rather than losing it. The wider horizon
+# also enumerates more interval candidates; _MAX_LEGACY_INTERVAL_CANDIDATES
+# still bounds that, and a regimen pushed over the cap quarantines rather than
+# running unbounded.
+_LEGACY_EARLY_RESOLUTION_WINDOW = timedelta(days=62)
+
 
 @dataclass(frozen=True, slots=True)
 class _LegacyRegimen:
@@ -550,7 +570,7 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             migration_now,
             _aware_datetime(row["occurred_at"]),
             _aware_datetime(row["recorded_at"]),
-        ) + timedelta(days=2)
+        ) + _LEGACY_EARLY_RESOLUTION_WINDOW
         horizon_by_regimen[regimen_id] = max(
             horizon_by_regimen.get(regimen_id, regimen.start_at),
             horizon,
@@ -1302,6 +1322,73 @@ def _reject_revised_prn_history() -> None:
         )
 
 
+_UNRESOLVED_INVENTORY_STATUSES = (
+    "needs_stock_reconciliation",
+    "conversion_error",
+    "compensation_error",
+)
+
+
+def _reject_unresolved_inventory_attention() -> None:
+    """Refuse to roll back while a dose's stock count is known to be wrong.
+
+    ``needs_stock_reconciliation``, ``conversion_error``, and
+    ``compensation_error`` are not bookkeeping detail: each one records that
+    this build could not make the ledger agree with the dose that was logged,
+    so the physical count and the stored count differ by an amount only a
+    human can settle. The ``occurrence_states`` row is the whole of that
+    warning -- it is what ``GET /api/v1/doses/attention`` lists and what the
+    manager's dashboard queue is built from.
+
+    The downgrade below drops that table and every event's
+    ``inventory_status`` column. V1 has neither, and no V1 surface reports a
+    suspect count, so rolling back would not fix the stock discrepancy; it
+    would only delete the one place the discrepancy was still visible, and the
+    installation would go on dispensing against a number nobody knows is
+    wrong. Refusing here, while POST
+    /api/v1/doses/attention/{occurrence_id}/mark-reconciled can still clear
+    each item, keeps the decision with the operator instead of making it
+    silently on their behalf.
+    """
+
+    connection = op.get_bind()
+    states = sa.table(
+        "occurrence_states",
+        sa.column("household_id", sa.Uuid()),
+        sa.column("occurrence_id", sa.Uuid()),
+        sa.column("inventory_status", sa.String()),
+    )
+    outstanding = list(
+        connection.execute(
+            sa.select(
+                states.c.household_id,
+                states.c.occurrence_id,
+                states.c.inventory_status,
+            )
+            .where(states.c.inventory_status.in_(_UNRESOLVED_INVENTORY_STATUSES))
+            .order_by(states.c.household_id, states.c.occurrence_id)
+        ).mappings()
+    )
+    if not outstanding:
+        return
+    # A household that has gone unattended can accumulate a lot of these, and
+    # an error naming every one of them is unreadable in a container log.
+    shown = outstanding[:10]
+    detail = ", ".join(
+        f"{row['occurrence_id']} ({row['inventory_status']})" for row in shown
+    )
+    if len(outstanding) > len(shown):
+        detail += f", and {len(outstanding) - len(shown)} more"
+    raise RuntimeError(
+        f"cannot downgrade: {len(outstanding)} dose occurrence(s) still have an "
+        f"unresolved inventory state -- {detail}. Dropping occurrence_states "
+        "would erase the only record that these stock counts are suspect. "
+        "Correct the stock and clear each one with POST "
+        "/api/v1/doses/attention/{occurrence_id}/mark-reconciled while still "
+        "running this build, then downgrade"
+    )
+
+
 def _reject_unresolvable_household_timezones() -> None:
     """Refuse to roll back past the only route that can repair a bad timezone.
 
@@ -1341,6 +1428,7 @@ def _reject_unresolvable_household_timezones() -> None:
 
 def downgrade() -> None:
     _reject_unresolvable_household_timezones()
+    _reject_unresolved_inventory_attention()
     _reject_revised_prn_history()
     _reject_v2_only_dose_actions()
     # Reverse the schedule_rule rewrite and dose-event occurrence remapping
