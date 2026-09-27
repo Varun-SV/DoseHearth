@@ -179,6 +179,9 @@ def forecast_runout(
     scheduled_consumption: Sequence[tuple[datetime, Decimal]] = (),
     schedule_continues_beyond_events: bool = True,
     post_horizon_daily_use: Decimal | None = None,
+    post_horizon_daily_use_contributions: (
+        Sequence[tuple[datetime, Decimal]] | None
+    ) = None,
     scheduled_horizon_end: datetime | None = None,
 ) -> RunoutForecast:
     """Project when usable stock runs out.
@@ -199,8 +202,11 @@ def forecast_runout(
     pass False so the forecast stops instead of inventing a later runout
     for stock nothing will ever consume. Explicit finite events may extend
     beyond ``scheduled_horizon_end``; when an unbounded schedule also exists,
-    its post-horizon flat rate is applied between those events instead of
-    replacing or double-counting them.
+    its post-horizon rate is applied between those events instead of replacing
+    or double-counting them. Callers with independently starting unbounded
+    schedules can pass ``post_horizon_daily_use_contributions`` as
+    ``(starts_at, daily_rate)`` pairs so each rate begins only when its regimen
+    becomes active.
     """
 
     if as_of.tzinfo is None or as_of.utcoffset() is None:
@@ -209,13 +215,43 @@ def forecast_runout(
         raise ValueError("projected_daily_use cannot be negative")
     if expiry_warning_days < 0:
         raise ValueError("expiry_warning_days cannot be negative")
-    tail_rate = projected_daily_use if post_horizon_daily_use is None else post_horizon_daily_use
-    if tail_rate < 0:
-        raise ValueError("post_horizon_daily_use cannot be negative")
+    if (
+        post_horizon_daily_use_contributions is not None
+        and post_horizon_daily_use is not None
+    ):
+        raise ValueError(
+            "post_horizon_daily_use and its contributions are mutually exclusive"
+        )
+    if post_horizon_daily_use_contributions is None:
+        tail_rate = (
+            projected_daily_use
+            if post_horizon_daily_use is None
+            else post_horizon_daily_use
+        )
+        if tail_rate < 0:
+            raise ValueError("post_horizon_daily_use cannot be negative")
+    else:
+        tail_rate = Decimal(0)
     if scheduled_horizon_end is not None and (
         scheduled_horizon_end.tzinfo is None or scheduled_horizon_end < as_of
     ):
         raise ValueError("scheduled_horizon_end must be aware and at or after as_of")
+    if post_horizon_daily_use_contributions is not None:
+        if scheduled_horizon_end is None:
+            raise ValueError(
+                "post_horizon_daily_use_contributions require scheduled_horizon_end"
+            )
+        for starts_at, rate in post_horizon_daily_use_contributions:
+            if starts_at.tzinfo is None or starts_at.utcoffset() is None:
+                raise ValueError("post-horizon contribution starts must be aware")
+            if starts_at < scheduled_horizon_end:
+                raise ValueError(
+                    "post-horizon contribution starts cannot precede the horizon"
+                )
+            if rate < 0:
+                raise ValueError(
+                    "post-horizon contribution rates cannot be negative"
+                )
 
     current_date = as_of.date()
     expired = tuple(lot.lot_id for lot in lots if not lot.is_usable_on(current_date))
@@ -283,39 +319,67 @@ def forecast_runout(
                 exhausted_at = occurred_at
                 break
 
-        tail_cursor = scheduled_horizon_end or (
-            horizon_events[-1][0] if horizon_events else as_of
+        tail_cursor = (
+            scheduled_horizon_end
+            or (horizon_events[-1][0] if horizon_events else as_of)
+        ).astimezone(UTC)
+        active_tail_rate = (
+            tail_rate
+            if post_horizon_daily_use_contributions is None
+            and schedule_continues_beyond_events
+            else Decimal(0)
         )
+        activation_rates: dict[datetime, Decimal] = {}
+        if post_horizon_daily_use_contributions is not None:
+            for starts_at, rate in post_horizon_daily_use_contributions:
+                if rate <= 0:
+                    continue
+                instant = starts_at.astimezone(UTC)
+                activation_rates[instant] = (
+                    activation_rates.get(instant, Decimal(0)) + rate
+                )
+
+        finite_quantities: dict[datetime, list[Decimal]] = {}
+        for occurred_at, quantity in finite_future_events:
+            instant = occurred_at.astimezone(UTC)
+            finite_quantities.setdefault(instant, []).append(quantity)
+
+        future_boundaries = sorted(activation_rates.keys() | finite_quantities.keys())
         if exhausted_at is None:
-            for occurred_at, quantity in finite_future_events:
-                if schedule_continues_beyond_events and tail_rate > 0:
+            for boundary in future_boundaries:
+                if active_tail_rate > 0 and tail_cursor < boundary:
                     exhausted_at = _consume_flat_rate_until(
                         ordered_lots,
                         remaining,
-                        tail_rate,
+                        active_tail_rate,
                         tail_cursor,
-                        occurred_at,
+                        boundary,
                         zone=as_of.tzinfo,
                     )
                     if exhausted_at is not None:
                         break
-                if not _consume_scheduled_quantity(
-                    ordered_lots,
-                    remaining,
-                    quantity,
-                    occurred_at,
-                    zone=as_of.tzinfo,
-                ):
-                    exhausted_at = occurred_at
+
+                active_tail_rate += activation_rates.get(boundary, Decimal(0))
+                for quantity in finite_quantities.get(boundary, ()):
+                    if not _consume_scheduled_quantity(
+                        ordered_lots,
+                        remaining,
+                        quantity,
+                        boundary,
+                        zone=as_of.tzinfo,
+                    ):
+                        exhausted_at = boundary
+                        break
+                if exhausted_at is not None:
                     break
-                tail_cursor = occurred_at
+                tail_cursor = boundary
 
         if exhausted_at is not None:
             days_remaining = _timedelta_days(
                 exhausted_at.astimezone(UTC) - as_of.astimezone(UTC)
             )
             runout_at = exhausted_at.astimezone(UTC)
-        elif tail_rate == 0 or not schedule_continues_beyond_events:
+        elif active_tail_rate == 0 or not schedule_continues_beyond_events:
             # Every known event was covered without exhausting stock, and
             # either nothing further is scheduled or the schedule itself
             # ended within the events' own horizon -- no known future
@@ -325,17 +389,29 @@ def forecast_runout(
         else:
             # The known events were cut off by their own projection horizon,
             # not because the schedule ended; extend the forecast at the
-            # flat rate from where they leave off.
+            # active flat rate from where they leave off.
             tail_start = tail_cursor
             tail_lots = [
-                replace(lot, quantity=conversions.convert(remaining[lot.lot_id], unit, lot.unit))
+                replace(
+                    lot,
+                    quantity=conversions.convert(
+                        remaining[lot.lot_id], unit, lot.unit
+                    ),
+                )
                 for lot in ordered_lots
                 if remaining[lot.lot_id] > 0
             ]
             tail_elapsed = _flat_rate_elapsed_days(
-                tail_lots, tail_rate, unit, conversions, tail_start, zone=as_of.tzinfo
+                tail_lots,
+                active_tail_rate,
+                unit,
+                conversions,
+                tail_start,
+                zone=as_of.tzinfo,
             )
-            offset = _timedelta_days(tail_start.astimezone(UTC) - as_of.astimezone(UTC))
+            offset = _timedelta_days(
+                tail_start.astimezone(UTC) - as_of.astimezone(UTC)
+            )
             days_remaining = offset + tail_elapsed
             runout_at = as_of.astimezone(UTC) + timedelta(days=float(days_remaining))
 

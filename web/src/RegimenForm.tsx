@@ -36,6 +36,7 @@ type Phase = {
 };
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const ALL_DOSE_ACTIONS: DoseAction[] = ["taken", "skipped", "refused", "held", "vomited", "missed", "other"];
 
 function browserTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -203,6 +204,7 @@ export function AddRegimenDialog({
 
 
   const [consumingActions, setConsumingActions] = useState<DoseAction[]>(["taken"]);
+  const [allowedActions, setAllowedActions] = useState<DoseAction[]>(ALL_DOSE_ACTIONS);
   const [acknowledgeConcurrent, setAcknowledgeConcurrent] = useState(false);
   const [preview, setPreview] = useState<OccurrencePreview[]>([]);
   const [previewVariantLabels, setPreviewVariantLabels] = useState<Record<string, string>>({});
@@ -507,6 +509,9 @@ export function AddRegimenDialog({
           escalation_after_minutes: Number.parseInt(escalationAfterMinutes, 10),
           channels: reminderChannels,
         },
+        allowed_actions: allowedActions.length === ALL_DOSE_ACTIONS.length
+          ? null
+          : allowedActions,
         start_at: startIso(),
         end_at: endIso(),
         acknowledge_concurrent: acknowledgeConcurrent,
@@ -628,9 +633,17 @@ export function AddRegimenDialog({
           <div className="field-row two-column"><label>Effective from<input type="datetime-local" value={startAt} onChange={(event) => setStartAt(event.target.value)} required /></label><label>Effective until (optional)<input type="datetime-local" value={endAt} onChange={(event) => setEndAt(event.target.value)} /></label></div>
           {kind !== "elapsed_interval" && <div className="field-row two-column"><label>Home timezone<input value={timezone} onChange={(event) => setTimezone(event.target.value)} required /></label><label>Timezone policy<select value={timezoneBehavior} onChange={(event) => setTimezoneBehavior(event.target.value as "home" | "travel_local")}><option value="home">Keep home clock</option><option value="travel_local">Follow verified travel context</option></select></label></div>}
           <fieldset className="dialog-fieldset">
+            <legend>Outcomes allowed by this prescription</legend>
+            <p>Taken is always allowed. Leave every outcome selected when the prescription does not restrict how a dose may be recorded.</p>
+            {ALL_DOSE_ACTIONS.map((action) =>
+              <label key={action}><input type="checkbox" checked={allowedActions.includes(action)} disabled={action === "taken"}
+                onChange={(event) => setAllowedActions((current) => event.target.checked ? [...current, action] : current.filter((item) => item !== action))} />{action}</label>,
+            )}
+          </fieldset>
+          <fieldset className="dialog-fieldset">
             <legend>Outcomes that consume the recorded inventory amount</legend>
             <p>Enter the stock handling specified for this prescription. Corrections reverse stock only when the new outcome no longer consumes it.</p>
-            {(["taken", "skipped", "refused", "held", "vomited", "other"] as DoseAction[]).map((action) =>
+            {ALL_DOSE_ACTIONS.map((action) =>
               <label key={action}><input type="checkbox" checked={consumingActions.includes(action)} disabled={action === "taken"}
                 onChange={(event) => setConsumingActions((current) => event.target.checked ? [...current, action] : current.filter((item) => item !== action))} />{action}</label>,
             )}

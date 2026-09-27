@@ -87,17 +87,38 @@ def _web_root() -> str | None:
 
 
 def _notification_tick() -> None:
+    # Reminder advancement takes FOR UPDATE locks on every regimen in the
+    # household — the same rows record_dose needs — and on SQLite it holds the
+    # single write lane. Delivery then makes outbound HTTP and SMTP calls that
+    # block for their full timeout, so running both in one transaction let an
+    # unreachable relay or mail host stall dose recording for minutes at a
+    # time. Committing the advancement here releases those locks before the
+    # first byte goes out; delivery manages its own short transactions.
     with session_scope() as session:
         household_ids = list(session.scalars(select(TenantDirectory.household_id)))
     for household_id in household_ids:
         with session_scope(household_id) as session:
             advance_reminders(session, household_id)
-            process_notification_deliveries(session, household_id=household_id)
+        # Each delivery phase owns a short tenant-scoped transaction; never
+        # keep reminder advancement locks open across provider/network I/O.
+        process_notification_deliveries(
+            session_factory=lambda household_id=household_id: session_scope(household_id)
+        )
+        with session_scope(household_id) as session:
             process_due_backups(session, get_engine(), household_id=household_id)
 
 
-async def _notification_worker() -> None:
-    interval = max(10, int(os.getenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "30")))
+def _notification_worker_interval_seconds() -> int:
+    configured = os.getenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "30")
+    try:
+        return max(10, int(configured))
+    except ValueError as error:
+        raise RuntimeError(
+            "DOSEHEARTH_REMINDER_WORKER_SECONDS must be an integer number of seconds"
+        ) from error
+
+
+async def _notification_worker(interval: int) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
@@ -184,7 +205,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     verify_runtime_tenant_isolation(get_engine(), get_migration_engine())
     worker: asyncio.Task[None] | None = None
     if os.getenv("DOSEHEARTH_REMINDER_WORKER", "true").lower() != "false":
-        worker = asyncio.create_task(_notification_worker())
+        worker = asyncio.create_task(
+            _notification_worker(_notification_worker_interval_seconds())
+        )
     try:
         yield
     finally:

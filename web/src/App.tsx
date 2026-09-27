@@ -6,6 +6,7 @@ import {
   storedToken,
   type Forecast,
   type CaregiverAlert,
+  type DoseAction,
   type DoseInventoryAttention,
   type Medication,
   type ProfileScope,
@@ -275,17 +276,25 @@ export function App() {
 
   async function logDose(
     dose: ScheduledDose,
-    action: "taken" | "skipped" | "refused" | "held" | "vomited" | "other",
+    action: DoseAction,
   ) {
     try {
       const result = await api.logDose(dose, action);
-      setNotice(
-        action === "taken" && !result.inventory_applied
-          ? `Dose recorded. Inventory needs attention (${result.inventory_status.replaceAll("_", " ")}).`
-          : null,
-      );
+      setNotice(["needs_stock_reconciliation", "conversion_error", "compensation_error"]
+        .includes(result.inventory_status)
+        ? `Dose recorded. Inventory needs attention (${result.inventory_status.replaceAll("_", " ")}).`
+        : null);
       await load(role);
     } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 409) {
+        // The row is no longer authoritative after a revision conflict. Reload
+        // before leaving it actionable so the next choice uses fresh state.
+        try {
+          await load(role);
+        } catch {
+          // Keep the original conflict notice if the refresh itself fails.
+        }
+      }
       setNotice(caught instanceof ApiError ? caught.message : "Could not record the dose.");
     }
   }
@@ -792,9 +801,15 @@ export function App() {
                     <div className="attention-symbol">▣</div>
                     <div>
                       <strong>Inventory reconciliation needed</strong>
-                      <p>{item.inventory_status.replaceAll("_", " ")}</p>
+                      <p>{item.profile_name} · {item.medication_wording}</p>
                       <small>
-                        Review or correct the stock ledger, then close revision {item.revision}
+                        {item.prescribed_quantity && item.prescribed_unit
+                          ? `Prescribed dose: ${item.prescribed_quantity} ${item.prescribed_unit}. `
+                          : ""}
+                        {item.inventory_quantity && item.inventory_unit
+                          ? `Stock per dose: ${item.inventory_quantity} ${item.inventory_unit}. `
+                          : "Review the recorded dose and stock ledger. "}
+                        Status: {item.inventory_status.replaceAll("_", " ")}. Close revision {item.revision}
                         with a reconciliation note.
                       </small>
                     </div>

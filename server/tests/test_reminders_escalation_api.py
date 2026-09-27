@@ -401,8 +401,8 @@ def test_removing_a_recipient_cancels_their_pending_smtp_delivery(
         "dosehearth.notification_delivery._deliver_smtp",
         lambda settings, recipient, alert: sent.append(recipient),
     )
+    result = process_notification_deliveries(session_factory=db.session_scope)
     with db.session_scope() as session:
-        result = process_notification_deliveries(session)
         statuses = {
             item.recipient_key: item.status
             for item in session.scalars(select(NotificationDelivery))
@@ -498,8 +498,8 @@ def test_push_and_webhook_leave_the_server_with_opaque_payloads_only(
         return httpx.Response(204)
 
     transport = httpx.MockTransport(handler)
-    with httpx.Client(transport=transport) as outbound, db.session_scope() as session:
-        result = process_notification_deliveries(session, http_client=outbound)
+    with httpx.Client(transport=transport) as outbound:
+        result = process_notification_deliveries(http_client=outbound)
     assert result.delivered == 2
     assert len(sent) == 2
     for request in sent:
@@ -576,11 +576,11 @@ def test_webhook_delivery_rejects_a_dns_rebound_destination(
         reached = True
         return httpx.Response(204)
 
-    with (
-        httpx.Client(transport=httpx.MockTransport(handler)) as outbound,
-        db.session_scope() as session,
-    ):
-        result = process_notification_deliveries(session, http_client=outbound)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as outbound:
+        result = process_notification_deliveries(
+            session_factory=db.session_scope,
+            http_client=outbound,
+        )
 
     assert reached is False
     assert result.delivered == 0
@@ -692,8 +692,7 @@ def test_multi_household_smtp_delivery_rejects_a_dns_rebound_destination(
         lambda *args, **kwargs: [(None, None, None, "", ("127.0.0.1", 587))],
     )
 
-    with db.session_scope() as session:
-        result = process_notification_deliveries(session)
+    result = process_notification_deliveries(session_factory=db.session_scope)
 
     assert result.delivered == 0
     assert result.failed == 1
@@ -1175,10 +1174,10 @@ def test_push_wake_is_retired_when_its_registering_session_ends(
     unregistered: list[str] = []
     monkeypatch.setattr(
         "dosehearth.notification_delivery.unregister_push_subscription",
-        lambda _settings, *, opaque_handle: unregistered.append(opaque_handle),
+        lambda _settings, *, opaque_handle, http_client=None: unregistered.append(opaque_handle),
     )
+    result = process_notification_deliveries(session_factory=db.session_scope)
     with db.session_scope() as session:
-        result = process_notification_deliveries(session)
         subscription = session.scalar(
             select(PushSubscription).where(PushSubscription.opaque_handle == handle)
         )

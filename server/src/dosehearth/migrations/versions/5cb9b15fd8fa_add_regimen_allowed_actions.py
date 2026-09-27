@@ -24,10 +24,38 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Nullable and additive: every existing row already reads as "no
-    # restriction" (None), the same behavior downgrading to an older server
-    # falls back to. Dropping it only loses a caregiver-entered restriction,
-    # never misrepresents data, so no preflight quarantine is needed here
-    # (unlike the V1/V2 schedule-shape downgrades in f6c2d8a9b410).
+    # Losing a restriction is not a neutral loss. A non-null allowed_actions
+    # is a deliberate narrowing of what may be recorded against a medication
+    # -- the older server has no column to read it from, so dropping it
+    # silently widens every restricted regimen back to the full set of
+    # outcomes. "Never misrepresents data" was the wrong test: the risk here
+    # is not a wrong value, it is a permission the operator believes is still
+    # in force after the rollback.
+    #
+    # Rows that never carried a policy downgrade cleanly, because for them the
+    # old server's behaviour and the new one's already agree.
+    connection = op.get_bind()
+    regimens = sa.table(
+        "regimens",
+        sa.column("id", sa.Uuid()),
+        sa.column("allowed_actions", sa.JSON()),
+    )
+    restricted = [
+        str(row["id"])
+        for row in connection.execute(
+            sa.select(regimens).where(regimens.c.allowed_actions.is_not(None))
+        ).mappings()
+    ]
+    if restricted:
+        listed = ", ".join(sorted(restricted)[:10])
+        suffix = "" if len(restricted) <= 10 else f" (and {len(restricted) - 10} more)"
+        raise RuntimeError(
+            f"cannot downgrade: {len(restricted)} regimen(s) restrict which dose "
+            f"outcomes may be recorded, and the older schema has no column to "
+            f"enforce that -- rolling back would silently re-permit every outcome "
+            f"on them. Clear allowed_actions on these regimens while still running "
+            f"this build if the restriction is no longer wanted, then downgrade: "
+            f"{listed}{suffix}"
+        )
     with op.batch_alter_table("regimens") as batch_op:
         batch_op.drop_column("allowed_actions")

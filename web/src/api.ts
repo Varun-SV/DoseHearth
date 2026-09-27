@@ -277,7 +277,7 @@ export type ReminderPolicy = {
 };
 
 
-export type DoseAction = "taken" | "skipped" | "refused" | "held" | "vomited" | "other";
+export type DoseAction = "taken" | "skipped" | "refused" | "held" | "vomited" | "missed" | "other";
 
 export type ScheduledDose = {
   allowed_actions?: DoseAction[] | null;
@@ -475,6 +475,7 @@ export type RegimenCreatePayload = {
   timezone_behavior: "home" | "travel_local" | "elapsed";
   instructions_as_written?: string | null;
   reminder_policy?: ReminderPolicy;
+  allowed_actions?: DoseAction[] | null;
   start_at: string;
   end_at?: string | null;
   supersedes_regimen_id?: string | null;
@@ -510,6 +511,12 @@ export type DoseInventoryAttention = {
   regimen_id: string;
   profile_id: string;
   current_event_id: string;
+  profile_name: string;
+  medication_wording: string;
+  prescribed_quantity: string | null;
+  prescribed_unit: string | null;
+  inventory_quantity: string | null;
+  inventory_unit: string | null;
   action: string;
   revision: number;
   inventory_status: string;
@@ -1122,7 +1129,7 @@ export const api = {
 
   logDose: (
     dose: ScheduledDose,
-    action: "taken" | "skipped" | "refused" | "held" | "vomited" | "other",
+    action: DoseAction,
   ) =>
     request<DoseEventResult>("/api/v1/doses", {
       method: "POST",

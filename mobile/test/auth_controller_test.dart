@@ -20,6 +20,7 @@ class _FailingScopePruner implements ProfileCachePruner {
   Future<void> retainProfiles(
     Set<String> profileIds, {
     required bool householdWide,
+    bool preserveAuthorizedCommands = false,
   }) async {
     throw StateError('secure cache pruning failed');
   }

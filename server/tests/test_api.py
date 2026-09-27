@@ -5,7 +5,23 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
+
+from dosehearth.api import _notification_worker_interval_seconds
+
+
+def test_reminder_worker_interval_rejects_invalid_configuration(monkeypatch) -> None:
+    monkeypatch.setenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "soon")
+
+    with pytest.raises(RuntimeError, match="must be an integer"):
+        _notification_worker_interval_seconds()
+
+
+def test_reminder_worker_interval_keeps_a_safe_minimum(monkeypatch) -> None:
+    monkeypatch.setenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "2")
+
+    assert _notification_worker_interval_seconds() == 10
 
 
 def test_health_and_capability_boundary(client: TestClient) -> None:

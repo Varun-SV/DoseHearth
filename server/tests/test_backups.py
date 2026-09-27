@@ -112,6 +112,10 @@ def test_verified_backup_restores_database_documents_and_master_key_atomically(
     with sqlite3.connect(target_database) as old:
         old.execute("CREATE TABLE previous_installation (value TEXT)")
         old.execute("INSERT INTO previous_installation VALUES ('recover me')")
+    # sqlite3's connection context manager commits/rolls back but does not
+    # close the handle. The restore intentionally renames this file, which
+    # Windows correctly refuses while that still-live connection owns it.
+    old.close()
     old_sidecars = {
         suffix: Path(f"{target_database}{suffix}")
         for suffix in ("-wal", "-shm", "-journal")

@@ -274,9 +274,51 @@ def test_forecast_ignores_an_occurrence_already_resolved_ahead_of_its_slot(
         after.json()["projected_runout_at"]
         > baseline.json()["projected_runout_at"]
     ), (baseline.text, after.text)
-    assert Decimal(after.json()["projected_daily_use"]) < Decimal(
-        baseline.json()["projected_daily_use"]
+
+
+def test_forecast_bounds_expansion_for_a_distant_minute_schedule(
+    client: TestClient,
+    household: dict,
+) -> None:
+    now = datetime.now(UTC)
+    variant_id = str(uuid4())
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [{
+                    "variant_id": variant_id,
+                    "label": "Minute dose",
+                    "prescribed_quantity": "1",
+                    "prescribed_unit": "tablet",
+                    "inventory_quantity": "1",
+                    "inventory_unit": "tablet",
+                }],
+                "rules": [{
+                    "kind": "elapsed_interval",
+                    "dose_variant_id": variant_id,
+                    "anchor_utc": (now - timedelta(minutes=1)).isoformat(),
+                    "every_minutes": "1",
+                }],
+            },
+            "home_timezone": "UTC",
+            "timezone_behavior": "elapsed",
+            "start_at": (now - timedelta(days=1)).isoformat(),
+            "end_at": (now + timedelta(days=3650)).isoformat(),
+        },
     )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 409, forecast.text
+    assert "too many occurrences to forecast safely" in forecast.json()["detail"]
 
 
 @pytest.mark.parametrize("action", ["taken", "skipped"])
@@ -330,3 +372,64 @@ def test_forecast_does_not_consume_an_early_resolved_dose_again(
         assert forecast["projected_runout_at"] == schedule[1]["scheduled_at"]
     else:
         assert forecast["projected_runout_at"] is None
+
+
+def test_forecast_tail_waits_for_a_regimen_beyond_the_horizon(
+    client: TestClient,
+    household: dict,
+) -> None:
+    now = datetime.now(UTC)
+    start_at = now + timedelta(days=120)
+    medication_response = client.post(
+        "/api/v1/medications",
+        headers=household["headers"],
+        json={
+            "exact_wording": "Future forecast regression",
+            "canonical_unit": "tablet",
+        },
+    )
+    assert medication_response.status_code == 201, medication_response.text
+    medication = medication_response.json()
+
+    lot = client.post(
+        "/api/v1/inventory/lots",
+        headers=household["headers"],
+        json={
+            "medication_id": medication["id"],
+            "quantity": "2",
+            "canonical_unit": "tablet",
+        },
+    )
+    assert lot.status_code == 201, lot.text
+
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": medication["id"],
+            "schedule_rule": {
+                "kind": "interval",
+                "anchor_utc": start_at.isoformat(),
+                "every_hours": "24",
+            },
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "UTC",
+            "timezone_behavior": "elapsed",
+            "start_at": start_at.isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    forecast_response = client.get(
+        f"/api/v1/inventory/forecast/{medication['id']}",
+        headers=household["headers"],
+    )
+    assert forecast_response.status_code == 200, forecast_response.text
+    forecast = forecast_response.json()
+    runout_at = datetime.fromisoformat(forecast["projected_runout_at"])
+
+    assert runout_at >= start_at
+    assert abs((runout_at - (start_at + timedelta(days=2))).total_seconds()) < 1
+    assert forecast["forecastability"] == "deterministic_schedule"

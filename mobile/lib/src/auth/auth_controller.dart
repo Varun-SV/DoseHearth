@@ -296,6 +296,16 @@ class AuthController extends ChangeNotifier {
     final AuthSession next = current.withPrincipal(principal);
     final bool capabilityChanged = current.profileScope.capabilityFingerprint !=
         next.profileScope.capabilityFingerprint;
+    final bool scopeKeepsAllExistingProfiles =
+        next.profileScope.householdWide ||
+        (!current.profileScope.householdWide &&
+            next.profileScope.profileIdSet.containsAll(
+              current.profileScope.profileIdSet,
+            ));
+    final bool preserveAuthorizedCommands =
+        current.role == next.role &&
+        current.passwordResetRequired == next.passwordResetRequired &&
+        scopeKeepsAllExistingProfiles;
     final bool authorizationChanged =
         current.role != next.role ||
         current.passwordResetRequired != next.passwordResetRequired ||
@@ -350,7 +360,10 @@ class AuthController extends ChangeNotifier {
         // refreshed grant no longer authorizes.
         await _cachePruner.clearAll();
       } else {
-        await _pruneForScope(next.profileScope);
+        await _pruneForScope(
+          next.profileScope,
+          preserveAuthorizedCommands: preserveAuthorizedCommands,
+        );
       }
     } on Object {
       await _failClosedAfterStorageFailure(
@@ -387,10 +400,14 @@ class AuthController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _pruneForScope(ProfileScope scope) {
+  Future<void> _pruneForScope(
+    ProfileScope scope, {
+    bool preserveAuthorizedCommands = false,
+  }) {
     return _cachePruner.retainProfiles(
       scope.profileIdSet,
       householdWide: scope.householdWide,
+      preserveAuthorizedCommands: preserveAuthorizedCommands,
     );
   }
 

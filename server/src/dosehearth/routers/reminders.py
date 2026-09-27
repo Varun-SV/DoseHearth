@@ -168,6 +168,33 @@ def acknowledge_alert(
     principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> CaregiverAlertResponse:
+    # Read the alert first to discover the paired reminder, then acquire the
+    # reminder lock before the alert lock. Dose resolution takes the same
+    # ReminderState -> CaregiverAlert order; matching it prevents a PostgreSQL
+    # deadlock when acknowledgement races with a dose.
+    alert = session.scalar(
+        select(CaregiverAlert).where(
+            CaregiverAlert.id == alert_id,
+            CaregiverAlert.household_id == principal.household_id,
+        )
+    )
+    if alert is None:
+        raise HTTPException(status_code=404, detail="caregiver alert not found")
+    require_profile_capability(
+        session,
+        principal,
+        alert.profile_id,
+        action="acknowledge_attention",
+        category="doses",
+    )
+    reminder = session.scalar(
+        select(ReminderState)
+        .where(
+            ReminderState.household_id == principal.household_id,
+            ReminderState.occurrence_id == alert.occurrence_id,
+        )
+        .with_for_update()
+    )
     alert = session.scalar(
         select(CaregiverAlert)
         .where(
@@ -175,6 +202,7 @@ def acknowledge_alert(
             CaregiverAlert.household_id == principal.household_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if alert is None:
         raise HTTPException(status_code=404, detail="caregiver alert not found")
@@ -193,12 +221,6 @@ def acknowledge_alert(
         alert.acknowledged_by = principal.account_id
         alert.acknowledged_at = moment
         alert.updated_at = moment
-        reminder = session.scalar(
-            select(ReminderState).where(
-                ReminderState.household_id == principal.household_id,
-                ReminderState.occurrence_id == alert.occurrence_id,
-            )
-        )
         if reminder is not None and reminder.status != "resolved":
             reminder.status = "acknowledged"
             reminder.revision += 1

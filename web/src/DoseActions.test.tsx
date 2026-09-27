@@ -12,4 +12,12 @@ describe("prescription outcome choices", () => {
     expect(html).not.toContain('value="skipped"');
     expect(html).not.toContain('value="taken"');
   });
+
+  it("offers missed when the prescription permits it", () => {
+    const dose = { status: "taken", recorded_action: "taken", medication_wording: "Example",
+      allowed_actions: ["taken", "missed"] } as ScheduledDose;
+    const html = renderToStaticMarkup(<DoseActions dose={dose} onResolve={() => undefined} />);
+    expect(html).toContain('value="missed"');
+    expect(html).not.toContain('value="skipped"');
+  });
 });
