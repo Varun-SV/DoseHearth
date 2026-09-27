@@ -65,10 +65,14 @@ def main() -> int:
         data_dir = Path(temporary) / "data"
         doctor = subprocess.run(
             [str(executable), "doctor", "--data-dir", str(data_dir)],
-            check=True,
             capture_output=True,
             text=True,
         )
+        if doctor.returncode != 0:
+            raise RuntimeError(
+                "packaged doctor exited with status "
+                f"{doctor.returncode}\nstdout:\n{doctor.stdout}\nstderr:\n{doctor.stderr}"
+            )
         diagnosis = json.loads(doctor.stdout)
         if diagnosis.get("status") != "ok":
             raise RuntimeError(f"packaged doctor failed: {diagnosis}")

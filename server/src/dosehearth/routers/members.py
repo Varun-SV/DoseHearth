@@ -7,6 +7,7 @@ password an unrecoverable lockout.
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -17,7 +18,13 @@ from sqlalchemy.orm import Session
 from dosehearth import throttle
 from dosehearth.auth import AnyPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import Account, AuthSession, Household, Membership
+from dosehearth.models import (
+    Account,
+    AuthSession,
+    Household,
+    Membership,
+    SessionTokenDirectory,
+)
 from dosehearth.routers.auth import resolve_client_ip
 from dosehearth.schemas import (
     MemberCreate,
@@ -29,6 +36,12 @@ from dosehearth.security import hash_password, verify_password
 from dosehearth.services import record_audit
 
 router = APIRouter(prefix="/api/v1", tags=["household members"])
+
+
+def _throttle_scope(household_slug: str) -> str:
+    if os.getenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household") == "multi_household":
+        return household_slug
+    return "single-household"
 
 
 def _response(account: Account, membership: Membership) -> MemberResponse:
@@ -90,9 +103,7 @@ def _lock_household(session: Session, household_id: UUID) -> None:
     transaction commits.
     """
 
-    session.execute(
-        select(Household.id).where(Household.id == household_id).with_for_update()
-    )
+    session.execute(select(Household.id).where(Household.id == household_id).with_for_update())
 
 
 def _guard_last_manager(session: Session, household_id: UUID, membership: Membership) -> None:
@@ -116,9 +127,10 @@ def _guard_last_manager(session: Session, household_id: UUID, membership: Member
     # A time-limited manager grant is not a safety net: it lapses on its own,
     # which would leave the household with none if this permanent manager
     # steps down believing someone else can still sign in indefinitely.
-    if membership.expires_at is None and _count_active_managers(
-        session, household_id, permanent_only=True
-    ) <= 1:
+    if (
+        membership.expires_at is None
+        and _count_active_managers(session, household_id, permanent_only=True) <= 1
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -156,7 +168,12 @@ def create_member(
     """
 
     login_name = payload.login_name.strip()
-    existing = session.scalar(select(Account).where(Account.login_name == login_name))
+    existing = session.scalar(
+        select(Account).where(
+            Account.household_id == principal.household_id,
+            Account.login_name == login_name,
+        )
+    )
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="that login name is already taken"
@@ -165,6 +182,7 @@ def create_member(
         raise HTTPException(status_code=422, detail="expires_at must be in the future")
 
     account = Account(
+        household_id=principal.household_id,
         login_name=login_name,
         display_name=payload.display_name,
         password_hash=hash_password(payload.initial_password),
@@ -276,7 +294,11 @@ def reset_member_password(
     # A member who reached the sign-in throttle before asking for a reset
     # would otherwise still be blocked on their very first attempt with the
     # new password, until the old failures aged out on their own.
-    throttle.mark_recovered(session, account.login_name)
+    throttle.mark_recovered(
+        session,
+        account.login_name,
+        scope_key=_throttle_scope(principal.household_slug),
+    )
     record_audit(
         session,
         principal.household_id,
@@ -309,7 +331,13 @@ def change_own_password(
     # the current password, same threat as sign-in — a stolen token could
     # convert temporary session access into a lasting password takeover.
     client_ip = resolve_client_ip(request)
-    state = throttle.check(session, account.login_name, client_ip)
+    throttle_scope = _throttle_scope(principal.household_slug)
+    state = throttle.check(
+        session,
+        account.login_name,
+        client_ip,
+        scope_key=throttle_scope,
+    )
     if state.blocked:
         seconds = int(state.retry_after.total_seconds()) if state.retry_after else 60
         raise HTTPException(
@@ -319,7 +347,13 @@ def change_own_password(
         )
 
     if not verify_password(payload.current_password, account.password_hash):
-        throttle.record(session, account.login_name, client_ip, successful=False)
+        throttle.record(
+            session,
+            account.login_name,
+            client_ip,
+            successful=False,
+            scope_key=throttle_scope,
+        )
         throttle.prune(session)
         session.commit()
         raise HTTPException(
@@ -330,7 +364,13 @@ def change_own_password(
             status_code=422, detail="the new password must differ from the current one"
         )
 
-    throttle.record(session, account.login_name, client_ip, successful=True)
+    throttle.record(
+        session,
+        account.login_name,
+        client_ip,
+        successful=True,
+        scope_key=throttle_scope,
+    )
     account.password_hash = hash_password(payload.new_password)
     account.password_reset_required = False
     # Every other session predates the change; a stolen token must not outlive
@@ -360,5 +400,10 @@ def _revoke_all_sessions(session: Session, account_id: UUID, keep: UUID | None =
         if keep is not None and record.id == keep:
             continue
         record.revoked_at = moment
+        session.execute(
+            SessionTokenDirectory.__table__.delete().where(
+                SessionTokenDirectory.auth_session_id == record.id
+            )
+        )
         revoked += 1
     return revoked

@@ -7,8 +7,13 @@ intelligence remains a separate, human-reviewed pipeline.
 
 from __future__ import annotations
 
+import ipaddress
+import socket
+from urllib.parse import urlsplit, urlunsplit
+
 import httpx
 
+from dosehearth.tenancy import deployment_mode
 from dosehearth.url_validation import normalize_http_url
 
 MAX_MODELS = 2000
@@ -26,6 +31,74 @@ def normalize_base_url(value: str) -> str:
     )
 
 
+def _local_endpoint(value: str) -> tuple[str, str]:
+    """Require every resolved address to stay on the household-controlled network.
+
+    That guarantee only holds for a single-household installation, where the
+    household's own network and the server's network are the same thing. In
+    a multi-household deployment they are not: a tenant's manager controls
+    only their own AI provider configuration, not the server's shared
+    infrastructure, so accepting any loopback or private address here would
+    let one tenant's endpoint (and document extraction's requests to it)
+    reach other tenants' internal services. Tenant-managed AI endpoints are
+    therefore refused entirely in that mode.
+    """
+
+    if deployment_mode() == "multi_household":
+        raise ValueError("AI provider endpoints are not available in a multi-household deployment")
+    normalized = normalize_base_url(value)
+    hostname = urlsplit(normalized).hostname
+    if not hostname:
+        raise ValueError("base URL must include a host")
+    try:
+        addresses = {ipaddress.ip_address(hostname)}
+    except ValueError:
+        try:
+            addresses = {
+                ipaddress.ip_address(item[4][0])
+                for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+            }
+        except OSError as exc:
+            raise ValueError("base URL host could not be resolved") from exc
+    if not addresses:
+        raise ValueError("base URL host did not resolve to an address")
+    unsafe = [
+        address
+        for address in addresses
+        if not (address.is_loopback or address.is_private)
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+    ]
+    if unsafe:
+        raise ValueError(
+            "AI endpoints must resolve only to loopback or private-network addresses; "
+            "hosted AI services are outside DoseHearth's data boundary"
+        )
+    return normalized, str(sorted(addresses, key=str)[0])
+
+
+def ensure_local_base_url(value: str) -> str:
+    return _local_endpoint(value)[0]
+
+
+def local_request(client: httpx.Client, method: str, url: str, **kwargs) -> httpx.Response:
+    normalized, address = _local_endpoint(url)
+    parsed = urlsplit(normalized)
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    literal = f"[{address}]" if ":" in address else address
+    pinned = urlunsplit((parsed.scheme, f"{literal}:{port}", parsed.path, parsed.query, ""))
+    headers = httpx.Headers(kwargs.pop("headers", None))
+    host = parsed.hostname or ""
+    host_header = f"[{host}]" if ":" in host else host
+    headers["Host"] = host_header if port == default_port else f"{host_header}:{port}"
+    extensions = dict(kwargs.pop("extensions", None) or {})
+    if parsed.scheme == "https":
+        extensions["sni_hostname"] = host
+    return client.request(method, pinned, headers=headers, extensions=extensions, **kwargs)
+
+
 def discover_models(
     base_url: str,
     api_key: str | None,
@@ -40,7 +113,7 @@ def discover_models(
     with its canonical base URL.
     """
 
-    url = f"{normalize_base_url(base_url)}/models"
+    url = f"{ensure_local_base_url(base_url)}/models"
     headers: dict[str, str] = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -48,8 +121,9 @@ def discover_models(
         with httpx.Client(
             timeout=httpx.Timeout(timeout_seconds),
             follow_redirects=False,
+            trust_env=False,
         ) as client:
-            response = client.get(url, headers=headers)
+            response = local_request(client, "GET", url, headers=headers)
     except httpx.HTTPError as exc:
         raise AIProviderError(
             f"could not reach the configured AI endpoint ({exc.__class__.__name__})"

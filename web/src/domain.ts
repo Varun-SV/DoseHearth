@@ -1,6 +1,81 @@
-import type { DoseStatus, ScheduledDose } from "./api";
+import type { DoseStatus, ProfileScope, ScheduledDose } from "./api";
 
 export type InventoryState = "healthy" | "low" | "critical" | "unknown";
+
+/**
+ * Whether the account's profile scope grants `action` on at least one
+ * profile. A caregiver or guest can be granted per-profile capabilities
+ * (view_documents, upload_documents, view_records, ...) that the server
+ * already authorizes independently of household role; the web client must
+ * check for those grants rather than relying on role alone, or a correctly
+ * granted user is left unable to reach the feature through the UI.
+ */
+export function hasGrantedAction(profileScope: ProfileScope | null, action: string): boolean {
+  return profileScope?.capabilities.some((capability) => capability.actions.includes(action)) ?? false;
+}
+
+/** Match the server's two-dimensional action + record-category check. */
+export function hasGrantedCapability(
+  profileScope: ProfileScope | null,
+  action: string,
+  category: string,
+): boolean {
+  return (
+    profileScope?.capabilities.some(
+      (capability) =>
+        capability.actions.includes(action) && capability.record_categories.includes(category),
+    ) ?? false
+  );
+}
+
+/**
+ * Whether `action` is granted on the specific `profileId`, unlike
+ * hasGrantedAction's "on at least one profile" check. Dose-mutation controls
+ * are rendered per occurrence, each tied to one profile, and the server
+ * authorizes log_dose per profile -- a grant on a different profile the
+ * caller can see must not unlock controls for this one.
+ */
+export function hasGrantedActionForProfile(
+  profileScope: ProfileScope | null,
+  profileId: string,
+  action: string,
+): boolean {
+  return (
+    profileScope?.capabilities.some(
+      (capability) => capability.profile_id === profileId && capability.actions.includes(action),
+    ) ?? false
+  );
+}
+
+export function hasGrantedCapabilityForProfile(
+  profileScope: ProfileScope | null,
+  profileId: string,
+  action: string,
+  category: string,
+): boolean {
+  return (
+    profileScope?.capabilities.some(
+      (capability) =>
+        capability.profile_id === profileId &&
+        capability.actions.includes(action) &&
+        capability.record_categories.includes(category),
+    ) ?? false
+  );
+}
+
+export function canUseDoseAction(
+  role: string | null,
+  profileScope: ProfileScope | null,
+  profileId: string,
+  action: string,
+): boolean {
+  if (role === "manager" || role === "member") return true;
+  return role === "caregiver" && hasGrantedActionForProfile(profileScope, profileId, action);
+}
+
+export function canLoadDocumentCollections(canView: boolean, canManage: boolean): boolean {
+  return canView || canManage;
+}
 
 export function inventoryState(daysRemaining: number | null): InventoryState {
   if (daysRemaining === null || !Number.isFinite(daysRemaining)) return "unknown";

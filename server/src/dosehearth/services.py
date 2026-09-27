@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
+from dosehearth.access_models import ProfileAccessGrant
 from dosehearth.domain.inventory import (
     ConversionError,
     ConversionGraph,
@@ -45,6 +46,7 @@ from dosehearth.migrations.versions.f6c2d8a9b410_schedule_v2_and_dose_integrity 
 from dosehearth.models import (
     Account,
     AuditEvent,
+    AuthSession,
     CaregiverAlert,
     DoseEvent,
     Household,
@@ -1430,8 +1432,11 @@ def record_reminder_interaction(
 def _subscription_can_receive(
     session: Session,
     subscription: PushSubscription,
+    alert: CaregiverAlert,
     moment: datetime,
 ) -> bool:
+    if not _subscription_session_is_usable(session, subscription, moment):
+        return False
     membership = session.scalar(
         select(Membership).where(
             Membership.household_id == subscription.household_id,
@@ -1439,12 +1444,52 @@ def _subscription_can_receive(
         )
     )
     account = session.get(Account, subscription.account_id)
-    return not (
+    if (
         membership is None
         or not membership.is_current(moment)
-        or membership.role != "manager"
         or account is None
         or not account.is_active
+    ):
+        return False
+    if membership.role == "manager":
+        return True
+    if membership.role != "caregiver":
+        return False
+    grant = session.scalar(
+        select(ProfileAccessGrant).where(
+            ProfileAccessGrant.household_id == subscription.household_id,
+            ProfileAccessGrant.account_id == subscription.account_id,
+            ProfileAccessGrant.profile_id == alert.profile_id,
+            ProfileAccessGrant.revoked_at.is_(None),
+            ProfileAccessGrant.valid_from <= moment,
+            or_(
+                ProfileAccessGrant.expires_at.is_(None),
+                ProfileAccessGrant.expires_at > moment,
+            ),
+        )
+    )
+    return bool(
+        grant
+        and "view_attention" in grant.actions
+        and "doses" in grant.record_categories
+    )
+
+
+def _subscription_session_is_usable(
+    session: Session,
+    subscription: PushSubscription,
+    moment: datetime,
+) -> bool:
+    """Keep a push grant within the session that registered the device."""
+
+    if subscription.auth_session_id is None:
+        return False
+    auth_session = session.get(AuthSession, subscription.auth_session_id)
+    return bool(
+        auth_session
+        and auth_session.account_id == subscription.account_id
+        and auth_session.household_id == subscription.household_id
+        and auth_session.is_usable(moment)
     )
 
 
@@ -1533,7 +1578,7 @@ def _queue_alert_deliveries(
                     PushSubscription.enabled.is_(True),
                 )
             )
-            if _subscription_can_receive(session, item, moment)
+            if _subscription_can_receive(session, item, alert, moment)
         ]
         if push_ready and subscriptions:
             _cancel_configuration_placeholder(session, alert, "push")

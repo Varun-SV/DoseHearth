@@ -4,6 +4,7 @@ import {
   api,
   type Profile,
   type ProfileAccess,
+  type ProfileGrant,
   type RoutineAnchor,
   type TravelContext,
   type TravelImpact,
@@ -154,17 +155,25 @@ export function RoutineAndTravelPanel({
     profiles.find((profile) => profile.id === id)?.display_name ?? "Unknown profile";
 
   async function endTravelContext(context: TravelContext) {
+    // Both halves of this prompt belong to the travel context's own zone,
+    // not the browser's. Offering the default in browser-local time asks
+    // the manager to end a trip at a wall clock they are not living on, and
+    // `new Date(input)` reads their bare answer back as browser-local too:
+    // entering noon for a London context from Asia/Kolkata stored 06:30 UTC
+    // instead of noon, moving the boundary and every occurrence around it.
+    // Context creation already converts through zonedDateTimeToIso; do the
+    // same here in both directions.
     const localDefault = nowInTimezone(context.timezone);
     const input = window.prompt(
-      `End this travel context at what date and time in ${context.timezone}? (YYYY-MM-DDTHH:MM)`,
+      `End this travel context at what local date and time in ${context.timezone}? (YYYY-MM-DDTHH:MM)`,
       localDefault,
     );
     if (input === null) return;
     let effectiveUntil: string;
     try {
       effectiveUntil = zonedDateTimeToIso(input.trim(), context.timezone);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Enter a valid date and time.");
+    } catch {
+      setError("Enter a valid date and time to end this travel context.");
       return;
     }
     if (!window.confirm(`End the ${context.timezone} travel context now?`)) return;
@@ -395,6 +404,11 @@ export function AccessAssignments({
   const [rows, setRows] = useState<ProfileAccess[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{
+    row: ProfileAccess;
+    profile: Profile;
+    grant: ProfileGrant | null;
+  } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -420,15 +434,11 @@ export function AccessAssignments({
     }
   }
 
-  async function toggleGrant(row: ProfileAccess, profileId: string) {
+  async function revokeGrant(row: ProfileAccess, profileId: string) {
     const key = `${row.account_id}:${profileId}`;
     setBusyKey(key);
     try {
-      if (row.granted_profile_ids.includes(profileId)) {
-        await api.revokeProfileGrant(row.account_id, profileId);
-      } else {
-        await api.grantProfile(row.account_id, profileId);
-      }
+      await api.revokeProfileGrant(row.account_id, profileId);
       await load();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not update delegated access.");
@@ -445,7 +455,8 @@ export function AccessAssignments({
           <h2>Who can see which profiles</h2>
           <p className="section-copy">
             Sign-in accounts and medication profiles are separate. Link a member to their own
-            profile, or explicitly delegate profiles to caregivers and guests.
+            profile, or explicitly delegate profiles, actions, record categories, and an expiry
+            to caregivers and guests.
           </p>
         </div>
       </div>
@@ -478,17 +489,39 @@ export function AccessAssignments({
               <div className="grant-grid" aria-label={`Delegated profiles for ${row.display_name}`}>
                 {profiles.map((profile) => {
                   const granted = row.granted_profile_ids.includes(profile.id);
+                  const grant = row.grants.find(
+                    (item) => item.profile_id === profile.id && item.revoked_at === null,
+                  ) ?? null;
                   const key = `${row.account_id}:${profile.id}`;
                   return (
-                    <label className="grant-option" key={profile.id}>
-                      <input
-                        type="checkbox"
-                        checked={granted}
-                        disabled={busyKey === key}
-                        onChange={() => void toggleGrant(row, profile.id)}
-                      />
-                      {profile.display_name}
-                    </label>
+                    <div className="grant-option" key={profile.id}>
+                      <span>
+                        <strong>{profile.display_name}</strong>
+                        <small>
+                          {granted && grant
+                            ? `${grant.actions.length} actions · ${grant.record_categories.length} categories${grant.expires_at ? ` · until ${new Date(grant.expires_at).toLocaleString()}` : " · no expiry"}`
+                            : "No current access"}
+                        </small>
+                      </span>
+                      <span className="row-actions">
+                        <button
+                          type="button"
+                          disabled={busyKey === key}
+                          onClick={() => setEditing({ row, profile, grant })}
+                        >
+                          {granted ? "Edit" : "Grant"}
+                        </button>
+                        {granted && (
+                          <button
+                            type="button"
+                            disabled={busyKey === key}
+                            onClick={() => void revokeGrant(row, profile.id)}
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </span>
+                    </div>
                   );
                 })}
                 {profiles.length === 0 && <small>Add a profile before delegating access.</small>}
@@ -497,6 +530,177 @@ export function AccessAssignments({
           </article>
         ))}
       </div>
+      {editing && (
+        <GrantEditor
+          account={editing.row}
+          profile={editing.profile}
+          grant={editing.grant}
+          onClose={() => setEditing(null)}
+          onDone={() => {
+            setEditing(null);
+            void load();
+          }}
+        />
+      )}
     </section>
   );
+}
+
+const GRANT_ACTIONS = [
+  ["view_schedule", "View medication schedule"],
+  ["log_dose", "Record dose outcomes"],
+  ["view_inventory", "View inventory"],
+  ["manage_inventory", "Manage inventory"],
+  ["view_documents", "View documents"],
+  ["upload_documents", "Upload documents"],
+  ["view_records", "View record exports"],
+  ["view_attention", "View caregiver attention inbox"],
+  ["acknowledge_attention", "Acknowledge caregiver attention alerts"],
+] as const;
+
+const GRANT_CATEGORIES = [
+  ["medications", "Medications"],
+  ["doses", "Dose history"],
+  ["inventory", "Inventory"],
+  ["documents", "Documents"],
+  ["records", "Record exports"],
+  ["emergency", "Emergency card"],
+] as const;
+
+function GrantEditor({
+  account,
+  profile,
+  grant,
+  onClose,
+  onDone,
+}: {
+  account: ProfileAccess;
+  profile: Profile;
+  grant: ProfileGrant | null;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const defaultActions = account.role === "caregiver"
+    ? [
+        "view_schedule",
+        "log_dose",
+        "view_inventory",
+        "view_documents",
+        "view_attention",
+        "acknowledge_attention",
+      ]
+    : ["view_schedule", "view_inventory", "view_documents"];
+  const [actions, setActions] = useState<string[]>(grant?.actions ?? defaultActions);
+  const [categories, setCategories] = useState<string[]>(
+    grant?.record_categories ?? ["medications", "doses", "inventory", "documents"],
+  );
+  const [validFrom, setValidFrom] = useState(
+    grant ? localDateTimeValue(grant.valid_from) : "",
+  );
+  const [expiresAt, setExpiresAt] = useState(
+    grant?.expires_at ? localDateTimeValue(grant.expires_at) : "",
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  function toggle(value: string, values: string[], update: (next: string[]) => void) {
+    update(values.includes(value) ? values.filter((item) => item !== value) : [...values, value]);
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (actions.length === 0 || categories.length === 0) {
+      setError("Choose at least one action and one record category.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api.grantProfile(account.account_id, {
+        profile_id: profile.id,
+        actions,
+        record_categories: categories,
+        valid_from: validFrom ? new Date(validFrom).toISOString() : null,
+        expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+      });
+      onDone();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not save delegated access.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog title={`Access to ${profile.display_name}`} onClose={onClose}>
+      <form className="dialog-form" onSubmit={(event) => void submit(event)}>
+        <p className="section-copy">
+          Grant only the actions and record categories {account.display_name} needs. The server
+          enforces both parts for every request.
+        </p>
+        <fieldset>
+          <legend>Permitted actions</legend>
+          <div className="grant-grid">
+            {GRANT_ACTIONS.map(([value, label]) => (
+              <label className="grant-option" key={value}>
+                <input
+                  type="checkbox"
+                  checked={actions.includes(value)}
+                  onChange={() => toggle(value, actions, setActions)}
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Record categories</legend>
+          <div className="grant-grid">
+            {GRANT_CATEGORIES.map(([value, label]) => (
+              <label className="grant-option" key={value}>
+                <input
+                  type="checkbox"
+                  checked={categories.includes(value)}
+                  onChange={() => toggle(value, categories, setCategories)}
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <div className="field-row two-column">
+          <label>
+            Valid from
+            <input
+              type="datetime-local"
+              value={validFrom}
+              onChange={(event) => setValidFrom(event.target.value)}
+            />
+          </label>
+          <label>
+            Expires
+            <input
+              type="datetime-local"
+              value={expiresAt}
+              onChange={(event) => setExpiresAt(event.target.value)}
+            />
+          </label>
+        </div>
+        <small className="field-hint">Leave expiry blank only for intentionally ongoing access.</small>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="dialog-actions">
+          <button type="button" onClick={onClose}>Cancel</button>
+          <button className="primary-button" disabled={busy}>
+            {busy ? "Saving…" : "Save access"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+function localDateTimeValue(value: string): string {
+  const date = new Date(value);
+  const offsetMilliseconds = date.getTimezoneOffset() * 60_000;
+  return new Date(date.getTime() - offsetMilliseconds).toISOString().slice(0, 16);
 }

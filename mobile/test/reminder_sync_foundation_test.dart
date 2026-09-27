@@ -97,7 +97,9 @@ void main() {
   test('offline launch rebuilds native reminders from verified cache', () async {
     final FakeSecureStore store = FakeSecureStore();
     final MobileSnapshotCache cache = MobileSnapshotCache(store);
-    final session = sessionFor();
+    // Household-wide scope: this test exercises reminder-rebuild-from-cache
+    // semantics, not the per-profile capability grant system.
+    final session = sessionFor(mode: ProfileScopeMode.household);
     final DateTime occurredAt = DateTime.now().toUtc();
     final DateTime scheduledAt = occurredAt.subtract(const Duration(minutes: 1));
     final EncryptedReminderOutbox reminderOutbox =
@@ -301,7 +303,9 @@ void main() {
     );
     final _PushGateway gateway = _PushGateway();
     final MobileDataController controller = MobileDataController(
-      session: sessionFor(role: 'manager', mode: ProfileScopeMode.household),
+      // Household-wide scope: this test exercises push-token exchange and
+      // invalidation semantics, not the per-profile capability grant system.
+      session: sessionFor(mode: ProfileScopeMode.household),
       authorizationGeneration: 1,
       cache: MobileSnapshotCache(store),
       apiFactory: (_) => api,

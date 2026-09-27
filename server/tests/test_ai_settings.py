@@ -95,7 +95,7 @@ def test_changing_endpoint_clears_stored_api_key_before_future_probes(
         "/api/v1/settings/ai",
         headers=manager,
         json={
-            "base_url": "https://provider-a.example/v1",
+            "base_url": "http://127.0.0.1:8001/v1",
             "api_key": "provider-a-secret",
         },
     )
@@ -131,7 +131,7 @@ def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
         "/api/v1/settings/ai",
         headers=manager,
         json={
-            "base_url": "https://provider-a.example/v1",
+            "base_url": "http://127.0.0.1:8001/v1",
             "api_key": "provider-a-secret",
         },
     )
@@ -141,7 +141,7 @@ def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
         "/api/v1/settings/ai",
         headers=manager,
         json={
-            "base_url": "https://provider-b.example/v1",
+            "base_url": "http://127.0.0.2:8001/v1",
             "api_key": "provider-b-secret",
         },
     )
@@ -157,7 +157,7 @@ def test_changing_endpoint_accepts_replacement_api_key_in_same_save(
     monkeypatch.setattr(ai_router, "discover_models", fake_discover)
     response = client.post("/api/v1/settings/ai/models", headers=manager)
     assert response.status_code == 200, response.text
-    assert captured["base_url"] == "https://provider-b.example/v1"
+    assert captured["base_url"] == "http://127.0.0.2:8001/v1"
     assert captured["api_key"] == "provider-b-secret"
     assert "provider-b-secret" not in response.text
 
@@ -193,6 +193,28 @@ def test_invalid_provider_urls_fail_cleanly(client: TestClient, manager: dict[st
         )
         assert response.status_code == 422, (invalid, response.text)
         assert "Traceback" not in response.text
+
+
+def test_multi_household_deployment_refuses_a_tenant_managed_ai_endpoint(
+    client: TestClient, manager: dict[str, str], monkeypatch
+) -> None:
+    """A tenant's manager only controls their own AI provider setting, not
+    the shared server's network. Accepting any loopback/private address for
+    it in a multi-household deployment would let one tenant's document
+    extraction requests reach another tenant's internal services, so the
+    endpoint must be refused outright in that mode -- even one that would be
+    perfectly safe on a single-household installation."""
+
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "multi_household")
+
+    response = client.post(
+        "/api/v1/settings/ai",
+        headers=manager,
+        json={"base_url": "http://127.0.0.1:11434/v1"},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "multi-household" in response.json()["detail"]
 
 
 def test_member_cannot_read_or_change_ai_settings(

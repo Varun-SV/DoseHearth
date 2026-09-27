@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+    require_regimen_access,
+)
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import (
@@ -20,7 +24,10 @@ from dosehearth.models import (
     PushSubscription,
     ReminderState,
 )
-from dosehearth.notification_delivery import register_push_provider_token
+from dosehearth.notification_delivery import (
+    register_push_provider_token,
+    unregister_push_subscription,
+)
 from dosehearth.schemas import (
     CaregiverAlertResponse,
     NotificationDeliveryResponse,
@@ -39,9 +46,18 @@ from dosehearth.services import (
     record_audit,
     record_reminder_interaction,
 )
-from dosehearth.url_validation import normalize_http_url
+from dosehearth.tenancy import deployment_mode
+from dosehearth.url_validation import normalize_http_url, unsafe_tenant_host_reason
 
 router = APIRouter(prefix="/api/v1/reminders", tags=["reminders and escalation"])
+
+# Registration bounds. A real installation registers once, and again only when
+# the platform rotates its provider token, so these are far above normal use
+# while still keeping one account from spending the household's shared relay
+# budget in a loop.
+PUSH_REGISTRATION_MIN_INTERVAL = timedelta(seconds=30)
+PUSH_REGISTRATION_WINDOW = timedelta(minutes=10)
+PUSH_REGISTRATION_WINDOW_LIMIT = 20
 
 
 @router.post(
@@ -55,6 +71,13 @@ def log_interaction(
     session: Session = Depends(get_db),
 ) -> ReminderInteractionResponse:
     regimen = require_regimen_access(session, principal, payload.regimen_id)
+    require_profile_capability(
+        session,
+        principal,
+        regimen.profile_id,
+        action="log_dose",
+        category="doses",
+    )
     try:
         recorded = record_reminder_interaction(
             session,
@@ -114,24 +137,25 @@ def _alert_response(alert: CaregiverAlert) -> CaregiverAlertResponse:
 
 @router.get("/inbox", response_model=list[CaregiverAlertResponse])
 def caregiver_inbox(
-    principal: RequireManager,
+    principal: RequireCaregiver,
     include_resolved: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     session: Session = Depends(get_db),
 ) -> list[CaregiverAlertResponse]:
-    statement = select(CaregiverAlert).where(
-        CaregiverAlert.household_id == principal.household_id
+    statement = select(CaregiverAlert).where(CaregiverAlert.household_id == principal.household_id)
+    scope = accessible_profile_ids_for_capability(
+        session,
+        principal,
+        action="view_attention",
+        category="doses",
     )
-    scope = accessible_profile_ids(session, principal)
     if scope is not None:
         if not scope:
             return []
         statement = statement.where(CaregiverAlert.profile_id.in_(scope))
     if not include_resolved:
         statement = statement.where(CaregiverAlert.status != "resolved")
-    alerts = session.scalars(
-        statement.order_by(CaregiverAlert.updated_at.desc()).limit(limit)
-    )
+    alerts = session.scalars(statement.order_by(CaregiverAlert.updated_at.desc()).limit(limit))
     return [_alert_response(item) for item in alerts]
 
 
@@ -141,7 +165,7 @@ def caregiver_inbox(
 )
 def acknowledge_alert(
     alert_id: UUID,
-    principal: RequireManager,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> CaregiverAlertResponse:
     # Read the alert first to discover the paired reminder, then acquire the
@@ -156,7 +180,13 @@ def acknowledge_alert(
     )
     if alert is None:
         raise HTTPException(status_code=404, detail="caregiver alert not found")
-    require_profile_access(session, principal, alert.profile_id)
+    require_profile_capability(
+        session,
+        principal,
+        alert.profile_id,
+        action="acknowledge_attention",
+        category="doses",
+    )
     reminder = session.scalar(
         select(ReminderState)
         .where(
@@ -176,6 +206,13 @@ def acknowledge_alert(
     )
     if alert is None:
         raise HTTPException(status_code=404, detail="caregiver alert not found")
+    require_profile_capability(
+        session,
+        principal,
+        alert.profile_id,
+        action="acknowledge_attention",
+        category="doses",
+    )
     if alert.status == "resolved":
         raise HTTPException(status_code=409, detail="caregiver alert is already resolved")
     moment = datetime.now(UTC)
@@ -219,7 +256,7 @@ def advance(
 
 @router.get("/push-registration", response_model=PushRegistrationStatus)
 def push_registration_status(
-    principal: RequireManager,
+    principal: RequireCaregiver,
     device_id: UUID = Query(...),
     session: Session = Depends(get_db),
 ) -> PushRegistrationStatus:
@@ -231,6 +268,7 @@ def push_registration_status(
             PushSubscription.household_id == principal.household_id,
             PushSubscription.account_id == principal.account_id,
             PushSubscription.device_id == device_id,
+            PushSubscription.auth_session_id == principal.session_id,
             PushSubscription.enabled.is_(True),
         )
     )
@@ -247,12 +285,73 @@ def push_registration_status(
 )
 def register_push_subscription(
     payload: PushSubscriptionRegister,
-    principal: RequireManager,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> PushSubscription:
     settings = session.get(NotificationSettings, principal.household_id)
     if settings is None or settings.relay_mode == "disabled" or not settings.relay_url:
         raise HTTPException(status_code=409, detail="push relay is not configured")
+
+    # A wake is only ever delivered to a manager, or to a caregiver holding a
+    # current view_attention + doses grant -- see _subscription_can_receive()
+    # in services.py, which applies exactly this test at delivery time. An
+    # account without one can never receive anything it registers for, yet
+    # every registration still forwards a provider token to the shared relay
+    # and spends the household's per-client request budget there, which
+    # legitimate wakes need. Refuse up front rather than registering a
+    # subscription that delivery will always skip.
+    attention_profiles = accessible_profile_ids_for_capability(
+        session, principal, action="view_attention", category="doses"
+    )
+    if attention_profiles is not None and not attention_profiles:
+        raise HTTPException(
+            status_code=403,
+            detail="push registration requires an attention capability on at least one profile",
+        )
+
+    now = datetime.now(UTC)
+    row = session.scalar(
+        select(PushSubscription).where(
+            PushSubscription.household_id == principal.household_id,
+            PushSubscription.account_id == principal.account_id,
+            PushSubscription.device_id == payload.device_id,
+        )
+    )
+    # Bound how much relay budget one account can spend. The per-device
+    # minimum interval stops a client retry loop from re-registering the same
+    # installation continuously; the per-account window bounds the same abuse
+    # spread across freshly-invented device ids. Both are far above what a
+    # real installation needs -- a device registers once and again only when
+    # the platform rotates its provider token.
+    if (
+        row is not None
+        and row.auth_session_id == principal.session_id
+        and row.updated_at > now - PUSH_REGISTRATION_MIN_INTERVAL
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="this device registered for push too recently; try again shortly",
+            headers={"Retry-After": str(int(PUSH_REGISTRATION_MIN_INTERVAL.total_seconds()))},
+        )
+    recent_registrations = (
+        session.scalar(
+            select(func.count())
+            .select_from(PushSubscription)
+            .where(
+                PushSubscription.household_id == principal.household_id,
+                PushSubscription.account_id == principal.account_id,
+                PushSubscription.updated_at > now - PUSH_REGISTRATION_WINDOW,
+            )
+        )
+        or 0
+    )
+    if recent_registrations >= PUSH_REGISTRATION_WINDOW_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many push registrations; try again later",
+            headers={"Retry-After": str(int(PUSH_REGISTRATION_WINDOW.total_seconds()))},
+        )
+
     try:
         handle = register_push_provider_token(
             settings,
@@ -265,27 +364,44 @@ def register_push_subscription(
             detail="push relay registration failed",
         ) from error
 
-    row = session.scalar(
-        select(PushSubscription).where(
-            PushSubscription.household_id == principal.household_id,
-            PushSubscription.account_id == principal.account_id,
-            PushSubscription.device_id == payload.device_id,
-        )
-    )
     if row is None:
         row = PushSubscription(
             household_id=principal.household_id,
             account_id=principal.account_id,
+            auth_session_id=principal.session_id,
             device_id=payload.device_id,
             platform=payload.platform,
             opaque_handle=handle,
         )
         session.add(row)
     else:
+        previous_handle = row.opaque_handle
         row.platform = payload.platform
         row.opaque_handle = handle
+        row.auth_session_id = principal.session_id
         row.enabled = True
-        row.updated_at = datetime.now(UTC)
+        row.updated_at = now
+        if previous_handle and previous_handle != handle:
+            # The relay issues a new handle per registration, so a provider
+            # token rotation leaves the previous handle live at the relay with
+            # this device's old encrypted provider token still attached.
+            # Overwriting the only local reference to it would strand that
+            # material until the relay's own retention pruning removes it, and
+            # a later disable would only retire the new handle. Retire it now,
+            # best effort, on the same terms as disable_push_subscription.
+            try:
+                unregister_push_subscription(settings, opaque_handle=previous_handle)
+            except Exception as error:
+                record_audit(
+                    session,
+                    principal.household_id,
+                    principal.account_id,
+                    "notification.push_subscription_cleanup_deferred",
+                    "push_subscription",
+                    row.id,
+                    {"error_type": type(error).__name__},
+                    security_mandatory=True,
+                )
     session.flush()
     record_audit(
         session,
@@ -313,6 +429,25 @@ def disable_push_subscription(
         )
     )
     if row is not None:
+        settings = session.get(NotificationSettings, principal.household_id)
+        if row.enabled and settings is not None:
+            try:
+                unregister_push_subscription(settings, opaque_handle=row.opaque_handle)
+            except Exception as error:
+                # The device loses local authority immediately even if the
+                # relay is offline. Reference relays also prune inactive
+                # handles; the audit trail records that prompt deletion was
+                # deferred without persisting provider-token material.
+                record_audit(
+                    session,
+                    principal.household_id,
+                    principal.account_id,
+                    "notification.push_subscription_cleanup_deferred",
+                    "push_subscription",
+                    row.id,
+                    {"error_type": type(error).__name__},
+                    security_mandatory=True,
+                )
         row.enabled = False
         row.updated_at = datetime.now(UTC)
         record_audit(
@@ -405,14 +540,12 @@ def update_notification_settings(
     fields = payload.model_fields_set
     previous_relay_mode = row.relay_mode
     previous_relay_url = row.relay_url
+    previous_relay_token = row.relay_token
+    previous_webhook_url = row.webhook_url
     previous_smtp_recipients = list(row.smtp_recipients)
     previous_webhook_url = row.webhook_url
-    relay_token_replacement = (
-        _clean(payload.relay_token) if "relay_token" in fields else None
-    )
-    smtp_password_replacement = (
-        _clean(payload.smtp_password) if "smtp_password" in fields else None
-    )
+    relay_token_replacement = _clean(payload.relay_token) if "relay_token" in fields else None
+    smtp_password_replacement = _clean(payload.smtp_password) if "smtp_password" in fields else None
     webhook_secret_replacement = (
         _clean(payload.webhook_secret) if "webhook_secret" in fields else None
     )
@@ -427,7 +560,17 @@ def update_notification_settings(
         else:
             try:
                 normalized = normalize_http_url(
-                    raw, field_name="relay_url", allow_path=True
+                    raw,
+                    field_name="relay_url",
+                    allow_path=True,
+                    # A single-household relay is the household's own
+                    # infrastructure choice and may legitimately live on
+                    # its own network. In multi-household mode relay_url is
+                    # tenant-controlled but the network it can reach is the
+                    # shared server's, not necessarily the tenant's own, so
+                    # it gets the same internal-destination block
+                    # webhook_url always has.
+                    block_internal_destinations=deployment_mode() == "multi_household",
                 )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
@@ -465,6 +608,14 @@ def update_notification_settings(
             setattr(row, name, cleaned)
     if "smtp_host" in fields:
         smtp_host = _clean(payload.smtp_host)
+        # Same tenant-egress boundary as relay_url above: a self-hosted mail
+        # server on the household's own network is fine in single-household
+        # mode, but in multi-household mode smtp_host is tenant-controlled
+        # and must not be usable to probe the shared server's own network.
+        if smtp_host is not None and deployment_mode() == "multi_household":
+            reason = unsafe_tenant_host_reason(smtp_host)
+            if reason is not None:
+                raise HTTPException(status_code=422, detail=f"smtp_host {reason}")
         if smtp_host != row.smtp_host and smtp_password_replacement is None:
             row.smtp_password = None
         row.smtp_host = smtp_host
@@ -481,7 +632,10 @@ def update_notification_settings(
         else:
             try:
                 normalized = normalize_http_url(
-                    raw, field_name="webhook_url", allow_path=True
+                    raw,
+                    field_name="webhook_url",
+                    allow_path=True,
+                    block_internal_destinations=True,
                 )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
@@ -504,9 +658,7 @@ def update_notification_settings(
             status_code=422,
             detail="hosted opaque relay URLs must use HTTPS",
         )
-    if row.smtp_enabled and not (
-        row.smtp_host and row.smtp_from_address and row.smtp_recipients
-    ):
+    if row.smtp_enabled and not (row.smtp_host and row.smtp_from_address and row.smtp_recipients):
         raise HTTPException(
             status_code=422,
             detail="enabled SMTP requires host, from address, and recipients",
@@ -526,7 +678,12 @@ def update_notification_settings(
     if (
         row.relay_mode != previous_relay_mode
         or row.relay_url != previous_relay_url
+        or row.relay_token != previous_relay_token
     ):
+        # Relay handles are keyed by a hash of the bearer token used to
+        # register them. Replacing or clearing the token, even with the
+        # mode and URL unchanged, means wake requests signed with the new
+        # token can no longer reach those handles.
         disabled_handles = []
         for subscription in session.scalars(
             select(PushSubscription).where(
@@ -554,11 +711,13 @@ def update_notification_settings(
                 delivery.status = "cancelled"
                 delivery.last_error = "push relay changed before delivery"
     if previous_webhook_url is not None and previous_webhook_url != row.webhook_url:
-        for delivery in session.scalars(select(NotificationDelivery).where(
-            NotificationDelivery.household_id == principal.household_id,
-            NotificationDelivery.channel == "webhook",
-            NotificationDelivery.status.in_(["pending", "failed"]),
-        )):
+        for delivery in session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.household_id == principal.household_id,
+                NotificationDelivery.channel == "webhook",
+                NotificationDelivery.status.in_(["pending", "failed"]),
+            )
+        ):
             delivery.status = "cancelled"
             delivery.last_error = "webhook destination changed before delivery"
     removed_smtp_recipients = set(previous_smtp_recipients) - set(row.smtp_recipients)

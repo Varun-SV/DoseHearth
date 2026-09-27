@@ -1662,3 +1662,132 @@ def test_lot_expiry_on_consumption_follows_the_household_inventory_timezone(
         assert event.inventory_status == "needs_stock_reconciliation"
         remaining = session.scalars(select(StockLot)).one()
         assert remaining.quantity == Decimal("10")
+
+
+def test_anchor_archival_ignores_regimens_whose_course_has_ended(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    now = datetime.now(UTC)
+
+    def create_anchor(label: str) -> str:
+        response = client.post(
+            "/api/v1/routines/anchors",
+            headers=household["headers"],
+            json={
+                "profile_id": household["profile"]["id"],
+                "label": label,
+                "default_local_time": "20:00:00",
+            },
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    def create_relative_regimen(anchor_id: str, start_at: datetime, end_at: datetime) -> None:
+        variant_id = str(uuid4())
+        response = client.post(
+            "/api/v1/regimens",
+            headers=household["headers"],
+            json={
+                "profile_id": household["profile"]["id"],
+                "medication_id": household["medication"]["id"],
+                "schedule": {
+                    "version": 2,
+                    "dose_variants": [{
+                        "variant_id": variant_id,
+                        "label": "After routine",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }],
+                    "rules": [{
+                        "kind": "relative",
+                        "dose_variant_id": variant_id,
+                        "routine_anchor_id": anchor_id,
+                        "offset_minutes": 30,
+                        "recurrence": {
+                            "kind": "daily",
+                            "anchor_date": start_at.date().isoformat(),
+                        },
+                    }],
+                },
+                "home_timezone": "Asia/Kolkata",
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+                "acknowledge_concurrent": True,
+            },
+        )
+        assert response.status_code == 201, response.text
+
+    upcoming_anchor = create_anchor("Upcoming course")
+    create_relative_regimen(
+        upcoming_anchor,
+        now + timedelta(days=7),
+        now + timedelta(days=14),
+    )
+    blocked = client.delete(
+        f"/api/v1/routines/anchors/{upcoming_anchor}",
+        headers=household["headers"],
+    )
+    assert blocked.status_code == 409, blocked.text
+
+    ended_anchor = create_anchor("Ended course")
+    create_relative_regimen(
+        ended_anchor,
+        now - timedelta(days=30),
+        now - timedelta(days=1),
+    )
+    archived = client.delete(
+        f"/api/v1/routines/anchors/{ended_anchor}",
+        headers=household["headers"],
+    )
+    assert archived.status_code == 204, archived.text
+
+
+def test_regimen_response_reports_prescribed_dose_separately_from_inventory_use(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    variant_id = str(uuid4())
+    created = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [{
+                    "variant_id": variant_id,
+                    "label": "Half strength",
+                    "prescribed_quantity": "10",
+                    "prescribed_unit": "mg",
+                    "inventory_quantity": "2",
+                    "inventory_unit": "tablet",
+                }],
+                "rules": [{
+                    "kind": "calendar",
+                    "dose_variant_id": variant_id,
+                    "local_times": ["08:00"],
+                    "recurrence": {
+                        "kind": "daily",
+                        "anchor_date": (datetime.now(UTC) - timedelta(days=1))
+                        .date()
+                        .isoformat(),
+                    },
+                }],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["dose_quantity"] == "10"
+    assert created.json()["dose_unit"] == "mg"
+
+    listed = client.get("/api/v1/regimens", headers=household["headers"])
+    assert listed.status_code == 200, listed.text
+    row = next(item for item in listed.json() if item["id"] == created.json()["id"])
+    assert row["dose_quantity"] == "10"
+    assert row["dose_unit"] == "mg"

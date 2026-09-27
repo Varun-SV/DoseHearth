@@ -10,8 +10,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
-from dosehearth.access import accessible_medication_ids, require_medication_access
-from dosehearth.auth import CurrentPrincipal, RequireMember
+from dosehearth.access import (
+    accessible_medication_ids,
+    accessible_profile_ids_for_capability,
+    require_medication_access,
+)
+from dosehearth.auth import CurrentPrincipal, RequireCaregiver
 from dosehearth.db import get_db
 from dosehearth.models import Account, InventoryTransaction, StockLot
 from dosehearth.schemas import (
@@ -78,10 +82,18 @@ def list_lots(
 ) -> list[StockLotResponse]:
     statement = select(StockLot).where(StockLot.household_id == principal.household_id)
     if medication_id is not None:
-        require_medication_access(session, principal, medication_id)
+        require_medication_access(
+            session,
+            principal,
+            medication_id,
+            action="view_inventory",
+            category="inventory",
+        )
         statement = statement.where(StockLot.medication_id == medication_id)
     else:
-        scope = accessible_medication_ids(session, principal)
+        scope = accessible_medication_ids(
+            session, principal, action="view_inventory", category="inventory"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -92,10 +104,16 @@ def list_lots(
 @router.post("/lots", response_model=StockLotResponse, status_code=status.HTTP_201_CREATED)
 def create_lot(
     payload: StockLotCreate,
-    principal: RequireMember,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
-    medication = require_medication_access(session, principal, payload.medication_id)
+    medication = require_medication_access(
+        session,
+        principal,
+        payload.medication_id,
+        action="manage_inventory",
+        category="inventory",
+    )
     try:
         conversion_graph(medication).factor(
             payload.canonical_unit,
@@ -154,7 +172,7 @@ def create_lot(
 def adjust_lot(
     lot_id: UUID,
     payload: StockAdjustment,
-    principal: RequireMember,
+    principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> StockLotResponse:
     lot = session.scalar(
@@ -164,7 +182,13 @@ def adjust_lot(
     )
     if lot is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="stock lot not found")
-    require_medication_access(session, principal, lot.medication_id)
+    require_medication_access(
+        session,
+        principal,
+        lot.medication_id,
+        action="manage_inventory",
+        category="inventory",
+    )
 
     previous_quantity = lot.quantity
     new_quantity = previous_quantity + payload.quantity_delta
@@ -215,7 +239,7 @@ def adjust_lot(
 
 @router.get("/transactions", response_model=list[InventoryTransactionResponse])
 def list_transactions(
-    principal: RequireMember,
+    principal: CurrentPrincipal,
     medication_id: UUID | None = None,
     stock_lot_id: UUID | None = None,
     limit: int = Query(default=100, ge=1, le=500),
@@ -238,13 +262,27 @@ def list_transactions(
         )
         if lot is None:
             raise HTTPException(status_code=404, detail="stock lot not found")
-        require_medication_access(session, principal, lot.medication_id)
+        require_medication_access(
+            session,
+            principal,
+            lot.medication_id,
+            action="view_inventory",
+            category="inventory",
+        )
         statement = statement.where(InventoryTransaction.stock_lot_id == stock_lot_id)
     elif medication_id is not None:
-        require_medication_access(session, principal, medication_id)
+        require_medication_access(
+            session,
+            principal,
+            medication_id,
+            action="view_inventory",
+            category="inventory",
+        )
         statement = statement.where(StockLot.medication_id == medication_id)
     else:
-        scope = accessible_medication_ids(session, principal)
+        scope = accessible_medication_ids(
+            session, principal, action="view_inventory", category="inventory"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -271,13 +309,32 @@ def forecast(
     estimated, so the number always traces back to their own data.
     """
 
-    medication = require_medication_access(session, principal, medication_id)
+    medication = require_medication_access(
+        session,
+        principal,
+        medication_id,
+        action="view_inventory",
+        category="inventory",
+    )
     try:
         result = forecast_medication(
             session,
             principal.household_id,
             medication,
             expiry_warning_days=expiry_warning_days,
+            # A household medication record can back regimens for several
+            # profiles. require_medication_access() only proves the caller
+            # reaches this medication through *some* authorized profile, so
+            # without this scope a caregiver granted view_inventory on one
+            # profile would get daily consumption, forecastability and a
+            # run-out date computed over other profiles' regimens too --
+            # aggregate treatment information they cannot otherwise see, and
+            # a number that depends on schedules they cannot view. Managers
+            # get None here, which forecast_medication treats as
+            # household-wide.
+            profile_ids=accessible_profile_ids_for_capability(
+                session, principal, action="view_inventory", category="inventory"
+            ),
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error

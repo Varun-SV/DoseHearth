@@ -47,6 +47,7 @@ class ReleaseMetadataTests(unittest.TestCase):
             f"dosehearth-setup-{version}-windows-x86_64.zip",
             f"DoseHearth-Mobile-{version}-android-{android_label}.apk",
             f"DoseHearth-Mobile-{version}-android-{android_label}.aab",
+            f"DoseHearth-Mobile-{version}-ios-UNSIGNED-QUALIFICATION.app.zip",
             "EARLY-RELEASE-NOTICE.md",
         ]
         for name in names:
@@ -82,7 +83,7 @@ class ReleaseMetadataTests(unittest.TestCase):
                 directory = Path(temporary)
                 self._write_complete_matrix(directory, "1.2.3-beta.1", signed=signed)
                 assets = release_metadata.validate(directory, "1.2.3-beta.1")
-                self.assertEqual(len(assets), 26)
+                self.assertEqual(len(assets), 27)
 
 
 if __name__ == "__main__":

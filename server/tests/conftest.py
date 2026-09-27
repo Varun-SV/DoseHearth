@@ -7,6 +7,7 @@ discard between connections.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -17,6 +18,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
 from dosehearth import db
+
+# Stable only inside this disposable test process. Production refuses to boot
+# without an operator-owned key or protected key file.
+os.environ.setdefault(
+    "DOSEHEARTH_MASTER_KEY",
+    "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+)
+os.environ.setdefault("DOSEHEARTH_BACKUP_PASSPHRASE", "disposable-test-backup-key")
 
 MANAGER_PASSWORD = "correct-horse-battery"
 
@@ -83,9 +92,7 @@ def household(client: TestClient, manager: dict[str, str]) -> dict[str, Any]:
             "exact_wording": "Metformin 500mg tablet",
             "canonical_unit": "tablet",
             "dose_form": "tablet",
-            "unit_conversions": [
-                {"from_unit": "strip", "to_unit": "tablet", "multiplier": "10"}
-            ],
+            "unit_conversions": [{"from_unit": "strip", "to_unit": "tablet", "multiplier": "10"}],
         },
     ).json()
 

@@ -24,10 +24,11 @@ import smtplib
 import ssl
 import uuid
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from sqlalchemy import select
@@ -35,13 +36,13 @@ from sqlalchemy.orm import Session
 
 from dosehearth.db import session_scope
 from dosehearth.models import (
-    Account,
     CaregiverAlert,
-    Membership,
     NotificationDelivery,
     NotificationSettings,
     PushSubscription,
 )
+from dosehearth.tenancy import deployment_mode
+from dosehearth.url_validation import resolve_pinned_address
 
 MAX_ATTEMPTS = 5
 
@@ -52,6 +53,57 @@ MAX_ATTEMPTS = 5
 CLAIM_LEASE = timedelta(minutes=5)
 
 SessionScope = Callable[[], AbstractContextManager[Session]]
+
+
+def _pinned_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    """Connect to the address just validated while retaining the real host."""
+
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("request URL has no host")
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    address = resolve_pinned_address(hostname, port)
+    literal = f"[{address}]" if ":" in address else address
+    pinned_url = urlunsplit(
+        (parsed.scheme, f"{literal}:{port}", parsed.path, parsed.query, parsed.fragment)
+    )
+
+    headers = httpx.Headers(kwargs.pop("headers", None))
+    headers.setdefault("Host", hostname if port == default_port else f"{hostname}:{port}")
+    extensions = dict(kwargs.pop("extensions", None) or {})
+    if parsed.scheme == "https":
+        extensions["sni_hostname"] = hostname
+    return client.request(method, pinned_url, headers=headers, extensions=extensions, **kwargs)
+
+
+def _connect_pinned_smtp(smtp: smtplib.SMTP, hostname: str, port: int) -> None:
+    """Pin the socket address while TLS still verifies the configured host."""
+
+    address = resolve_pinned_address(hostname, port)
+    smtp._host = hostname
+    code, message = smtp.connect(address, port)
+    if code != 220:
+        raise smtplib.SMTPConnectError(code, message)
+
+
+def _relay_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    """Pin tenant-controlled relay requests in shared deployments."""
+
+    if deployment_mode() == "multi_household":
+        return _pinned_request(client, method, url, **kwargs)
+    return client.request(method, url, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +201,9 @@ def register_push_provider_token(
     owns_client = http_client is None
     client = http_client or httpx.Client(timeout=15, follow_redirects=False)
     try:
-        response = client.post(
+        response = _relay_request(
+            client,
+            "POST",
             settings.relay_url,
             headers=headers,
             json={
@@ -180,6 +234,38 @@ def register_push_provider_token(
             client.close()
 
 
+def unregister_push_subscription(
+    settings: NotificationSettings,
+    *,
+    opaque_handle: str,
+    http_client: httpx.Client | None = None,
+) -> None:
+    """Best-effort provider-token deletion without exposing it to the server."""
+
+    if settings.relay_mode == "disabled" or not settings.relay_url:
+        return
+    headers = {"Content-Type": "application/json"}
+    if settings.relay_token:
+        headers["Authorization"] = f"Bearer {settings.relay_token}"
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=15, follow_redirects=False)
+    try:
+        response = _relay_request(
+            client,
+            "POST",
+            settings.relay_url,
+            headers=headers,
+            json={
+                "operation": "unregister",
+                "subscription_handle": opaque_handle,
+            },
+        )
+        response.raise_for_status()
+    finally:
+        if owns_client:
+            client.close()
+
+
 def _opaque_payload(alert: _AlertSnapshot) -> dict[str, str]:
     return {
         "event_id": str(alert.id),
@@ -201,7 +287,9 @@ def _deliver_push(
         headers["Authorization"] = f"Bearer {settings.relay_token}"
     # No profile, medication, timing, or household identifier leaves the home
     # server. The relay receives only an opaque wake event and device handle.
-    response = client.post(
+    response = _relay_request(
+        client,
+        "POST",
         settings.relay_url,
         headers=headers,
         json={
@@ -229,7 +317,13 @@ def _deliver_webhook(
             settings.webhook_secret.encode("utf-8"), body, hashlib.sha256
         ).hexdigest()
         headers["X-DoseHearth-Signature-256"] = f"sha256={digest}"
-    response = client.post(settings.webhook_url, headers=headers, content=body)
+    response = _pinned_request(
+        client,
+        "POST",
+        settings.webhook_url,
+        headers=headers,
+        content=body,
+    )
     response.raise_for_status()
 
 
@@ -251,15 +345,17 @@ def _deliver_smtp(
     )
     context = ssl.create_default_context()
     if settings.smtp_security == "tls":
-        smtp: smtplib.SMTP = smtplib.SMTP_SSL(
-            settings.smtp_host,
-            settings.smtp_port,
-            timeout=15,
-            context=context,
-        )
+        smtp: smtplib.SMTP = smtplib.SMTP_SSL(timeout=15, context=context)
     else:
-        smtp = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15)
+        smtp = smtplib.SMTP(timeout=15)
     try:
+        if deployment_mode() == "multi_household":
+            _connect_pinned_smtp(smtp, settings.smtp_host, settings.smtp_port)
+        else:
+            smtp._host = settings.smtp_host
+            code, banner = smtp.connect(settings.smtp_host, settings.smtp_port)
+            if code != 220:
+                raise smtplib.SMTPConnectError(code, banner)
         if settings.smtp_security == "starttls":
             smtp.starttls(context=context)
         if settings.smtp_username:
@@ -280,22 +376,45 @@ def _error_text(error: Exception) -> str:
 def _push_recipient_is_current(
     session: Session, delivery: NotificationDelivery, alert: CaregiverAlert, moment: datetime
 ) -> bool:
-    subscription = session.scalar(select(PushSubscription).where(
-        PushSubscription.household_id == delivery.household_id,
-        PushSubscription.opaque_handle == delivery.recipient_key,
-        PushSubscription.enabled.is_(True),
-    ))
+    subscription = session.scalar(
+        select(PushSubscription).where(
+            PushSubscription.household_id == delivery.household_id,
+            PushSubscription.opaque_handle == delivery.recipient_key,
+            PushSubscription.enabled.is_(True),
+        )
+    )
     if subscription is None:
         return False
-    account = session.get(Account, subscription.account_id)
-    membership = session.scalar(select(Membership).where(
-        Membership.household_id == delivery.household_id,
-        Membership.account_id == subscription.account_id,
-    ))
-    return bool(
-        account and account.is_active and membership and membership.is_current(moment)
-        and membership.role == "manager"
-    )
+    from dosehearth.services import _subscription_can_receive
+
+    return _subscription_can_receive(session, subscription, alert, moment)
+
+
+def _disable_expired_session_subscriptions(
+    session: Session, moment: datetime
+) -> list[tuple[_SettingsSnapshot, str]]:
+    """Disable expired local grants and return relay handles to retire post-commit."""
+
+    from dosehearth.services import _subscription_session_is_usable
+
+    to_unregister: list[tuple[_SettingsSnapshot, str]] = []
+    settings_by_household: dict[uuid.UUID, NotificationSettings | None] = {}
+    for subscription in session.scalars(
+        select(PushSubscription).where(PushSubscription.enabled.is_(True))
+    ):
+        if not _subscription_session_is_usable(session, subscription, moment):
+            if subscription.household_id not in settings_by_household:
+                settings_by_household[subscription.household_id] = session.get(
+                    NotificationSettings, subscription.household_id
+                )
+            settings = settings_by_household[subscription.household_id]
+            if settings is not None:
+                to_unregister.append(
+                    (_SettingsSnapshot.of(settings), subscription.opaque_handle)
+                )
+            subscription.enabled = False
+            subscription.updated_at = moment
+    return to_unregister
 
 
 def _claim_next_delivery(
@@ -460,6 +579,19 @@ def process_notification_deliveries(
     # clock the caller pinned.
     handled: set[uuid.UUID] = set()
     try:
+        # Local authorization changes commit before relay cleanup starts. The
+        # old handle is unusable from this point even if the relay is offline,
+        # and no database write lock is held across the network request.
+        with scope() as session:
+            expired_handles = _disable_expired_session_subscriptions(session, moment)
+        for settings, opaque_handle in expired_handles:
+            with suppress(Exception):
+                unregister_push_subscription(
+                    settings,
+                    opaque_handle=opaque_handle,
+                    http_client=client,
+                )
+
         while sent < limit:
             # Claim, send, record -- one row at a time, each database step in
             # its own committed transaction. No lock is held across the

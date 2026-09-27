@@ -107,23 +107,77 @@ function New-RandomHex {
     return -join ($Bytes | ForEach-Object { $_.ToString("x2") })
 }
 
+function New-RandomBase64 {
+    $Bytes = New-Object byte[] 32
+    $Generator = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $Generator.GetBytes($Bytes)
+    } finally {
+        $Generator.Dispose()
+    }
+    return [Convert]::ToBase64String($Bytes).Replace('+', '-').Replace('/', '_')
+}
+
+function Update-EnvironmentSecrets {
+    param([string]$EnvironmentPath)
+    $Content = [IO.File]::ReadAllText($EnvironmentPath)
+    $Values = [ordered]@{
+        DOSEHEARTH_POSTGRES_ADMIN_PASSWORD = New-RandomHex
+        DOSEHEARTH_RUNTIME_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_MIGRATION_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_BACKUP_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_RESTORE_DATABASE_PASSWORD = New-RandomHex
+        DOSEHEARTH_MASTER_KEY = New-RandomBase64
+        DOSEHEARTH_BACKUP_PASSPHRASE = New-RandomHex
+        DOSEHEARTH_RELAY_MASTER_KEY = New-RandomBase64
+        DOSEHEARTH_RELAY_CLIENT_TOKENS = New-RandomHex
+    }
+    $Legacy = [regex]::Match($Content, '(?m)^DOSEHEARTH_POSTGRES_PASSWORD=([^\r\n]+)')
+    if ($Legacy.Success) { $Values.DOSEHEARTH_POSTGRES_ADMIN_PASSWORD = $Legacy.Groups[1].Value }
+    foreach ($Name in $Values.Keys) {
+        $Pattern = '(?m)^' + [regex]::Escape($Name) + '=([^\r\n]*)\r?$'
+        $Existing = [regex]::Match($Content, $Pattern)
+        if ($Existing.Success -and $Existing.Groups[1].Value.Trim().Length -gt 0) { continue }
+        $Content = [regex]::Replace($Content, $Pattern, '')
+        $Content = $Content.TrimEnd() + "`n" + $Name + '=' + $Values[$Name] + "`n"
+    }
+    $Temporary = $EnvironmentPath + '.tmp'
+    [IO.File]::WriteAllText($Temporary, $Content, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $Temporary -Destination $EnvironmentPath -Force
+}
+
 function Initialize-Environment {
     $EnvironmentPath = Join-Path $HomePath ".env"
     if (Test-Path $EnvironmentPath) {
+        Update-EnvironmentSecrets $EnvironmentPath
         return
     }
     $Template = Join-Path $HomePath ".env.example"
     if (-not (Test-Path $Template)) {
         Fail ".env.example is missing from $HomePath"
     }
-    $Password = New-RandomHex
+    $AdminPassword = New-RandomHex
+    $RuntimePassword = New-RandomHex
+    $MigrationPassword = New-RandomHex
+    $BackupDatabasePassword = New-RandomHex
+    $RestorePassword = New-RandomHex
+    $MasterKey = New-RandomBase64
+    $BackupPassphrase = New-RandomHex
+    $RelayMasterKey = New-RandomBase64
+    $RelayClientToken = New-RandomHex
     $Content = Get-Content -LiteralPath $Template -Raw
     $Content = $Content -replace '(?m)^DOSEHEARTH_ENV=.*$', 'DOSEHEARTH_ENV=production'
-    $Content = $Content -replace '(?m)^DOSEHEARTH_POSTGRES_PASSWORD=.*$', "DOSEHEARTH_POSTGRES_PASSWORD=$Password"
-    $DatabaseUrl = "DOSEHEARTH_DATABASE_URL=postgresql+psycopg://dosehearth:$Password@postgres:5432/dosehearth"
-    $Content = $Content -replace '(?m)^DOSEHEARTH_DATABASE_URL=.*$', $DatabaseUrl
+    $Content = $Content -replace '(?m)^DOSEHEARTH_POSTGRES_ADMIN_PASSWORD=.*$', "DOSEHEARTH_POSTGRES_ADMIN_PASSWORD=$AdminPassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=.*$', "DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=$RuntimePassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_MIGRATION_DATABASE_PASSWORD=.*$', "DOSEHEARTH_MIGRATION_DATABASE_PASSWORD=$MigrationPassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_BACKUP_DATABASE_PASSWORD=.*$', "DOSEHEARTH_BACKUP_DATABASE_PASSWORD=$BackupDatabasePassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RESTORE_DATABASE_PASSWORD=.*$', "DOSEHEARTH_RESTORE_DATABASE_PASSWORD=$RestorePassword"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_MASTER_KEY=.*$', "DOSEHEARTH_MASTER_KEY=$MasterKey"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_BACKUP_PASSPHRASE=.*$', "DOSEHEARTH_BACKUP_PASSPHRASE=$BackupPassphrase"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RELAY_MASTER_KEY=.*$', "DOSEHEARTH_RELAY_MASTER_KEY=$RelayMasterKey"
+    $Content = $Content -replace '(?m)^DOSEHEARTH_RELAY_CLIENT_TOKENS=.*$', "DOSEHEARTH_RELAY_CLIENT_TOKENS=$RelayClientToken"
     [IO.File]::WriteAllText($EnvironmentPath, $Content, [Text.UTF8Encoding]::new($false))
-    Write-Host "Created $EnvironmentPath with a random database password."
+    Write-Host "Created $EnvironmentPath with independent random database credentials and recovery secrets."
 }
 
 function Invoke-Doctor {
@@ -134,6 +188,7 @@ function Invoke-Doctor {
         }
     }
     Assert-Manifest $HomePath
+    Initialize-Environment
     Invoke-DockerCompose config --quiet
     Write-Host "DoseHearth setup checks passed for $HomePath"
 }

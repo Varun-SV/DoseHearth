@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -387,17 +387,34 @@ class SchedulePlanV2(BaseModel):
 
 class SetupRequest(BaseModel):
     household_name: str = Field(min_length=1, max_length=200)
+    household_slug: str | None = Field(
+        default=None, min_length=3, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*[a-z0-9]$"
+    )
     default_timezone: str = Field(default="UTC", max_length=64)
     manager_login_name: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
     manager_display_name: str = Field(min_length=1, max_length=200)
     manager_password: str = Field(min_length=12, max_length=256)
+    client_kind: Literal["bearer", "web"] = "bearer"
+
+    @field_validator("default_timezone")
+    @classmethod
+    def _setup_timezone_exists(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("default_timezone must be an IANA timezone") from exc
+        return value
 
 
 class LoginRequest(BaseModel):
+    household_slug: str | None = Field(
+        default=None, min_length=3, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*[a-z0-9]$"
+    )
     login_name: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
     # Shown when listing sessions so a person can tell their devices apart.
     client_label: str | None = Field(default=None, max_length=120)
+    client_kind: Literal["bearer", "web"] = "bearer"
 
 
 class SessionResponse(BaseModel):
@@ -406,9 +423,11 @@ class SessionResponse(BaseModel):
     expires_at: datetime
     account_id: UUID
     household_id: UUID
+    household_slug: str
     role: str
     display_name: str
     password_reset_required: bool = False
+    browser_session: bool = False
 
 
 class PrincipalResponse(BaseModel):
@@ -416,6 +435,7 @@ class PrincipalResponse(BaseModel):
     login_name: str
     display_name: str
     household_id: UUID
+    household_slug: str
     role: str
     password_reset_required: bool = False
 
@@ -748,6 +768,7 @@ class RegimenResponse(BaseModel):
     id: UUID
     profile_id: UUID
     medication_id: UUID
+    prescription_version_id: UUID | None = None
     medication_wording: str
     status: str
     schedule: SchedulePlanV2
@@ -762,7 +783,10 @@ class RegimenResponse(BaseModel):
     end_at: datetime | None
     stopped_at: datetime | None
     allowed_actions: list[DoseResolutionAction] | None
-
+    # True only for an active travel_local regimen with no verified travel
+    # context covering right now. Offline-first clients need this stated
+    # rather than inferred from an empty occurrence list, which is equally
+    # true of a PRN-only or not-yet-due rule that needs no travel context.
     travel_context_unresolved: bool = False
 
 
@@ -1067,6 +1091,12 @@ class NotificationSettingsUpdate(BaseModel):
     smtp_from_address: str | None = Field(default=None, max_length=320)
     smtp_recipients: list[str] | None = Field(default=None, max_length=100)
     webhook_enabled: bool | None = None
+    # Escalation copies this verbatim into NotificationDelivery.recipient_key,
+    # which is String(512) and part of the deliveries' unique target key. A
+    # longer URL passed validation and saved fine, then raised a length error
+    # inside advance_reminders on PostgreSQL -- rolling back that worker tick
+    # and re-raising on every later one, so the alert was never queued at all.
+    # 512 matches recipient_key and PushSubscription.opaque_handle beside it.
     webhook_url: str | None = Field(default=None, max_length=512)
     webhook_secret: str | None = Field(default=None, max_length=8192)
     clear_webhook_secret: bool = False

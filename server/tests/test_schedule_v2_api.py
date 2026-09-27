@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -117,7 +117,14 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     target_date = now.astimezone(kolkata).date()
     target = target_date.isoformat()
     previous_day = (target_date - timedelta(days=1)).isoformat()
-    next_day = (target_date + timedelta(days=1)).isoformat()
+    # The query window below must cover the full Kolkata-local target day,
+    # not the UTC calendar day sharing its date string: IST is UTC+5:30, so
+    # an early-morning IST instant (before 05:30) falls on the *previous*
+    # UTC day, which a naive f"{target}T00:00:00Z" boundary would exclude.
+    window_start = datetime.combine(target_date, time.min, tzinfo=kolkata).astimezone(UTC)
+    window_end = datetime.combine(
+        target_date + timedelta(days=1), time.min, tzinfo=kolkata
+    ).astimezone(UTC)
 
     anchor = client.post(
         "/api/v1/routines/anchors",
@@ -176,8 +183,8 @@ def test_relative_schedule_uses_planned_override_then_actual_event(
     assert created.status_code == 201, created.text
 
     params = {
-        "window_start": f"{target}T00:00:00Z",
-        "window_end": f"{next_day}T00:00:00Z",
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
     }
     planned = client.get(
         "/api/v1/schedule", headers=household["headers"], params=params

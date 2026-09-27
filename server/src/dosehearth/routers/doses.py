@@ -14,7 +14,11 @@ from pydantic import AwareDatetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+    require_regimen_access,
+)
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import DoseEvent, Medication, OccurrenceState, Profile, Regimen
@@ -131,6 +135,13 @@ def log_dose(
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
     regimen = require_regimen_access(session, principal, payload.regimen_id)
+    require_profile_capability(
+        session,
+        principal,
+        regimen.profile_id,
+        action="log_dose",
+        category="doses",
+    )
     try:
         recorded = record_dose(
             session,
@@ -176,10 +187,18 @@ def list_doses(
 ) -> list[DoseEventResponse]:
     statement = select(DoseEvent).where(DoseEvent.household_id == principal.household_id)
     if profile_id is not None:
-        require_profile_access(session, principal, profile_id)
+        require_profile_capability(
+            session,
+            principal,
+            profile_id,
+            action="view_schedule",
+            category="doses",
+        )
         statement = statement.where(DoseEvent.profile_id == profile_id)
     else:
-        scope = accessible_profile_ids(session, principal)
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_schedule", category="doses"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -326,6 +345,13 @@ def prn_check(
     """
 
     regimen = require_regimen_access(session, principal, regimen_id)
+    require_profile_capability(
+        session,
+        principal,
+        regimen.profile_id,
+        action="view_schedule",
+        category="doses",
+    )
     try:
         decision = check_prn(
             session,

@@ -96,6 +96,47 @@ def test_today_can_omit_only_unresolved_travel_local_occurrences(
     assert travel["id"] not in regimen_ids
 
 
+def test_today_keeps_a_travel_local_regimen_whose_context_is_verified_when_omitting(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """omit_unresolved_travel_local must only drop travel-local regimens
+    that are genuinely unresolved. A profile with a persisted, applicable
+    TravelContext should be projected the normal way, not filtered out
+    just because its regimen kind is travel_local."""
+
+    travel = _create_travel_local_regimen(client, household)
+    home = _create_home_regimen(client, household)
+    now = datetime.now(UTC)
+    context = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Europe/London",
+            "effective_from": (now - timedelta(days=1)).isoformat(),
+            "effective_until": (now + timedelta(days=2)).isoformat(),
+            "note": "Verified before travel",
+        },
+    )
+    assert context.status_code == 201, context.text
+
+    response = client.get(
+        "/api/v1/schedule/today",
+        headers=household["headers"],
+        params={"omit_unresolved_travel_local": "true"},
+    )
+
+    assert response.status_code == 200, response.text
+    scheduled = response.json()
+    regimen_ids = {item["regimen_id"] for item in scheduled}
+    assert home["id"] in regimen_ids
+    assert travel["id"] in regimen_ids
+    travel_items = [item for item in scheduled if item["regimen_id"] == travel["id"]]
+    assert travel_items
+    assert all(item["timezone"] == "Europe/London" for item in travel_items)
+
+
 def test_today_rejects_unscoped_travel_timezone(
     client: TestClient,
     household: dict[str, Any],
@@ -345,6 +386,71 @@ def test_travel_context_creation_rechecks_archival_after_locking(
     )
     assert response.status_code == 409
     assert "archived profile" in response.json()["detail"]
+def test_eastbound_travel_transition_does_not_drop_the_days_dose(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """Travelling east compresses the day: the travel-zone instant for a slot
+    lands *before* the transition while the home-zone instant lands *after*
+    it. Each travel segment only generates occurrences inside its own
+    [start, end) window, so without care neither segment claims that slot and
+    the dose disappears entirely -- no occurrence id, no reminder, no missed
+    marker, and no way to record it. The mirror-image westbound case produces
+    a duplicate instead, which the earliest-wins merge already resolves."""
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    created = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["12:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "UTC",
+            "timezone_behavior": "travel_local",
+            "start_at": start.isoformat(),
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    boundary_day = datetime(2026, 3, 1, tzinfo=UTC)
+    # Etc/GMT-6 is UTC+6 (POSIX inverts the sign): six hours *ahead* of home.
+    # 06:00Z is that day's dose in the travel zone, 12:00Z in the home zone,
+    # and the transition sits between them.
+    transition = boundary_day.replace(hour=9)
+    context = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Etc/GMT-6",
+            "effective_from": transition.isoformat(),
+            "effective_until": (transition + timedelta(days=5)).isoformat(),
+            "note": "eastbound",
+        },
+    )
+    assert context.status_code == 201, context.text
+
+    response = client.get(
+        "/api/v1/schedule",
+        headers=household["headers"],
+        params={
+            "window_start": (boundary_day - timedelta(days=1)).isoformat(),
+            "window_end": (boundary_day + timedelta(days=2)).isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    slots = [item["nominal_slot"] for item in response.json()]
+
+    # The day before and the day after are present; the transition day must
+    # not be the one day that silently vanishes.
+    assert "2026-02-28T12:00:00" in slots, slots
+    assert "2026-03-02T12:00:00" in slots, slots
+    assert "2026-03-01T12:00:00" in slots, slots
+
+
 def test_travel_warning_covers_requested_horizon_and_excludes_prn(client, household):
     regimen = _create_travel_local_regimen(client, household)
     now = datetime.now(UTC)

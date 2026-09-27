@@ -247,7 +247,7 @@ def test_status_never_exposes_the_ai_provider_key(
     saved = client.post(
         "/api/v1/settings/ai",
         headers=manager,
-        json={"base_url": "https://provider.example/v1", "api_key": "sk-super-secret-value"},
+        json={"base_url": "http://127.0.0.1:11434/v1", "api_key": "sk-super-secret-value"},
     )
     assert saved.status_code == 200, saved.text
 

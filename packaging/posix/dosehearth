@@ -79,31 +79,124 @@ random_password() {
   fi
 }
 
+random_master_key() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n'
+  else
+    dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr '+/' '-_' | tr -d '\n'
+  fi
+}
+
+migrate_environment() {
+  # Parse dotenv as data; never source operator-controlled values as shell code.
+  umask 077
+  awk -v admin="$(random_password)" -v runtime="$(random_password)" \
+      -v migration="$(random_password)" -v backup="$(random_password)" \
+      -v restore="$(random_password)" -v master="$(random_master_key)" \
+      -v passphrase="$(random_password)" -v relay="$(random_master_key)" \
+      -v relay_token="$(random_password)" '
+    BEGIN {
+      values["DOSEHEARTH_POSTGRES_ADMIN_PASSWORD"] = admin
+      values["DOSEHEARTH_RUNTIME_DATABASE_PASSWORD"] = runtime
+      values["DOSEHEARTH_MIGRATION_DATABASE_PASSWORD"] = migration
+      values["DOSEHEARTH_BACKUP_DATABASE_PASSWORD"] = backup
+      values["DOSEHEARTH_RESTORE_DATABASE_PASSWORD"] = restore
+      values["DOSEHEARTH_MASTER_KEY"] = master
+      values["DOSEHEARTH_BACKUP_PASSPHRASE"] = passphrase
+      values["DOSEHEARTH_RELAY_MASTER_KEY"] = relay
+      values["DOSEHEARTH_RELAY_CLIENT_TOKENS"] = relay_token
+    }
+    {
+      equals = index($0, "=")
+      key = substr($0, 1, equals - 1)
+      value = substr($0, equals + 1)
+      if (key == "DOSEHEARTH_POSTGRES_PASSWORD" && value != "") legacy = value
+      if (key in values) {
+        if (value == "") next
+        seen[key] = 1
+      }
+      print
+    }
+    END {
+      if (legacy != "") values["DOSEHEARTH_POSTGRES_ADMIN_PASSWORD"] = legacy
+      for (key in values) if (!(key in seen)) print key "=" values[key]
+    }
+  ' "$app_home/.env" > "$app_home/.env.tmp"
+  mv "$app_home/.env.tmp" "$app_home/.env"
+  chmod 600 "$app_home/.env"
+}
+
 prepare_environment() {
   if [ -f "$app_home/.env" ]; then
+    migrate_environment
     return
   fi
   [ -f "$app_home/.env.example" ] || fail ".env.example is missing from $app_home"
-  password=$(random_password)
+  admin_password=$(random_password)
+  runtime_password=$(random_password)
+  migration_password=$(random_password)
+  backup_database_password=$(random_password)
+  restore_password=$(random_password)
+  master_key=$(random_master_key)
+  backup_passphrase=$(random_password)
+  relay_master_key=$(random_master_key)
+  relay_client_token=$(random_password)
   umask 077
-  awk -v password="$password" '
+  awk \
+    -v admin_password="$admin_password" \
+    -v runtime_password="$runtime_password" \
+    -v migration_password="$migration_password" \
+    -v backup_database_password="$backup_database_password" \
+    -v restore_password="$restore_password" \
+    -v master_key="$master_key" \
+    -v backup_passphrase="$backup_passphrase" \
+    -v relay_master_key="$relay_master_key" \
+    -v relay_client_token="$relay_client_token" '
     /^DOSEHEARTH_ENV=/ {
       print "DOSEHEARTH_ENV=production"
       next
     }
-    /^DOSEHEARTH_POSTGRES_PASSWORD=/ {
-      print "DOSEHEARTH_POSTGRES_PASSWORD=" password
+    /^DOSEHEARTH_POSTGRES_ADMIN_PASSWORD=/ {
+      print "DOSEHEARTH_POSTGRES_ADMIN_PASSWORD=" admin_password
       next
     }
-    /^DOSEHEARTH_DATABASE_URL=/ {
-      print "DOSEHEARTH_DATABASE_URL=postgresql+psycopg://dosehearth:" password "@postgres:5432/dosehearth"
+    /^DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=/ {
+      print "DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=" runtime_password
+      next
+    }
+    /^DOSEHEARTH_MIGRATION_DATABASE_PASSWORD=/ {
+      print "DOSEHEARTH_MIGRATION_DATABASE_PASSWORD=" migration_password
+      next
+    }
+    /^DOSEHEARTH_BACKUP_DATABASE_PASSWORD=/ {
+      print "DOSEHEARTH_BACKUP_DATABASE_PASSWORD=" backup_database_password
+      next
+    }
+    /^DOSEHEARTH_RESTORE_DATABASE_PASSWORD=/ {
+      print "DOSEHEARTH_RESTORE_DATABASE_PASSWORD=" restore_password
+      next
+    }
+    /^DOSEHEARTH_MASTER_KEY=/ {
+      print "DOSEHEARTH_MASTER_KEY=" master_key
+      next
+    }
+    /^DOSEHEARTH_BACKUP_PASSPHRASE=/ {
+      print "DOSEHEARTH_BACKUP_PASSPHRASE=" backup_passphrase
+      next
+    }
+    /^DOSEHEARTH_RELAY_MASTER_KEY=/ {
+      print "DOSEHEARTH_RELAY_MASTER_KEY=" relay_master_key
+      next
+    }
+    /^DOSEHEARTH_RELAY_CLIENT_TOKENS=/ {
+      print "DOSEHEARTH_RELAY_CLIENT_TOKENS=" relay_client_token
       next
     }
     { print }
   ' "$app_home/.env.example" > "$app_home/.env.tmp"
   mv "$app_home/.env.tmp" "$app_home/.env"
   chmod 600 "$app_home/.env"
-  say "Created $app_home/.env with a random database password."
+  say "Created $app_home/.env with independent random database credentials and recovery secrets."
 }
 
 compose() {
@@ -117,6 +210,7 @@ doctor() {
   [ -f "$app_home/.env" ] || fail ".env is missing from $app_home; run setup first"
   [ -f "$app_home/deploy/Caddyfile" ] || fail "Caddy configuration is missing"
   verify_manifest "$app_home"
+  prepare_environment
   compose config --quiet
   say "DoseHearth setup checks passed for $app_home"
 }

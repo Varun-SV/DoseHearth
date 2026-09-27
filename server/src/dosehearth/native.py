@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import platform
@@ -10,6 +11,7 @@ import sys
 from pathlib import Path
 
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
 from dosehearth import __version__, runtime_state
 from dosehearth.network import (
@@ -23,6 +25,7 @@ from dosehearth.network import (
     runtime_browser_url,
     save_network_config,
 )
+from dosehearth.secrets import ensure_master_key_file
 
 
 def default_data_dir() -> Path:
@@ -40,6 +43,8 @@ def initialize_layout(data_dir: Path) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     for child in ("backups", "documents", "logs", "models"):
         (data_dir / child).mkdir(exist_ok=True)
+    key_path = ensure_master_key_file(data_dir)
+    os.environ.setdefault("DOSEHEARTH_MASTER_KEY_FILE", str(key_path))
     ensure_network_config(data_dir)
     marker = data_dir / "runtime.json"
     if not marker.exists():
@@ -245,6 +250,159 @@ def _network_show(data_dir: Path) -> dict[str, object]:
     }
 
 
+def _prepare_data_environment(data_dir: Path) -> None:
+    initialize_layout(data_dir)
+    os.environ["DOSEHEARTH_DATA_DIR"] = str(data_dir)
+    os.environ["DOSEHEARTH_STATE_DIR"] = str(data_dir)
+    os.environ["DOSEHEARTH_MASTER_KEY_FILE"] = str(data_dir / "master.key")
+
+
+def _backup_passphrase(path: Path | None) -> str:
+    if path is not None:
+        if os.name != "nt" and path.stat().st_mode & 0o077:
+            raise SystemExit("backup passphrase file must not be accessible by other users")
+        value = path.read_text(encoding="utf-8").rstrip("\r\n")
+    else:
+        value = os.getenv("DOSEHEARTH_BACKUP_PASSPHRASE", "")
+        if not value and sys.stdin.isatty():
+            value = getpass.getpass("Backup recovery passphrase: ")
+    if len(value) < 16:
+        raise SystemExit(
+            "provide a backup passphrase of at least 16 characters through "
+            "--passphrase-file or DOSEHEARTH_BACKUP_PASSPHRASE"
+        )
+    return value
+
+
+def _backup_create(args: argparse.Namespace) -> dict[str, object]:
+    _prepare_data_environment(args.data_dir)
+    from dosehearth.backup import backup_filename, create_verified_backup
+    from dosehearth.db import get_engine
+    from dosehearth.migrate import verify_current
+
+    engine = get_engine()
+    verify_current(engine)
+    output = args.output or (args.data_dir / "backups" / backup_filename())
+    artifact = create_verified_backup(
+        engine, output, _backup_passphrase(args.passphrase_file)
+    )
+    return {
+        "status": "verified",
+        "path": str(artifact.path),
+        "sha256": artifact.sha256,
+        "size_bytes": artifact.size_bytes,
+        "schema_revision": artifact.schema_revision,
+        "restore_verified_at": artifact.restore_verified_at.isoformat(),
+    }
+
+
+def _backup_verify(args: argparse.Namespace) -> dict[str, object]:
+    _prepare_data_environment(args.data_dir)
+    from dosehearth.backup import verify_backup
+    from dosehearth.db import get_engine
+
+    verified_at = verify_backup(
+        args.backup_file,
+        _backup_passphrase(args.passphrase_file),
+        get_engine(),
+    )
+    return {
+        "status": "verified",
+        "path": str(args.backup_file),
+        "verified_at": verified_at.isoformat(),
+    }
+
+
+def _restore(args: argparse.Namespace) -> dict[str, object]:
+    if args.confirm_replace != "RESTORE":
+        raise SystemExit("restore requires --confirm-replace RESTORE")
+    _prepare_data_environment(args.data_dir)
+    from dosehearth.backup import restore_sqlite_backup
+
+    recovery = restore_sqlite_backup(
+        args.backup_file,
+        _backup_passphrase(args.passphrase_file),
+        target_database=args.data_dir / "dosehearth.sqlite3",
+        target_documents=args.data_dir / "documents",
+        target_master_key=args.data_dir / "master.key",
+    )
+    return {
+        "status": "restored",
+        "path": str(args.backup_file),
+        "previous_database": str(recovery),
+        "restart_required": True,
+    }
+
+
+def _tenant_initial_password(path: Path | None) -> str:
+    if path is not None:
+        if os.name != "nt" and path.stat().st_mode & 0o077:
+            raise SystemExit("tenant password file must not be accessible by other users")
+        value = path.read_text(encoding="utf-8").rstrip("\r\n")
+    elif sys.stdin.isatty():
+        value = getpass.getpass("Initial manager password: ")
+        confirmation = getpass.getpass("Confirm initial manager password: ")
+        if value != confirmation:
+            raise SystemExit("initial manager passwords did not match")
+    else:
+        raise SystemExit("non-interactive tenant provisioning requires --password-file")
+    if len(value) < 12 or len(value) > 256:
+        raise SystemExit("initial manager password must contain 12 to 256 characters")
+    return value
+
+
+def _tenant_create(args: argparse.Namespace) -> dict[str, object]:
+    from dosehearth.db import get_migration_engine
+    from dosehearth.migrate import verify_current
+    from dosehearth.provisioning import ProvisioningError, provision_household
+    from dosehearth.schemas import SetupRequest
+    from dosehearth.tenancy import deployment_mode
+
+    if deployment_mode() != "multi_household":
+        raise SystemExit("tenant provisioning requires DOSEHEARTH_DEPLOYMENT_MODE=multi_household")
+    if not os.getenv("DOSEHEARTH_MIGRATION_DATABASE_URL", "").strip():
+        raise SystemExit("tenant provisioning requires DOSEHEARTH_MIGRATION_DATABASE_URL")
+    engine = get_migration_engine()
+    if engine.dialect.name != "postgresql":
+        raise SystemExit("multi-household tenant provisioning requires PostgreSQL")
+    verify_current(engine)
+    try:
+        validated = SetupRequest(
+            household_name=args.name,
+            household_slug=args.slug,
+            default_timezone=args.timezone,
+            manager_login_name=args.manager_login,
+            manager_display_name=args.manager_name,
+            manager_password=_tenant_initial_password(args.password_file),
+        )
+    except ValidationError as exc:
+        details = "; ".join(str(error["msg"]) for error in exc.errors())
+        raise SystemExit(f"invalid tenant configuration: {details}") from None
+
+    try:
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            created = provision_household(
+                session,
+                household_name=validated.household_name,
+                slug=validated.household_slug,
+                default_timezone=validated.default_timezone,
+                manager_login_name=validated.manager_login_name,
+                manager_display_name=validated.manager_display_name,
+                manager_password=validated.manager_password,
+                require_password_change=True,
+            )
+    except ProvisioningError as exc:
+        raise SystemExit(f"tenant provisioning failed: {exc}") from None
+    return {
+        "status": "created",
+        "household_id": str(created.household_id),
+        "household_slug": created.household_slug,
+        "manager_account_id": str(created.manager_account_id),
+        "manager_login_name": validated.manager_login_name,
+        "password_change_required": True,
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="dosehearth-server",
@@ -327,6 +485,45 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="remove the stored TLS certificate/private-key pair",
     )
 
+    backup_parser = subparsers.add_parser(
+        "backup", help="create or verify an encrypted, restorable backup"
+    )
+    backup_subparsers = backup_parser.add_subparsers(dest="backup_command")
+    backup_create = backup_subparsers.add_parser(
+        "create", help="create and test an encrypted backup"
+    )
+    backup_create.add_argument("--data-dir", type=Path, default=default_data_dir())
+    backup_create.add_argument("--output", type=Path)
+    backup_create.add_argument("--passphrase-file", type=Path)
+    backup_verify = backup_subparsers.add_parser(
+        "verify", help="test a backup by restoring it into a disposable database"
+    )
+    backup_verify.add_argument("backup_file", type=Path)
+    backup_verify.add_argument("--data-dir", type=Path, default=default_data_dir())
+    backup_verify.add_argument("--passphrase-file", type=Path)
+
+    restore_parser = subparsers.add_parser(
+        "restore", help="replace an offline native SQLite installation from a verified backup"
+    )
+    restore_parser.add_argument("backup_file", type=Path)
+    restore_parser.add_argument("--data-dir", type=Path, default=default_data_dir())
+    restore_parser.add_argument("--passphrase-file", type=Path)
+    restore_parser.add_argument("--confirm-replace", required=True)
+
+    tenant_parser = subparsers.add_parser(
+        "tenant", help="provision a household in supervised multi-household mode"
+    )
+    tenant_subparsers = tenant_parser.add_subparsers(dest="tenant_command")
+    tenant_create = tenant_subparsers.add_parser(
+        "create", help="create an isolated tenant and initial manager"
+    )
+    tenant_create.add_argument("--name", required=True)
+    tenant_create.add_argument("--slug")
+    tenant_create.add_argument("--timezone", default="UTC")
+    tenant_create.add_argument("--manager-login", required=True)
+    tenant_create.add_argument("--manager-name", required=True)
+    tenant_create.add_argument("--password-file", type=Path)
+
     arguments = list(sys.argv[1:] if argv is None else argv)
     return parser.parse_args(arguments or ["serve"])
 
@@ -352,6 +549,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(_network_set(args), sort_keys=True))
                 return 0
             raise SystemExit("network requires show, url, or set")
+        if command == "backup":
+            if args.backup_command == "create":
+                print(json.dumps(_backup_create(args), sort_keys=True))
+                return 0
+            if args.backup_command == "verify":
+                print(json.dumps(_backup_verify(args), sort_keys=True))
+                return 0
+            raise SystemExit("backup requires create or verify")
+        if command == "restore":
+            print(json.dumps(_restore(args), sort_keys=True))
+            return 0
+        if command == "tenant":
+            if args.tenant_command == "create":
+                print(json.dumps(_tenant_create(args), sort_keys=True))
+                return 0
+            raise SystemExit("tenant requires create")
         raise SystemExit(f"unknown command: {command}")
     except NetworkConfigurationError as exc:
         raise SystemExit(f"DoseHearth network error: {exc}") from None

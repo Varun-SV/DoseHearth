@@ -69,6 +69,9 @@ class MobileRegimen {
       doseUnit: requiredText(json, 'dose_unit'),
       homeTimezone: requiredText(json, 'home_timezone'),
       timezoneBehavior: requiredText(json, 'timezone_behavior'),
+      // Absent on a cached snapshot written before this field existed, and
+      // on an older server; false is the safe default -- it means "do not
+      // claim a travel timezone is missing", never a silently wrong time.
       travelContextUnresolved: json['travel_context_unresolved'] == true,
       allowedActions: (json['allowed_actions'] as List<Object?>?)?.whereType<String>().toList(),
       reminderPolicy: rawPolicy is Map<Object?, Object?>
@@ -91,6 +94,11 @@ class MobileRegimen {
   final String doseUnit;
   final String homeTimezone;
   final String timezoneBehavior;
+
+  /// The server's explicit statement that this active travel_local regimen
+  /// has no verified travel context covering right now. Never inferred from
+  /// an empty occurrence list: a PRN-only or not-yet-due rule also produces
+  /// no occurrences and needs no travel context at all.
   final bool travelContextUnresolved;
   final List<String>? allowedActions;
 

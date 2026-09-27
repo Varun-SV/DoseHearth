@@ -64,6 +64,8 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
     try {
       final DoseHearthDataApi api = _dataApiFactory(session.serverUrl);
       if (api is DoseHearthWriteApi) {
+        // `is` promotion doesn't carry across sibling interfaces implemented
+        // by the same class, so an explicit cast is needed here.
         final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
         await writeApi
             .disablePushSubscription(
@@ -136,6 +138,7 @@ class _LoginPage extends StatefulWidget {
 class _LoginPageState extends State<_LoginPage> {
   late final TextEditingController _server;
   final TextEditingController _login = TextEditingController();
+  final TextEditingController _household = TextEditingController();
   final TextEditingController _password = TextEditingController();
   bool _obscure = true;
 
@@ -149,6 +152,7 @@ class _LoginPageState extends State<_LoginPage> {
   void dispose() {
     _server.dispose();
     _login.dispose();
+    _household.dispose();
     _password.dispose();
     super.dispose();
   }
@@ -204,6 +208,7 @@ class _LoginPageState extends State<_LoginPage> {
       serverUrl: _server.text,
       loginName: _login.text,
       password: _password.text,
+      householdSlug: _household.text,
       allowInsecureHttp: allowInsecureHttp,
     );
     if (mounted && widget.controller.phase != AuthPhase.signedOut) _password.clear();
@@ -225,6 +230,8 @@ class _LoginPageState extends State<_LoginPage> {
                   TextField(key: const Key('server-url'), controller: _server, keyboardType: TextInputType.url, autocorrect: false, decoration: const InputDecoration(labelText: 'Server URL', prefixIcon: Icon(Icons.lock_outline_rounded))),
                   const SizedBox(height: 10),
                   TextField(key: const Key('login-name'), controller: _login, autocorrect: false, decoration: const InputDecoration(labelText: 'Login name', prefixIcon: Icon(Icons.person_outline_rounded))),
+                  const SizedBox(height: 10),
+                  TextField(key: const Key('household-slug'), controller: _household, autocorrect: false, decoration: const InputDecoration(labelText: 'Household identifier (shared servers)', prefixIcon: Icon(Icons.home_outlined))),
                   const SizedBox(height: 10),
                   TextField(
                     key: const Key('login-password'),

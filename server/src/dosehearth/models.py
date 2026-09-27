@@ -1,11 +1,8 @@
 """ORM models for the DoseHearth household server.
 
-These mirror ``db/schema.sql``, which remains the PostgreSQL reference for the
-row-level-security policies that enforce household isolation at the database
-layer. The tables backing document capture and AI extraction
-(``documents``, ``extracted_fields``, ``share_grants``) are intentionally not
-mapped here: that feature is not implemented, and mapping unused tables would
-reintroduce the scaffolding this MVP removes.
+These mirror the executable Alembic schema for SQLite and PostgreSQL. The
+PostgreSQL migration also installs row-level-security policies that enforce
+household isolation independently of request filtering.
 """
 
 from __future__ import annotations
@@ -31,6 +28,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from dosehearth.db import Base, ExactDecimal, UtcDateTime
+from dosehearth.secrets import EncryptedText
 
 PROFILE_TYPES = ("adult", "child", "dependent_adult", "pet")
 ROLES = ("manager", "member", "caregiver", "guest")
@@ -61,6 +59,30 @@ INVENTORY_RECONCILIATION_STATUSES = (
     "manually_reconciled",
 )
 TRANSACTION_TYPES = ("purchase", "consume", "adjust", "discard", "expire", "correction")
+DOCUMENT_TYPES = (
+    "prescription",
+    "packaging_label",
+    "discharge_instruction",
+    "lab_report",
+    "general_record",
+    "other",
+)
+DOCUMENT_STATUSES = (
+    "uploaded",
+    "processing",
+    "needs_review",
+    "reviewed",
+    "rejected",
+    "failed",
+)
+OCR_RUN_STATUSES = ("pending", "running", "succeeded", "failed")
+EXTRACTED_FIELD_STATUSES = ("pending", "confirmed", "corrected", "rejected")
+PRESCRIPTION_VERSION_STATUSES = ("draft", "approved", "activated", "rejected")
+BACKUP_RUN_STATUSES = ("running", "succeeded", "failed")
+BACKUP_RUN_KINDS = ("manual", "scheduled", "pre_upgrade", "restore_verification")
+OPERATIONAL_ALERT_STATUSES = ("open", "acknowledged", "resolved")
+SHARE_GRANT_STATUSES = ("active", "revoked", "expired")
+INTEROP_IMPORT_STATUSES = ("needs_review", "reviewed", "activated", "rejected")
 
 
 def _uuid() -> uuid.UUID:
@@ -73,36 +95,54 @@ def _now() -> datetime:
 
 class Household(Base):
     __tablename__ = "households"
+    __table_args__ = (UniqueConstraint("slug", name="households_slug_key"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    slug: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     default_locale: Mapped[str] = mapped_column(Text, nullable=False, default="en")
     default_timezone: Mapped[str] = mapped_column(Text, nullable=False, default="UTC")
     push_relay_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
-    reminders_advanced_through: Mapped[datetime | None] = mapped_column(
-        UtcDateTime, nullable=True
-    )
+    reminders_advanced_through: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
 
     profiles: Mapped[list[Profile]] = relationship(
         back_populates="household", cascade="all, delete-orphan"
     )
 
 
+class TenantDirectory(Base):
+    """Non-sensitive slug lookup used before a PostgreSQL RLS context exists."""
+
+    __tablename__ = "tenant_directory"
+    __table_args__ = (UniqueConstraint("slug", name="tenant_directory_slug_key"),)
+
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), primary_key=True
+    )
+    slug: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
 class Account(Base):
     __tablename__ = "accounts"
+    __table_args__ = (
+        UniqueConstraint("household_id", "login_name", name="accounts_household_login_name_key"),
+        Index("accounts_household_idx", "household_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
-    login_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    login_name: Mapped[str] = mapped_column(String(255), nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     display_name: Mapped[str] = mapped_column(Text, nullable=False)
     disabled_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     # Set when a manager creates or resets an account. The holder can sign in
     # but may do nothing else until they choose their own password, so a
     # manager-chosen secret is never a lasting credential.
-    password_reset_required: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False
-    )
+    password_reset_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
     memberships: Mapped[list[Membership]] = relationship(
@@ -161,6 +201,10 @@ class AuthSession(Base):
         ForeignKey("households.id", ondelete="CASCADE"), nullable=False
     )
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    # Browser sessions authenticate with an HttpOnly cookie. A separate
+    # synchronizer token protects unsafe cookie-authenticated requests from
+    # cross-site request forgery; bearer/mobile sessions leave this null.
+    csrf_token_hash: Mapped[str | None] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     # Shown when listing sessions, so someone can recognise which device to
@@ -172,6 +216,20 @@ class AuthSession(Base):
     def is_usable(self, at: datetime | None = None) -> bool:
         moment = at or _now()
         return self.revoked_at is None and self.expires_at > moment
+
+
+class SessionTokenDirectory(Base):
+    """Opaque session-token routing outside RLS; carries no account details."""
+
+    __tablename__ = "session_token_directory"
+    __table_args__ = (
+        UniqueConstraint("auth_session_id", name="session_token_directory_auth_session_key"),
+    )
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    household_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    auth_session_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
 
 
 class LoginAttempt(Base):
@@ -188,8 +246,9 @@ class LoginAttempt(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
-    # Stored lowercased so casing cannot be used to sidestep the limit. This is
-    # the name as submitted, which may not correspond to a real account.
+    # These columns contain keyed SHA-256 identities, never the submitted
+    # login name or network address. They remain outside RLS so the throttle
+    # can run before a request has established its household context.
     login_name: Mapped[str] = mapped_column(String(255), nullable=False)
     client_ip: Mapped[str | None] = mapped_column(String(64))
     successful: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -269,15 +328,16 @@ class Regimen(Base):
     )
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id"), nullable=False)
     medication_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("medications.id"), nullable=False)
+    prescription_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("prescription_versions.id")
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     instructions_as_written: Mapped[str | None] = mapped_column(Text)
     schedule_rule: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False)
     # Reminder delivery is administrative policy entered by the household,
     # not a clinical recommendation. Keeping it with the immutable regimen
     # version makes a historical escalation explainable.
-    reminder_policy: Mapped[dict[str, Any]] = mapped_column(
-        SaJSON, nullable=False, default=dict
-    )
+    reminder_policy: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
     # None means every DoseResolution value is permitted, matching the
     # historical behavior before this restriction existed.
     allowed_actions: Mapped[list[str] | None] = mapped_column(SaJSON)
@@ -306,9 +366,7 @@ class RoutineAnchor(Base):
     """A profile's planned meal/bedtime/custom routine time."""
 
     __tablename__ = "routine_anchors"
-    __table_args__ = (
-        Index("routine_anchors_household_profile_idx", "household_id", "profile_id"),
-    )
+    __table_args__ = (Index("routine_anchors_household_profile_idx", "household_id", "profile_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
     household_id: Mapped[uuid.UUID] = mapped_column(
@@ -488,9 +546,7 @@ class DoseEvent(Base):
     nominal_slot: Mapped[str | None] = mapped_column(String(255))
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
-    supersedes_event_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("dose_events.id")
-    )
+    supersedes_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("dose_events.id"))
     inventory_status: Mapped[str] = mapped_column(
         String(48), nullable=False, default="not_required"
     )
@@ -580,9 +636,7 @@ class ReminderState(Base):
 
     __tablename__ = "reminder_states"
     __table_args__ = (
-        UniqueConstraint(
-            "household_id", "occurrence_id", name="reminder_states_occurrence_key"
-        ),
+        UniqueConstraint("household_id", "occurrence_id", name="reminder_states_occurrence_key"),
         CheckConstraint(
             "status IN ('pending', 'due', 'snoozed', 'escalation_due', "
             "'notified', 'acknowledged', 'resolved')",
@@ -617,9 +671,7 @@ class CaregiverAlert(Base):
 
     __tablename__ = "caregiver_alerts"
     __table_args__ = (
-        UniqueConstraint(
-            "household_id", "occurrence_id", name="caregiver_alerts_occurrence_key"
-        ),
+        UniqueConstraint("household_id", "occurrence_id", name="caregiver_alerts_occurrence_key"),
         CheckConstraint(
             "status IN ('open', 'acknowledged', 'resolved')",
             name="caregiver_alerts_status_check",
@@ -657,10 +709,9 @@ class PushSubscription(Base):
         UniqueConstraint(
             "household_id", "account_id", "device_id", name="push_subscriptions_device_key"
         ),
-        CheckConstraint(
-            "platform IN ('android', 'ios')", name="push_subscriptions_platform_check"
-        ),
+        CheckConstraint("platform IN ('android', 'ios')", name="push_subscriptions_platform_check"),
         Index("push_subscriptions_household_idx", "household_id"),
+        Index("push_subscriptions_auth_session_idx", "auth_session_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
@@ -669,6 +720,13 @@ class PushSubscription(Base):
     )
     account_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    # A provider token is authority delegated by one signed-in device. Keep
+    # that authority bounded by the login session that performed the relay
+    # exchange; legacy rows are nullable only so the migration can fail them
+    # closed and require registration again.
+    auth_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("auth_sessions.id", ondelete="CASCADE")
     )
     device_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     platform: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -696,18 +754,18 @@ class NotificationSettings(Base):
     )
     relay_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="disabled")
     relay_url: Mapped[str | None] = mapped_column(Text)
-    relay_token: Mapped[str | None] = mapped_column(Text)
+    relay_token: Mapped[str | None] = mapped_column(EncryptedText)
     smtp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     smtp_host: Mapped[str | None] = mapped_column(String(255))
     smtp_port: Mapped[int] = mapped_column(Integer, nullable=False, default=587)
     smtp_security: Mapped[str] = mapped_column(String(16), nullable=False, default="starttls")
     smtp_username: Mapped[str | None] = mapped_column(Text)
-    smtp_password: Mapped[str | None] = mapped_column(Text)
+    smtp_password: Mapped[str | None] = mapped_column(EncryptedText)
     smtp_from_address: Mapped[str | None] = mapped_column(String(320))
     smtp_recipients: Mapped[list[str]] = mapped_column(SaJSON, nullable=False, default=list)
     webhook_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     webhook_url: Mapped[str | None] = mapped_column(Text)
-    webhook_secret: Mapped[str | None] = mapped_column(Text)
+    webhook_secret: Mapped[str | None] = mapped_column(EncryptedText)
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
 
@@ -727,9 +785,7 @@ class NotificationDelivery(Base):
             "status IN ('pending', 'delivered', 'failed', 'cancelled')",
             name="notification_deliveries_status_check",
         ),
-        Index(
-            "notification_deliveries_pending_idx", "status", "next_attempt_at"
-        ),
+        Index("notification_deliveries_pending_idx", "status", "next_attempt_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
@@ -798,12 +854,326 @@ class AiSettings(Base):
         ForeignKey("households.id", ondelete="CASCADE"), primary_key=True
     )
     base_url: Mapped[str | None] = mapped_column(Text)
-    api_key: Mapped[str | None] = mapped_column(Text)
+    api_key: Mapped[str | None] = mapped_column(EncryptedText)
     ocr_model: Mapped[str | None] = mapped_column(Text)
     vision_model: Mapped[str | None] = mapped_column(Text)
     text_model: Mapped[str | None] = mapped_column(Text)
     request_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class Document(Base):
+    """Immutable encrypted source material owned by one profile."""
+
+    __tablename__ = "documents"
+    __table_args__ = (
+        CheckConstraint(
+            "document_type IN ('prescription', 'packaging_label', "
+            "'discharge_instruction', 'lab_report', 'general_record', 'other')",
+            name="documents_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('uploaded', 'processing', 'needs_review', 'reviewed', "
+            "'rejected', 'failed')",
+            name="documents_status_check",
+        ),
+        UniqueConstraint("household_id", "profile_id", "sha256", name="documents_profile_hash_key"),
+        UniqueConstraint("storage_key", name="documents_storage_key_key"),
+        Index("documents_household_profile_idx", "household_id", "profile_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    document_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="uploaded")
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    locale: Mapped[str | None] = mapped_column(String(32))
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class OcrRun(Base):
+    """One reproducible extraction attempt; output never mutates a regimen."""
+
+    __tablename__ = "ocr_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'succeeded', 'failed')",
+            name="ocr_runs_status_check",
+        ),
+        Index("ocr_runs_household_document_idx", "household_id", "document_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    engine: Mapped[str] = mapped_column(String(64), nullable=False)
+    engine_version: Mapped[str] = mapped_column(String(120), nullable=False)
+    model_id: Mapped[str | None] = mapped_column(String(512))
+    locale: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    raw_text: Mapped[str | None] = mapped_column(EncryptedText)
+    provenance: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
+    error_code: Mapped[str | None] = mapped_column(String(80))
+    error_detail: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class ExtractedField(Base):
+    """Field proposal with geometry, provenance, confidence, and review state."""
+
+    __tablename__ = "extracted_fields"
+    __table_args__ = (
+        CheckConstraint(
+            "review_status IN ('pending', 'confirmed', 'corrected', 'rejected')",
+            name="extracted_fields_review_status_check",
+        ),
+        Index("extracted_fields_household_document_idx", "household_id", "document_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    ocr_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("ocr_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    field_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    candidate: Mapped[Any] = mapped_column(SaJSON, nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    bounding_box: Mapped[dict[str, Any] | None] = mapped_column(SaJSON)
+    confidence: Mapped[Decimal | None] = mapped_column(ExactDecimal)
+    model_id: Mapped[str | None] = mapped_column(String(512))
+    model_version: Mapped[str | None] = mapped_column(String(120))
+    warnings: Mapped[list[str]] = mapped_column(SaJSON, nullable=False, default=list)
+    review_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    reviewed_value: Mapped[Any | None] = mapped_column(SaJSON)
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class PrescriptionVersion(Base):
+    """Immutable manager-approved projection of a prescription source."""
+
+    __tablename__ = "prescription_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft', 'approved', 'activated', 'rejected')",
+            name="prescription_versions_status_check",
+        ),
+        UniqueConstraint(
+            "household_id",
+            "profile_id",
+            "version_number",
+            name="prescription_versions_profile_version_key",
+        ),
+        Index("prescription_versions_household_profile_idx", "household_id", "profile_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    reviewed_fields: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    approved_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    activated_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class BackupSettings(Base):
+    """Encrypted scheduled-backup configuration for one household."""
+
+    __tablename__ = "backup_settings"
+
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=24)
+    retention_count: Mapped[int] = mapped_column(Integer, nullable=False, default=14)
+    local_directory: Mapped[str | None] = mapped_column(Text)
+    encryption_passphrase: Mapped[str | None] = mapped_column(EncryptedText)
+    webdav_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    webdav_url: Mapped[str | None] = mapped_column(Text)
+    webdav_username: Mapped[str | None] = mapped_column(Text)
+    webdav_password: Mapped[str | None] = mapped_column(EncryptedText)
+    s3_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    s3_endpoint: Mapped[str | None] = mapped_column(Text)
+    s3_bucket: Mapped[str | None] = mapped_column(String(255))
+    s3_prefix: Mapped[str] = mapped_column(String(512), nullable=False, default="dosehearth")
+    s3_region: Mapped[str] = mapped_column(String(64), nullable=False, default="us-east-1")
+    s3_access_key: Mapped[str | None] = mapped_column(EncryptedText)
+    s3_secret_key: Mapped[str | None] = mapped_column(EncryptedText)
+    next_run_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    last_run_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class BackupRun(Base):
+    """Durable creation, upload, and disposable-restore evidence."""
+
+    __tablename__ = "backup_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'failed')",
+            name="backup_runs_status_check",
+        ),
+        CheckConstraint(
+            "kind IN ('manual', 'scheduled', 'pre_upgrade', 'restore_verification')",
+            name="backup_runs_kind_check",
+        ),
+        Index("backup_runs_household_started_idx", "household_id", "started_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    backup_name: Mapped[str | None] = mapped_column(String(255))
+    local_path: Mapped[str | None] = mapped_column(Text)
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    schema_revision: Mapped[str | None] = mapped_column(String(64))
+    destinations: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
+    restore_verified_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    error_code: Mapped[str | None] = mapped_column(String(80))
+    error_detail: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    completed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+
+
+class OperationalAlert(Base):
+    """Non-clinical Attention item, such as failed backup verification."""
+
+    __tablename__ = "operational_alerts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open', 'acknowledged', 'resolved')",
+            name="operational_alerts_status_check",
+        ),
+        Index("operational_alerts_household_status_idx", "household_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="open")
+    summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_type: Mapped[str | None] = mapped_column(String(64))
+    source_id: Mapped[uuid.UUID | None] = mapped_column()
+    acknowledged_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    resolved_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, nullable=False, default=_now, onupdate=_now
+    )
+
+
+class ShareGrant(Base):
+    """Expiring read-only projection; the clear token is never stored."""
+
+    __tablename__ = "share_grants"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'revoked', 'expired')",
+            name="share_grants_status_check",
+        ),
+        UniqueConstraint("token_hash", name="share_grants_token_hash_key"),
+        Index("share_grants_household_profile_idx", "household_id", "profile_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    categories: Mapped[list[str]] = mapped_column(SaJSON, nullable=False)
+    projection: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+
+
+class ShareTokenDirectory(Base):
+    """Opaque-token routing record outside tenant RLS; contains no projection."""
+
+    __tablename__ = "share_token_directory"
+    __table_args__ = (UniqueConstraint("share_grant_id", name="share_token_directory_grant_key"),)
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    household_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    share_grant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+
+
+class InteropImport(Base):
+    """FHIR/import payload retained as an encrypted review draft."""
+
+    __tablename__ = "interop_imports"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('needs_review', 'reviewed', 'activated', 'rejected')",
+            name="interop_imports_status_check",
+        ),
+        Index("interop_imports_household_profile_idx", "household_id", "profile_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    adapter: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="needs_review")
+    source_payload: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    proposed_fields: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False, default=dict)
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
 
 class AuditEvent(Base):

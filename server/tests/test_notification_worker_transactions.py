@@ -50,6 +50,14 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     monkeypatch.setenv("DOSEHEARTH_REMINDER_WORKER", "false")
     engine = db.create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'dosehearth.sqlite3'}")
     db.configure(engine)
+    # These tests exercise transaction boundaries through MockTransport, not
+    # live DNS. Pin the synthetic .test hostname to a public test address so
+    # outbound interception stays independent of a resolver or network.
+    monkeypatch.setattr(
+        notification_delivery,
+        "resolve_pinned_address",
+        lambda _hostname, _port: "1.1.1.1",
+    )
 
     from dosehearth.api import app
 

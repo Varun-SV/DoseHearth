@@ -25,6 +25,10 @@
   <key>FirebaseMessagingAutoInitEnabled</key><false/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DoseHearth connects to the household medication server you choose on your local network.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>DoseHearth uses the camera only when you choose to capture a prescription or household health document.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>DoseHearth reads only the image you choose for medication document review.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key><true/>

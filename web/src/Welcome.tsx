@@ -21,9 +21,11 @@ function guessTimezone(): string {
 
 export function Welcome({
   configured,
+  deploymentMode,
   onAuthenticated,
 }: {
   configured: boolean;
+  deploymentMode: "single_household" | "multi_household";
   onAuthenticated: (session: Session) => void;
 }) {
   return (
@@ -41,9 +43,15 @@ export function Welcome({
         </div>
 
         {configured ? (
-          <LoginForm onAuthenticated={onAuthenticated} />
+          <LoginForm
+            multiHousehold={deploymentMode === "multi_household"}
+            onAuthenticated={onAuthenticated}
+          />
         ) : (
-          <SetupForm onAuthenticated={onAuthenticated} />
+          <SetupForm
+            multiHousehold={deploymentMode === "multi_household"}
+            onAuthenticated={onAuthenticated}
+          />
         )}
 
         <p className="welcome-footnote">
@@ -55,7 +63,14 @@ export function Welcome({
   );
 }
 
-function LoginForm({ onAuthenticated }: { onAuthenticated: (session: Session) => void }) {
+function LoginForm({
+  multiHousehold,
+  onAuthenticated,
+}: {
+  multiHousehold: boolean;
+  onAuthenticated: (session: Session) => void;
+}) {
+  const [householdSlug, setHouseholdSlug] = useState("");
   const [loginName, setLoginName] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +81,7 @@ function LoginForm({ onAuthenticated }: { onAuthenticated: (session: Session) =>
     setBusy(true);
     setError(null);
     try {
-      const session = await api.login(loginName, password);
+      const session = await api.login(loginName, password, householdSlug);
       storeToken(session.access_token);
       onAuthenticated(session);
     } catch (caught) {
@@ -80,6 +95,21 @@ function LoginForm({ onAuthenticated }: { onAuthenticated: (session: Session) =>
     <form onSubmit={submit} className="welcome-form">
       <h1>Sign in</h1>
       <p className="welcome-lead">Use the account your household manager created.</p>
+
+      {multiHousehold && (
+        <>
+          <label htmlFor="household-identifier">Household identifier</label>
+          <input
+            id="household-identifier"
+            value={householdSlug}
+            onChange={(event) => setHouseholdSlug(event.target.value.toLowerCase())}
+            autoComplete="organization"
+            pattern="[a-z0-9][a-z0-9-]*[a-z0-9]"
+            minLength={3}
+            required
+          />
+        </>
+      )}
 
       <label htmlFor="login-name">Login name</label>
       <input
@@ -113,8 +143,15 @@ function LoginForm({ onAuthenticated }: { onAuthenticated: (session: Session) =>
   );
 }
 
-function SetupForm({ onAuthenticated }: { onAuthenticated: (session: Session) => void }) {
+function SetupForm({
+  multiHousehold,
+  onAuthenticated,
+}: {
+  multiHousehold: boolean;
+  onAuthenticated: (session: Session) => void;
+}) {
   const [householdName, setHouseholdName] = useState("");
+  const [householdSlug, setHouseholdSlug] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [loginName, setLoginName] = useState("");
   const [password, setPassword] = useState("");
@@ -133,6 +170,7 @@ function SetupForm({ onAuthenticated }: { onAuthenticated: (session: Session) =>
     try {
       const session = await api.runSetup({
         household_name: householdName,
+        household_slug: householdSlug || null,
         default_timezone: guessTimezone(),
         manager_login_name: loginName,
         manager_display_name: displayName,
@@ -161,6 +199,21 @@ function SetupForm({ onAuthenticated }: { onAuthenticated: (session: Session) =>
         onChange={(event) => setHouseholdName(event.target.value)}
         required
       />
+
+      {multiHousehold && (
+        <>
+          <label htmlFor="setup-household-identifier">Household identifier</label>
+          <input
+            id="setup-household-identifier"
+            value={householdSlug}
+            onChange={(event) => setHouseholdSlug(event.target.value.toLowerCase())}
+            pattern="[a-z0-9][a-z0-9-]*[a-z0-9]"
+            minLength={3}
+            required
+          />
+          <small className="field-hint">Used with the login name on a shared server.</small>
+        </>
+      )}
 
       <label htmlFor="display-name">Your name</label>
       <input

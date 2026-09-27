@@ -18,9 +18,11 @@ from dosehearth.db import get_db
 from dosehearth.models import (
     AuditEvent,
     CaregiverAlert,
+    Document,
     DoseEvent,
     Household,
     Medication,
+    PrescriptionVersion,
     Profile,
     Regimen,
     ReminderInteraction,
@@ -52,6 +54,14 @@ MOBILE_AUDIT_TARGET_TYPES = (
     "routine_anchor",
     "routine_event",
     "travel_context",
+    # Document and prescription mutations change what the mobile Records
+    # view shows, so they have to move this token too. Without them a
+    # device that polls the revision to decide whether to refetch keeps
+    # showing a stale document list after an upload, a field review, or a
+    # prescription draft/approval, until some unrelated mutation happens
+    # to bump the counter.
+    "document",
+    "prescription_version",
 )
 
 
@@ -101,6 +111,14 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             TravelContext.household_id == principal.household_id,
             TravelContext.profile_id.in_(profile_scope),
         )
+        document_ids = select(Document.id).where(
+            Document.household_id == principal.household_id,
+            Document.profile_id.in_(profile_scope),
+        )
+        prescription_version_ids = select(PrescriptionVersion.id).where(
+            PrescriptionVersion.household_id == principal.household_id,
+            PrescriptionVersion.profile_id.in_(profile_scope),
+        )
         visible_target = or_(
             and_(AuditEvent.target_type == "profile", AuditEvent.target_id.in_(profile_scope)),
             and_(AuditEvent.target_type == "regimen", AuditEvent.target_id.in_(regimen_ids)),
@@ -132,6 +150,25 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             and_(
                 AuditEvent.target_type == "travel_context",
                 AuditEvent.target_id.in_(travel_context_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "document",
+                AuditEvent.target_id.in_(document_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "prescription_version",
+                AuditEvent.target_id.in_(prescription_version_ids),
+            ),
+            # A scoped (non-manager) caller's own capability/profile grants
+            # are audited against "account", not a profile, so they are
+            # invisible to the profile-scoped clauses above. Without this,
+            # a manager revoking or narrowing this account's access (e.g.
+            # dropping view_inventory) leaves the token unchanged, and a
+            # concurrent fan-out sync can accept a mixed-authorization
+            # snapshot spanning the change.
+            and_(
+                AuditEvent.target_type == "account",
+                AuditEvent.target_id == principal.account_id,
             ),
         )
         count = session.scalar(

@@ -159,7 +159,7 @@ export function NotificationSettingsPanel() {
             </select>
           </label>
           <label>Relay endpoint
-            <input type="url" value={draft.relayUrl} onChange={(event) => update({ relayUrl: event.target.value })} placeholder="https://relay.example/v1/wake" disabled={draft.relayMode === "disabled"} />
+            <input type="url" value={draft.relayUrl} onChange={(event) => update({ relayUrl: event.target.value })} placeholder="https://relay.example/v1/relay" disabled={draft.relayMode === "disabled"} />
           </label>
           <label>Replace relay token
             <input type="password" value={draft.relayToken} onChange={(event) => update({ relayToken: event.target.value, clearRelayToken: false })} autoComplete="new-password" placeholder={settings.relay_token_configured ? "Stored — enter to replace" : "Bearer token (optional)"} disabled={draft.relayMode === "disabled"} />

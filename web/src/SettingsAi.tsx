@@ -454,20 +454,18 @@ export function AiProviderSection() {
 
       <SettingsCard
         title="Document capture and extraction"
-        capability="planned"
-        description="The pipeline that would consume these models is not built yet."
+        capability="configurable"
+        description="The document workstation uses local OCR first and can optionally request structured proposals here."
       >
         <p className="set-prose">
-          Configuring a provider here does not enable document capture. Capture, OCR extraction,
-          and the review queue are still unimplemented, so nothing currently sends documents to
-          the configured endpoint.
+          Upload encrypted originals from Records & sharing. Local OCR records source regions,
+          engine provenance, and warnings. When a structured model is enabled, only document text
+          and the configured request are sent to that operator-selected endpoint.
         </p>
         <p className="set-prose">
-          The documented fallback for when that pipeline exists: fall back to conventional/local
-          OCR wherever it can safely continue, require human review, and queue work that
-          genuinely needs the configured model rather than guessing or discarding it. OCR and
-          models propose data only — reviewed source material and deterministic medication rules
-          remain authoritative.
+          Provider failure falls back to conventional/local OCR wherever it can safely continue.
+          OCR and models propose data only: every field is reviewed, an immutable prescription
+          version is approved, and a deterministic schedule is previewed before activation.
         </p>
       </SettingsCard>
     </div>

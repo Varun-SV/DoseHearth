@@ -138,6 +138,7 @@ class MobileDataController extends ChangeNotifier {
   bool _pushRegistered = false;
   StreamSubscription<void>? _pushWakeSubscription;
   StreamSubscription<String>? _pushTokenSubscription;
+  Timer? _capabilityExpiryTimer;
 
   bool get loading => _loading;
   bool get syncing => _syncing;
@@ -149,7 +150,10 @@ class MobileDataController extends ChangeNotifier {
       Set<String>.unmodifiable(_queuedOccurrenceIds);
   bool? get notificationsAuthorized => _notificationsAuthorized;
   bool? get exactSchedulingAvailable => _exactSchedulingAvailable;
-  bool get canResolveDoses => session.role != 'guest';
+  bool canResolveDoseFor(String profileId) =>
+      session.role != 'guest' &&
+      (session.profileScope.householdWide ||
+          session.profileScope.allows(profileId, 'log_dose', 'doses'));
   List<MobileDoseSyncConflict> get doseConflicts =>
       List<MobileDoseSyncConflict>.unmodifiable(_doseConflicts.values);
   List<MobileReminderSyncConflict> get reminderConflicts =>
@@ -169,6 +173,7 @@ class MobileDataController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _capabilityExpiryTimer?.cancel();
     unawaited(_pushWakeSubscription?.cancel());
     unawaited(_pushTokenSubscription?.cancel());
     unawaited(_pushTokenGateway?.dispose());
@@ -237,7 +242,230 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
+  /// Restrict a snapshot to [allowed], dropping every record belonging to a
+  /// profile outside it. Used both when a scoped sync lands and when a
+  /// delegated grant expires on a device that may be offline.
+  MobileSnapshot _scopedToProfiles(MobileSnapshot source, Set<String> allowed) {
+    final List<MobileRegimen> regimens = source.regimens
+        .where((MobileRegimen item) => allowed.contains(item.profileId))
+        .toList();
+    final List<MobileScheduledDose> today = source.today
+        .where((MobileScheduledDose item) => allowed.contains(item.profileId))
+        .toList();
+    // A caregiver can be granted inventory access (view_inventory) without
+    // schedule access, so the server can authorize stock lots for medications
+    // that never appear in this account's regimens or today's schedule.
+    // Deriving medicationIds from schedule collections alone would then filter
+    // those lots (and their medication metadata) back out even though the
+    // server already scoped them correctly for this account.
+    final Set<String> medicationIds = <String>{
+      ...regimens.map((MobileRegimen item) => item.medicationId),
+      ...today.map((MobileScheduledDose item) => item.medicationId),
+      ...source.stockLots.map((MobileStockLot item) => item.medicationId),
+    };
+    return MobileSnapshot(
+      householdId: source.householdId,
+      syncedAt: source.syncedAt,
+      profiles: List<MobileProfile>.unmodifiable(
+        source.profiles.where((MobileProfile item) => allowed.contains(item.id)),
+      ),
+      medications: List<MobileMedication>.unmodifiable(
+        source.medications
+            .where((MobileMedication item) => medicationIds.contains(item.id)),
+      ),
+      regimens: List<MobileRegimen>.unmodifiable(regimens),
+      today: List<MobileScheduledDose>.unmodifiable(today),
+      doseHistory: List<MobileDoseRecord>.unmodifiable(
+        source.doseHistory
+            .where((MobileDoseRecord item) => allowed.contains(item.profileId)),
+      ),
+      stockLots: List<MobileStockLot>.unmodifiable(
+        source.stockLots.where(
+          (MobileStockLot item) => medicationIds.contains(item.medicationId),
+        ),
+      ),
+      caregiverInbox: List<MobileCaregiverAlert>.unmodifiable(
+        source.caregiverInbox
+            .where((MobileCaregiverAlert item) => allowed.contains(item.profileId)),
+      ),
+      todayUnavailableReason: source.todayUnavailableReason,
+    );
+  }
+
+  /// Profiles this account still holds at least one unexpired capability on.
+  /// A grant whose own `expiresAt` has passed contributes nothing, which is
+  /// what makes an expiry narrow the visible scope rather than end the
+  /// session.
+  Set<String> _profilesWithLiveCapability() {
+    if (session.profileScope.householdWide) {
+      return session.profileScope.profileIdSet;
+    }
+    final DateTime now = DateTime.now().toUtc();
+    return <String>{
+      for (final ProfileCapability capability in session.profileScope.capabilities)
+        if (capability.expiresAt == null || capability.expiresAt!.isAfter(now))
+          capability.profileId,
+    };
+  }
+
+  /// One delegated grant reaching its own `expiresAt` is not a sign-out.
+  ///
+  /// The session token and every other grant remain valid, so this narrows
+  /// the cached scope instead of ending the session: records for the lapsed
+  /// profiles are dropped from memory and re-committed out of the encrypted
+  /// cache, and their native reminders are cancelled so the device stops
+  /// alerting for a profile it may no longer display. The cache is rewritten
+  /// as one whole generation rather than having rows deleted from it, which
+  /// is what keeps the single-envelope commit point intact -- a partial
+  /// delete is exactly how a stale row resurrects a record a newer write
+  /// removed.
+  Future<void> _handleCapabilityExpiry() async {
+    if (!_valid) return;
+    // A household-wide session has no per-profile grants to lapse, and its
+    // profileIds list is empty by construction -- narrowing against it would
+    // erase a manager's whole cache. The expiry timer never arms in that mode;
+    // this guard keeps that from being the only thing standing between a
+    // future caller and that outcome.
+    if (session.profileScope.householdWide) return;
+    final Set<String> live = _profilesWithLiveCapability();
+    MobileSnapshot? current = _snapshot;
+    if (current == null) {
+      try {
+        current = await _cache.load(session);
+      } on Object {
+        current = null;
+      }
+      if (!_valid) return;
+    }
+    if (current == null) {
+      // Nothing in memory and nothing readable from the cache -- it failed to
+      // decrypt, or this is a cold start with no saved generation. Native
+      // reminders can still be installed from a previous run, and without a
+      // snapshot there is no way to tell which of them belong to the lapsed
+      // grant. Fail closed and remove all of them: a reminder left firing for
+      // a profile this account may no longer be allowed to see is the one
+      // outcome that is never acceptable, and the next successful sync
+      // rebuilds the survivors from the narrowed scope.
+      _snapshot = null;
+      _usingCachedData = false;
+      _snapshotPersisted = false;
+      try {
+        await _reminderGateway?.clearAllReminderState();
+      } on Object {
+        // Best effort. The visible snapshot is empty either way.
+      }
+      try {
+        await _cache.clear(session);
+      } on Object {
+        // A cache that could not be read cannot be narrowed either. Clearing
+        // it stops a later readable generation from restoring exactly what
+        // the lapsed grant used to authorize.
+      }
+      _message =
+          'A delegated access grant expired. Reconnect to reload what is still authorized.';
+      _notify();
+      if (!_valid) return;
+      _scheduleCapabilityExpiryTransition();
+      return;
+    }
+    {
+      final Set<String> lapsed = <String>{
+        for (final MobileProfile profile in current.profiles)
+          if (!live.contains(profile.id)) profile.id,
+      };
+      if (lapsed.isNotEmpty) {
+        // Cancel before narrowing the snapshot: these are the only records
+        // that still name the occurrences whose alarms must go away.
+        for (final MobileScheduledDose dose in current.today) {
+          if (!lapsed.contains(dose.profileId)) continue;
+          try {
+            await _reminderGateway?.cancelOccurrence(dose.occurrenceId);
+          } on Object {
+            // Best effort: the snapshot narrowing below still blocks display,
+            // and a later replaceSchedule rebuilds from the narrowed set.
+          }
+        }
+        if (!_valid) return;
+      }
+      final MobileSnapshot narrowed = _scopedToProfiles(current, live);
+      _snapshot = narrowed;
+      _message = 'A delegated access grant expired. Showing only what is still authorized.';
+      _notify();
+      try {
+        await _cache.save(session, narrowed, stillValid: () => _valid);
+      } on Object {
+        // The in-memory view is already narrowed, which is what governs
+        // display; a failed rewrite is retried by the next successful sync.
+      }
+      if (!_valid) return;
+    }
+    // A later grant may still be pending its own deadline.
+    _scheduleCapabilityExpiryTransition();
+  }
+
+  /// A delegated caregiver/guest's cached data is only as trustworthy as
+  /// their narrowest still-active grant. Their session token can outlive an
+  /// individual profile capability by design (grants are revocable
+  /// independent of sign-out), so a device left offline past that grant's
+  /// own `expiresAt` must stop treating the cached schedule, dose history,
+  /// and inventory it already downloaded as still authorized -- the same
+  /// fail-closed transition a rejected session already gets.
+  DateTime? _earliestCapabilityExpiry() {
+    if (session.profileScope.householdWide) return null;
+    DateTime? earliest;
+    for (final ProfileCapability capability in session.profileScope.capabilities) {
+      final DateTime? expiresAt = capability.expiresAt;
+      if (expiresAt == null) continue;
+      if (earliest == null || expiresAt.isBefore(earliest)) {
+        earliest = expiresAt;
+      }
+    }
+    return earliest;
+  }
+
+  /// Only schedules for a deadline still ahead. A deadline already in the
+  /// past is handled by [initialize] itself, which must await the narrowing
+  /// (rewriting the cache) before it goes on to read that same cache back --
+  /// a Timer fired here with `unawaited` would race that read and could
+  /// lose, leaving the stale snapshot loaded anyway.
+  void _scheduleCapabilityExpiryTransition() {
+    _capabilityExpiryTimer?.cancel();
+    if (session.profileScope.householdWide) return;
+    // The earliest deadline *still ahead*, not the earliest overall. Once one
+    // grant has lapsed its timestamp stays in the scope, so scheduling from
+    // the global earliest would keep resolving to that past instant and never
+    // arm again -- a second grant expiring later would then never narrow the
+    // cache while the app stayed open. (The old behaviour ended the session,
+    // so there was never a next deadline to arm for.)
+    final DateTime now = DateTime.now().toUtc();
+    DateTime? next;
+    for (final ProfileCapability capability in session.profileScope.capabilities) {
+      final DateTime? expiresAt = capability.expiresAt;
+      if (expiresAt == null || !expiresAt.isAfter(now)) continue;
+      if (next == null || expiresAt.isBefore(next)) next = expiresAt;
+    }
+    if (next == null) return;
+    _capabilityExpiryTimer = Timer(next.difference(now), () {
+      unawaited(_handleCapabilityExpiry());
+    });
+  }
+
   Future<void> initialize({Future<void> Function()? onCacheReady}) async {
+    final DateTime? earliestCapabilityExpiry = _earliestCapabilityExpiry();
+    if (earliestCapabilityExpiry != null &&
+        !earliestCapabilityExpiry.isAfter(DateTime.now().toUtc())) {
+      // The device was offline (or simply closed) when a delegated grant's
+      // own deadline passed; a background Timer would never have fired for
+      // that case, so catch it here instead, before the cache this
+      // controller is about to read back could still hold what that grant
+      // used to authorize. Awaiting is the point: the narrowed generation
+      // must be committed before the load below reads it. The handler
+      // re-arms the timer for whichever grant expires next.
+      await _handleCapabilityExpiry();
+      if (!_valid) return;
+    } else {
+      _scheduleCapabilityExpiryTransition();
+    }
     _listenForPushChanges();
     await _loadQueuedOutboxState();
     if (!_valid) return;
@@ -277,17 +505,6 @@ class MobileDataController extends ChangeNotifier {
     if (wasOffline && !value) await refresh();
   }
 
-  bool _needsVerifiedTravelTimezone(List<MobileRegimen> regimens) {
-    final Set<String>? allowed = session.profileScope.householdWide
-        ? null
-        : session.profileScope.profileIdSet;
-    return regimens.any(
-      (MobileRegimen item) =>
-          item.travelContextUnresolved &&
-          (allowed == null || allowed.contains(item.profileId)),
-    );
-  }
-
   Future<_SyncCandidate> _readCandidate(
     DoseHearthDataApi api,
     String token,
@@ -309,8 +526,23 @@ class MobileDataController extends ChangeNotifier {
     final List<MobileRegimen> regimens = base[2] as List<MobileRegimen>;
     final List<MobileScheduledDose> today =
         await _requestForSync<List<MobileScheduledDose>>(api.today(token));
+    // The server omits travel-local occurrences from the schedule until a
+    // verified travel context exists for the relevant window, rather than
+    // guessing from the phone's own transient timezone, and says so
+    // explicitly per regimen. Take that statement rather than inferring it
+    // from an empty Today list: a PRN-only rule, a future-dated
+    // specific-date rule and a routine-relative rule with no anchor event
+    // yet all legitimately produce no occurrence in this horizon, so the
+    // old absence test told people to add a travel timezone they had
+    // already verified.
+    final bool hasUnverifiedTravelLocal = regimens.any(
+      (MobileRegimen item) => item.travelContextUnresolved,
+    );
+    // `is` type promotion only narrows within a subtype hierarchy: it does
+    // not carry across sibling interfaces implemented by the same class,
+    // so an explicit cast is needed to call a DoseHearthWriteApi member.
     final List<MobileCaregiverAlert> caregiverInbox =
-        api is DoseHearthWriteApi && session.role == 'manager'
+        api is DoseHearthWriteApi && session.role != 'guest'
             ? await _requestForSync<List<MobileCaregiverAlert>>(
                 (api as DoseHearthWriteApi).caregiverInbox(token),
               )
@@ -324,7 +556,7 @@ class MobileDataController extends ChangeNotifier {
       doseHistory: base[3] as List<MobileDoseRecord>,
       stockLots: base[4] as List<MobileStockLot>,
       caregiverInbox: caregiverInbox,
-      todayUnavailableReason: _needsVerifiedTravelTimezone(regimens)
+      todayUnavailableReason: hasUnverifiedTravelLocal
           ? 'Some travel-local doses require a verified travel timezone before '
               'they can be shown here. Add a travel timezone to see them.'
           : null,
@@ -368,55 +600,21 @@ class MobileDataController extends ChangeNotifier {
       }
       if (!_valid) return;
 
-      List<MobileProfile> profiles = core.profiles;
-      List<MobileMedication> medications = core.medications;
-      List<MobileRegimen> regimens = core.regimens;
-      List<MobileScheduledDose> today = core.today;
-      List<MobileDoseRecord> history = core.doseHistory;
-      List<MobileStockLot> lots = core.stockLots;
-      List<MobileCaregiverAlert> caregiverInbox = core.caregiverInbox;
-
-      if (!session.profileScope.householdWide) {
-        final Set<String> allowed = session.profileScope.profileIdSet;
-        profiles = profiles
-            .where((MobileProfile item) => allowed.contains(item.id))
-            .toList();
-        regimens = regimens
-            .where((MobileRegimen item) => allowed.contains(item.profileId))
-            .toList();
-        today = today
-            .where((MobileScheduledDose item) => allowed.contains(item.profileId))
-            .toList();
-        history = history
-            .where((MobileDoseRecord item) => allowed.contains(item.profileId))
-            .toList();
-        final Set<String> medicationIds = <String>{
-          ...regimens.map((MobileRegimen item) => item.medicationId),
-          ...today.map((MobileScheduledDose item) => item.medicationId),
-        };
-        medications = medications
-            .where((MobileMedication item) => medicationIds.contains(item.id))
-            .toList();
-        lots = lots
-            .where((MobileStockLot item) => medicationIds.contains(item.medicationId))
-            .toList();
-        caregiverInbox = caregiverInbox
-            .where((MobileCaregiverAlert item) => allowed.contains(item.profileId))
-            .toList();
-      }
-
-      final MobileSnapshot next = MobileSnapshot(
+      MobileSnapshot next = MobileSnapshot(
         householdId: session.householdId,
         syncedAt: DateTime.now().toUtc(),
-        profiles: List<MobileProfile>.unmodifiable(profiles),
-        medications: List<MobileMedication>.unmodifiable(medications),
-        regimens: List<MobileRegimen>.unmodifiable(regimens),
-        today: List<MobileScheduledDose>.unmodifiable(today),
-        doseHistory: List<MobileDoseRecord>.unmodifiable(history),
-        stockLots: List<MobileStockLot>.unmodifiable(lots),
-        caregiverInbox: List<MobileCaregiverAlert>.unmodifiable(caregiverInbox),
+        profiles: core.profiles,
+        medications: core.medications,
+        regimens: core.regimens,
+        today: core.today,
+        doseHistory: core.doseHistory,
+        stockLots: core.stockLots,
+        caregiverInbox: core.caregiverInbox,
         todayUnavailableReason: core.todayUnavailableReason,
       );
+      if (!session.profileScope.householdWide) {
+        next = _scopedToProfiles(next, session.profileScope.profileIdSet);
+      }
       if (!_valid) return;
 
       // Valid live data is authoritative for the in-memory view. Encrypted
@@ -616,6 +814,20 @@ class MobileDataController extends ChangeNotifier {
     }
   }
 
+  /// A 4xx the server will keep returning for this exact request. Retrying
+  /// cannot clear it, so the queued action has to become reviewable instead
+  /// of sitting at the head of the outbox forever.
+  ///
+  /// A cached action replayed after its regimen was stopped or superseded
+  /// gets 422, because the occurrence is no longer generated at all. Only
+  /// 409 used to be caught here and everything else was rethrown out of
+  /// refresh(), which aborts before any current data is read -- so one such
+  /// action blocked every later dose and reminder command indefinitely, and
+  /// left no way to see or discard it.
+  ///
+  /// 401 and 403 stay excluded because the authorization path handles them.
+  /// 408 and 429 are the two 4xx codes that explicitly mean "try again".
+
   Future<void> keepServerDoseResult(String eventId) async {
     final MobileDoseSyncConflict? conflict = _doseConflicts[eventId];
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
@@ -728,7 +940,7 @@ class MobileDataController extends ChangeNotifier {
     DoseHearthWriteApi api,
     String accessToken,
   ) async {
-    if (session.role != 'manager') return;
+    if (!session.profileScope.allowsAny('view_attention', 'doses')) return;
     try {
       final PushTokenGateway? gateway = _pushTokenGateway;
       final DeviceIdentityStore? identity = _deviceIdentity;
@@ -800,7 +1012,9 @@ class MobileDataController extends ChangeNotifier {
     String? sourceActionId,
     bool synchronize = true,
   }) async {
-    if (!canResolveDoses || !_valid) return false;
+    if (!canResolveDoseFor(dose.profileId) || !_valid) return false;
+
+
     if (!allowedDoseActionsFor(dose.regimenId).contains(resolution)) {
       _message = 'This outcome is not allowed by the recorded regimen.';
       _notify();
@@ -875,7 +1089,7 @@ class MobileDataController extends ChangeNotifier {
     MobileRegimen regimen, {
     required Map<String, Object?> rule,
   }) async {
-    if (!canResolveDoses || !_valid) return false;
+    if (!canResolveDoseFor(regimen.profileId) || !_valid) return false;
     if (!regimen.canRecordPrnAt(DateTime.now().toUtc())) {
       _message = 'This as-needed regimen is not currently active.';
       _notify();
@@ -967,7 +1181,7 @@ class MobileDataController extends ChangeNotifier {
     String? sourceActionId,
     bool synchronize = true,
   }) async {
-    if (!canResolveDoses || !_valid) return false;
+    if (!canResolveDoseFor(dose.profileId) || !_valid) return false;
     final EncryptedReminderOutbox? outbox = _reminderOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
     if (outbox == null || identity == null) {
@@ -1067,8 +1281,20 @@ class MobileDataController extends ChangeNotifier {
     return false;
   }
 
+  bool canAcknowledgeAlertFor(String profileId) =>
+      session.role != 'guest' &&
+      session.profileScope.allows(profileId, 'acknowledge_attention', 'doses');
+
   Future<void> acknowledgeAlert(String alertId) async {
     if (_authorizationOffline || !_valid) return;
+    final List<MobileCaregiverAlert> alerts =
+        _snapshot?.caregiverInbox ?? const <MobileCaregiverAlert>[];
+    if (!alerts.any(
+      (MobileCaregiverAlert item) =>
+          item.id == alertId && canAcknowledgeAlertFor(item.profileId),
+    )) {
+      return;
+    }
     final DoseHearthDataApi api = _apiFactory(session.serverUrl);
     if (api is! DoseHearthWriteApi) return;
     final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
@@ -1165,19 +1391,15 @@ class MobileDataController extends ChangeNotifier {
         await gateway.replaceSchedule(const <ReminderOccurrence>[]);
         return;
       }
-      // Guest is the read-only role. Do not install native actions that the
-      // server will reject or retain unprocessable native action records on a
-      // shared device.
-      if (!canResolveDoses) {
-        await gateway.replaceSchedule(const <ReminderOccurrence>[]);
-        return;
-      }
       final DateTime earliest = DateTime.now().toUtc().subtract(
             const Duration(hours: 12),
           );
       final List<ReminderOccurrence> pending = <ReminderOccurrence>[];
       for (final MobileScheduledDose item in snapshot.today) {
-        if (!item.pending ||
+        // Do not install native actions for a profile whose current grant is
+        // read-only; the server would reject the retained platform action.
+        if (!canResolveDoseFor(item.profileId) ||
+            !item.pending ||
             !item.reminderPolicy.enabled ||
             _queuedOccurrenceIds.contains(item.occurrenceId)) {
           continue;

@@ -21,7 +21,11 @@ Manager accounts receive household-wide data, normal members receive only their 
 
 The signed-in surface renders authorized profiles, Today, medications, regimens, dose history, and inventory; managers also receive the caregiver Attention inbox. Authorized non-guest users can record scheduled and PRN doses, snooze reminders, and explicitly reconcile cross-device conflicts. Dose resolutions and reminder interactions use separate encrypted outboxes and a single durable device sequence. Scheduled doses preserve the server-returned local wall time and timezone, decimal quantities are not rounded to one decimal place, date-only inventory expiry values keep their stored calendar date, and regimen summaries include their stored scheduling constraints.
 
-Document capture/OCR and document records are not implemented yet. Mobile surfaces say so rather than displaying placeholder medical records.
+Authorized users can capture a camera image, choose an image/PDF/file, run Latin, Chinese,
+Devanagari, Japanese, or Korean OCR on the device, edit the untrusted text proposal, and upload
+the encrypted original plus proposal to the manager review queue. The phone cannot approve a
+field or activate a regimen. PDFs and non-image files are uploaded for server/manual review rather
+than being interpreted on the phone.
 
 ## Offline data and actions
 
@@ -49,7 +53,7 @@ iOS provides equivalent standard local notifications, notification categories an
 
 Cloud backup is disabled for the Android application. HTTPS is the default and certificate verification is never silently downgraded. An operator may explicitly approve insecure HTTP per server after the app displays the transport warning; that consent does not apply to another server.
 
-Remote wake-ups use Firebase Cloud Messaging only in builds supplied with Firebase project identifiers at compile time. The phone sends its provider token to the configured DoseHearth relay-registration endpoint; the household server persists only the returned opaque subscription handle. The relay must send a generic visible OS notification containing no medication, profile, dose, household, or server details. A foreground delivery, notification tap, or notification-launched app then performs the normal authenticated refresh. DoseHearth does not claim that a terminated mobile app silently fetches protected records in the background. Local reminders remain functional when remote push is disabled or unavailable.
+Remote wake-ups use Firebase Cloud Messaging only in builds supplied with Firebase project identifiers at compile time. Manager devices and caregiver devices with a current `view_attention` grant may register. The phone sends its provider token to the configured DoseHearth relay-registration endpoint; the household server persists only the returned opaque subscription handle. The relay must send a generic visible OS notification containing no medication, profile, dose, household, or server details. A foreground delivery, notification tap, or notification-launched app then performs the normal authenticated refresh. DoseHearth does not claim that a terminated mobile app silently fetches protected records in the background. Local reminders remain functional when remote push is disabled or unavailable.
 
 ## Running locally
 
@@ -73,6 +77,6 @@ Pull-request CI builds release-mode APK/AAB artifacts and a no-codesign iOS appl
 
 ## Work still required
 
-- Camera/document picker, on-device OCR adapter, barcode scanning, HealthKit, and Health Connect.
-- Production Android and iOS signing, store provisioning, real-device notification qualification, and coordinated release publication.
-- Hosted relay deployment/operations and production APNs/FCM credential provisioning.
+- Barcode scanning, HealthKit, Health Connect, calendar/widget integrations, and human-qualified language packs.
+- Production Android and iOS signing, store provisioning, real-device notification/OCR qualification, and coordinated signed release publication.
+- Production relay/APNs/FCM credential provisioning and hosted-service operations qualification.

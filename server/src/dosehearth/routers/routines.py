@@ -11,7 +11,10 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from dosehearth.access import accessible_profile_ids, require_profile_access
+from dosehearth.access import (
+    accessible_profile_ids_for_capability,
+    require_profile_capability,
+)
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.models import (
@@ -96,10 +99,14 @@ def list_anchors(
         RoutineAnchor.household_id == principal.household_id
     )
     if profile_id is not None:
-        require_profile_access(session, principal, profile_id)
+        require_profile_capability(
+            session, principal, profile_id, action="view_schedule", category="medications"
+        )
         statement = statement.where(RoutineAnchor.profile_id == profile_id)
     else:
-        scope = accessible_profile_ids(session, principal)
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_schedule", category="medications"
+        )
         if scope is not None:
             if not scope:
                 return []
@@ -160,7 +167,13 @@ def list_overrides(
     session: Session = Depends(get_db),
 ) -> list[RoutineAnchorOverride]:
     anchor = _get_anchor(session, principal.household_id, anchor_id)
-    require_profile_access(session, principal, anchor.profile_id)
+    require_profile_capability(
+        session,
+        principal,
+        anchor.profile_id,
+        action="view_schedule",
+        category="medications",
+    )
     return list(
         session.scalars(
             select(RoutineAnchorOverride)
@@ -362,13 +375,24 @@ def archive_anchor(
 ) -> None:
     lock_anchor(session, principal.household_id, anchor_id)
     anchor = _get_anchor(session, principal.household_id, anchor_id)
-    now = datetime.now(UTC)
+    # A finite course keeps status "active" once its end_at passes -- nothing
+    # rewrites the row, and the UI offers no stop control -- so matching on
+    # status alone left the anchor permanently un-archivable behind a regimen
+    # that stopped generating occurrences months ago. The schedule service
+    # already reads the effective interval rather than the status (see the
+    # same end_at clause in build_schedule), so read it the same way here.
+    #
+    # Deliberately not Regimen.is_active_at(now): that also excludes a
+    # regimen whose start_at is still ahead, and a course starting next week
+    # genuinely does still need this anchor.
+    moment = datetime.now(UTC)
     active_regimens = session.scalars(
         select(Regimen).where(
             Regimen.household_id == principal.household_id,
             Regimen.profile_id == anchor.profile_id,
             Regimen.status == "active",
-            or_(Regimen.end_at.is_(None), Regimen.end_at > now),
+            Regimen.stopped_at.is_(None),
+            or_(Regimen.end_at.is_(None), Regimen.end_at > moment),
         )
     )
     referenced = [
@@ -410,7 +434,13 @@ def record_routine_event(
     principal: RequireCaregiver,
     session: Session = Depends(get_db),
 ) -> RoutineEventResponse:
-    require_profile_access(session, principal, payload.profile_id)
+    require_profile_capability(
+        session,
+        principal,
+        payload.profile_id,
+        action="log_dose",
+        category="doses",
+    )
     anchor = _get_anchor(session, principal.household_id, payload.routine_anchor_id)
     if anchor.profile_id != payload.profile_id:
         raise HTTPException(status_code=422, detail="routine anchor belongs to another profile")
@@ -514,10 +544,18 @@ def list_routine_events(
         RoutineEvent.household_id == principal.household_id
     )
     if profile_id is not None:
-        require_profile_access(session, principal, profile_id)
+        require_profile_capability(
+            session,
+            principal,
+            profile_id,
+            action="view_schedule",
+            category="medications",
+        )
         statement = statement.where(RoutineEvent.profile_id == profile_id)
     else:
-        scope = accessible_profile_ids(session, principal)
+        scope = accessible_profile_ids_for_capability(
+            session, principal, action="view_schedule", category="medications"
+        )
         if scope is not None:
             if not scope:
                 return []

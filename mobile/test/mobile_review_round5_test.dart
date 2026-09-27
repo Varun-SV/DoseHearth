@@ -187,6 +187,7 @@ void main() {
     expect(find.byKey(const Key('regimen-regimen-1')), findsOneWidget);
     expect(find.byKey(const Key('dose-history-record-1')), findsOneWidget);
     expect(find.byKey(const Key('stock-lot-lot-1')), findsOneWidget);
+    // Section headers render their title upper-cased (see SectionHeader).
     expect(find.text('TODAY'), findsOneWidget);
     expect(find.text('MEDICATIONS'), findsOneWidget);
     expect(find.text('REGIMENS'), findsOneWidget);

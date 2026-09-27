@@ -254,10 +254,14 @@ def build_schedule_omitting_unresolved_travel_local(
 ) -> list[ScheduledDose]:
     """Project schedules while omitting only unresolved travel-local gaps.
 
-    Home and elapsed schedules are always projected. A travel-local regimen is
-    included only for intervals covered by a persisted verified travel context;
-    uncovered intervals are omitted rather than silently interpreted in the
-    home timezone.
+    This is used only by read-only surfaces that explicitly opt into a partial
+    Today projection. Home and elapsed schedules are always projected. A
+    ``travel_local`` regimen is included only for intervals covered by a
+    persisted, verified ``TravelContext``; uncovered intervals are omitted
+    rather than silently interpreted in the home timezone, so a profile with
+    no applicable travel context at all yields no occurrences for that
+    regimen, while one with a partially-covered window still surfaces the
+    covered segment.
     """
 
     statement = select(Regimen).where(

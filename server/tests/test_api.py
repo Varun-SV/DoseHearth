@@ -35,13 +35,23 @@ def test_health_and_capability_boundary(client: TestClient) -> None:
     assert body["medical_capability"] == "administrative_only"
     assert body["cloud_ai"] is False
     assert body["push_relay_enabled_by_default"] is False
-    # The capability report must keep naming what is absent, so an operator is
-    # never led to believe document extraction is running.
-    assert "document_capture_and_ocr_extraction" in body["not_implemented"]
+    assert "encrypted_documents_and_local_ocr_review" in body["implemented"]
+    assert "mobile_document_capture_and_on_device_ocr" in body["implemented"]
+    assert "encrypted_verified_backup_and_pre_upgrade_snapshot" in body["implemented"]
+    assert "postgresql_disposable_restore_verification" in body["implemented"]
+    assert "review_gated_fhir_r4_r5_exchange" in body["implemented"]
+    assert "multi_household_operator_tenant_provisioning" in body["implemented"]
+    # Engineering capabilities remain distinct from release qualification and
+    # from integrations that have no executable adapter yet.
+    assert "production_mobile_signing_and_real_device_qualification" in body["not_implemented"]
+    assert "healthkit_and_health_connect" in body["not_implemented"]
 
 
 def test_setup_status_flips_once_configured(client: TestClient) -> None:
-    assert client.get("/api/v1/setup/status").json() == {"configured": False}
+    assert client.get("/api/v1/setup/status").json() == {
+        "configured": False,
+        "deployment_mode": "single_household",
+    }
     client.post(
         "/api/v1/setup",
         json={
@@ -51,7 +61,10 @@ def test_setup_status_flips_once_configured(client: TestClient) -> None:
             "manager_password": "correct-horse-battery",
         },
     )
-    assert client.get("/api/v1/setup/status").json() == {"configured": True}
+    assert client.get("/api/v1/setup/status").json() == {
+        "configured": True,
+        "deployment_mode": "single_household",
+    }
 
 
 def test_schedule_preview_is_deterministic(client: TestClient, manager: dict[str, str]) -> None:

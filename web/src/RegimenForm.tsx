@@ -4,6 +4,7 @@ import {
   type Medication,
   type OccurrencePreview,
   type Profile,
+  type RegimenCreatePayload,
   type ReminderChannel,
   type RoutineAnchor,
   type SchedulePlanV2,
@@ -126,18 +127,36 @@ export function AddRegimenDialog({
   profiles,
   medications,
   anchors,
+  initialProfileId,
+  initialMedicationId,
+  initialPrescribedQuantity,
+  initialPrescribedUnit,
+  initialInstructions,
+  lockSourceSelection = false,
+  title = "New regimen",
+  submitLabel = "Create regimen",
+  submitRegimen,
   onClose,
   onDone,
 }: {
   profiles: Profile[];
   medications: Medication[];
   anchors: RoutineAnchor[];
+  initialProfileId?: string;
+  initialMedicationId?: string;
+  initialPrescribedQuantity?: string;
+  initialPrescribedUnit?: string;
+  initialInstructions?: string | null;
+  lockSourceSelection?: boolean;
+  title?: string;
+  submitLabel?: string;
+  submitRegimen?: (payload: RegimenCreatePayload) => Promise<unknown>;
   onClose: () => void;
   onDone: () => void;
 }) {
-  const initialMedication = medications[0];
-  const [profileId, setProfileId] = useState(profiles[0]?.id ?? "");
-  const [medicationId, setMedicationId] = useState(initialMedication?.id ?? "");
+  const initialMedication = medications.find((item) => item.id === initialMedicationId) ?? medications[0];
+  const [profileId, setProfileId] = useState(initialProfileId ?? profiles[0]?.id ?? "");
+  const [medicationId, setMedicationId] = useState(initialMedicationId ?? initialMedication?.id ?? "");
   const [kind, setKind] = useState<ScheduleKind>("daily");
   const [times, setTimes] = useState("08:00, 20:00");
   const [weekdays, setWeekdays] = useState<number[]>([0, 2, 4]);
@@ -155,9 +174,9 @@ export function AddRegimenDialog({
   const [variantId] = useState(uuid);
   const [ruleId] = useState(uuid);
   const [variantLabel, setVariantLabel] = useState("Standard dose");
-  const [prescribedQuantity, setPrescribedQuantity] = useState("1");
+  const [prescribedQuantity, setPrescribedQuantity] = useState(initialPrescribedQuantity ?? "1");
   const [prescribedUnit, setPrescribedUnit] = useState(
-    initialMedication?.canonical_unit ?? "tablet",
+    initialPrescribedUnit ?? initialMedication?.canonical_unit ?? "tablet",
   );
   const [inventoryQuantity, setInventoryQuantity] = useState("1");
   const [inventoryUnit, setInventoryUnit] = useState(
@@ -175,7 +194,7 @@ export function AddRegimenDialog({
   const [timezoneBehavior, setTimezoneBehavior] = useState<"home" | "travel_local">("home");
   const [startAt, setStartAt] = useState(localInputValue());
   const [endAt, setEndAt] = useState("");
-  const [instructions, setInstructions] = useState("");
+  const [instructions, setInstructions] = useState(initialInstructions ?? "");
   const [remindersEnabled, setRemindersEnabled] = useState(true);
   const [dueGraceMinutes, setDueGraceMinutes] = useState("60");
   const [reAlertIntervalMinutes, setReAlertIntervalMinutes] = useState("15");
@@ -475,7 +494,7 @@ export function AddRegimenDialog({
     setBusy(true);
     setError(null);
     try {
-      await api.createRegimen({
+      const payload: RegimenCreatePayload = {
         profile_id: profileId,
         medication_id: medicationId,
         schedule: buildSchedule(),
@@ -496,7 +515,8 @@ export function AddRegimenDialog({
         start_at: startIso(),
         end_at: endIso(),
         acknowledge_concurrent: acknowledgeConcurrent,
-      });
+      };
+      await (submitRegimen ? submitRegimen(payload) : api.createRegimen(payload));
       onDone();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not create regimen.");
@@ -517,24 +537,25 @@ export function AddRegimenDialog({
         className="dialog schedule-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="New regimen"
+        aria-label={title}
         ref={dialogRef}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="dialog-heading">
-          <div><p className="eyebrow">Schedule Model V2</p><h2>New regimen</h2></div>
+          <div><p className="eyebrow">Schedule Model V2</p><h2>{title}</h2></div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Close">✕</button>
         </div>
         <form className="dialog-form" onSubmit={(event) => void submit(event)}>
           <div className="field-row two-column">
             <label>Who is it for
-              <select value={profileId} onChange={(event) => { setProfileId(event.target.value); setRoutineAnchorId(""); }} required>
+              <select value={profileId} disabled={lockSourceSelection} onChange={(event) => { setProfileId(event.target.value); setRoutineAnchorId(""); }} required>
                 {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}
               </select>
             </label>
             <label>Medication
               <select
                 value={medicationId}
+                disabled={lockSourceSelection}
                 onChange={(event) => {
                   setMedicationId(event.target.value);
                   const medication = medications.find((item) => item.id === event.target.value);
@@ -655,7 +676,7 @@ export function AddRegimenDialog({
 
           {error && <p className="form-error" role="alert">{error}</p>}
           {conflict && <label className="checkbox-row"><input type="checkbox" checked={acknowledgeConcurrent} onChange={(event) => setAcknowledgeConcurrent(event.target.checked)} /><span>Run this alongside the existing regimen. To replace it, stop the existing regimen explicitly.</span></label>}
-          <div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={busy}>{busy ? "Saving…" : "Create regimen"}</button></div>
+          <div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={busy}>{busy ? "Saving…" : submitLabel}</button></div>
         </form>
       </div>
     </div>

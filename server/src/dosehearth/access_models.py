@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
+from sqlalchemy import JSON as SaJSON
 from sqlalchemy import ForeignKey, Index, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -81,4 +82,20 @@ class ProfileAccessGrant(Base):
     profile_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
     )
+    actions: Mapped[list[str]] = mapped_column(SaJSON, nullable=False, default=list)
+    record_categories: Mapped[list[str]] = mapped_column(
+        SaJSON, nullable=False, default=list
+    )
+    valid_from: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    expires_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+    def is_current(self, at: datetime | None = None) -> bool:
+        moment = at or _now()
+        return (
+            self.revoked_at is None
+            and self.valid_from <= moment
+            and (self.expires_at is None or self.expires_at > moment)
+        )

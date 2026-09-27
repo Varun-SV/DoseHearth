@@ -29,6 +29,7 @@ jobs:
       apple_version: ${{ steps.version.outputs.apple_version }}
       windows_signing: ${{ steps.credentials.outputs.windows_signing }}
       mac_signing: ${{ steps.credentials.outputs.mac_signing }}
+      firebase_configured: ${{ steps.credentials.outputs.firebase_configured }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -53,6 +54,11 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_PRIVATE_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import os
@@ -84,6 +90,23 @@ jobs:
                       f"Incomplete {group} credential group; missing: {', '.join(missing)}"
                   )
               print(f"{group}={str(all(present)).lower()}")
+
+          firebase_names = (
+              "DOSEHEARTH_FIREBASE_API_KEY",
+              "DOSEHEARTH_FIREBASE_PROJECT_ID",
+              "DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID",
+              "DOSEHEARTH_FIREBASE_ANDROID_APP_ID",
+              "DOSEHEARTH_FIREBASE_IOS_APP_ID",
+          )
+          firebase_present = [bool(os.getenv(name)) for name in firebase_names]
+          if any(firebase_present) and not all(firebase_present):
+              missing = [
+                  name for name, exists in zip(firebase_names, firebase_present) if not exists
+              ]
+              raise SystemExit(
+                  "Incomplete Firebase mobile configuration; missing: " + ", ".join(missing)
+              )
+          print(f"firebase_configured={str(all(firebase_present)).lower()}")
           PY
       - name: Create or reuse a private draft release
         if: steps.version.outputs.release_enabled == 'true'
@@ -154,6 +177,53 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Provision OpenSSL for the Windows arm64 Rust build (cryptography wheel)
+        # Same defect as the macOS x64 leg below, same remedy, different
+        # toolchain: cryptography ships no win_arm64 wheel for this pin, so
+        # this leg builds the Rust extension from source and openssl-sys has
+        # nothing to link against ("Could not find directory of OpenSSL
+        # installation"). vcpkg is preinstalled on GitHub's Windows runners;
+        # the *-static-md triplet links OpenSSL statically against the same
+        # dynamic CRT Python uses, so the built wheel and the PyInstaller
+        # executable need no OpenSSL DLL beside them. ci.yml's Windows
+        # installer job already does exactly this -- without it here, a real
+        # release of the arm64 Windows artifact fails the same way CI did.
+        if: matrix.platform == 'windows' && matrix.architecture == 'arm64'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:arm64-windows-static-md
+          $Triplet = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed\arm64-windows-static-md'
+          if (-not (Test-Path $Triplet)) { throw "vcpkg did not produce $Triplet" }
+          "OPENSSL_DIR=$Triplet" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENSSL_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Provision statically-linked OpenSSL for the x64 Rust build (cryptography wheel)
+        # Mirrors the identical step in ci.yml's macOS installer lifecycle
+        # job: cryptography publishes no macOS x86_64 wheel for this pin, so
+        # the "Install native runtime builder" step below builds it from
+        # source on this leg. A from-source build here links the Rust
+        # extension dynamically against whatever Homebrew's openssl@3
+        # exposes at /usr/local/opt/openssl@3, and PyInstaller's
+        # hook-cryptography then bundles that same libssl.3.dylib into the
+        # frozen executable, which can be missing symbols the freshly-built
+        # _rust.abi3.so resolves against (e.g. _SSL_get0_group_name, added
+        # in OpenSSL 3.2), crashing the packaged binary at first launch.
+        # Homebrew's openssl@3 formula also installs static archives
+        # (libssl.a/libcrypto.a); linking against those instead embeds
+        # OpenSSL directly into the Rust extension, so there is no OpenSSL
+        # dylib for PyInstaller to bundle and no build-time versus
+        # bundle-time version to fall out of sync. This is a no-op on the
+        # arm64 leg, which installs the official prebuilt (statically
+        # linked) wheel and never invokes a from-source Rust build.
+        if: matrix.platform == 'macos' && matrix.architecture == 'x64'
+        run: |
+          set -euo pipefail
+          prefix=$(brew --prefix openssl@3)
+          test -f "$prefix/lib/libssl.a" || {
+            echo "Homebrew openssl@3 has no static libssl.a at $prefix" >&2
+            exit 1
+          }
+          echo "OPENSSL_DIR=$prefix" >> "$GITHUB_ENV"
+          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
       - name: Install native runtime builder
         run: python -m pip install -e "./server[native,packaging]"
       - name: Build Windows native runtime
@@ -422,9 +492,33 @@ jobs:
       - name: Resolve Flutter dependencies
         run: flutter pub get
       - name: Build release-mode APK
-        run: flutter build apk --release
+        env:
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
+        run: >-
+          flutter build apk --release
+          --dart-define=DOSEHEARTH_FIREBASE_API_KEY=$DOSEHEARTH_FIREBASE_API_KEY
+          --dart-define=DOSEHEARTH_FIREBASE_PROJECT_ID=$DOSEHEARTH_FIREBASE_PROJECT_ID
+          --dart-define=DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID=$DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID
+          --dart-define=DOSEHEARTH_FIREBASE_ANDROID_APP_ID=$DOSEHEARTH_FIREBASE_ANDROID_APP_ID
+          --dart-define=DOSEHEARTH_FIREBASE_IOS_APP_ID=$DOSEHEARTH_FIREBASE_IOS_APP_ID
       - name: Build release-mode AAB
-        run: flutter build appbundle --release
+        env:
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
+        run: >-
+          flutter build appbundle --release
+          --dart-define=DOSEHEARTH_FIREBASE_API_KEY=$DOSEHEARTH_FIREBASE_API_KEY
+          --dart-define=DOSEHEARTH_FIREBASE_PROJECT_ID=$DOSEHEARTH_FIREBASE_PROJECT_ID
+          --dart-define=DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID=$DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID
+          --dart-define=DOSEHEARTH_FIREBASE_ANDROID_APP_ID=$DOSEHEARTH_FIREBASE_ANDROID_APP_ID
+          --dart-define=DOSEHEARTH_FIREBASE_IOS_APP_ID=$DOSEHEARTH_FIREBASE_IOS_APP_ID
       - name: Verify and stage Android release assets
         shell: bash
         run: |
@@ -454,6 +548,64 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ios-mobile:
+    name: iOS unsigned qualification asset
+    if: needs.prepare.outputs.release_enabled == 'true'
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Apply coordinated product version
+        run: >-
+          python ../scripts/release/versioning.py apply
+          --version "${{ needs.prepare.outputs.version }}"
+          --build-number "${{ needs.prepare.outputs.build_number }}"
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Build standard-notification iOS application without signing
+        env:
+          DOSEHEARTH_FIREBASE_API_KEY: ${{ vars.DOSEHEARTH_FIREBASE_API_KEY }}
+          DOSEHEARTH_FIREBASE_PROJECT_ID: ${{ vars.DOSEHEARTH_FIREBASE_PROJECT_ID }}
+          DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID }}
+          DOSEHEARTH_FIREBASE_ANDROID_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_ANDROID_APP_ID }}
+          DOSEHEARTH_FIREBASE_IOS_APP_ID: ${{ vars.DOSEHEARTH_FIREBASE_IOS_APP_ID }}
+        run: >-
+          flutter build ios --release --no-codesign
+          --dart-define=DOSEHEARTH_FIREBASE_API_KEY=$DOSEHEARTH_FIREBASE_API_KEY
+          --dart-define=DOSEHEARTH_FIREBASE_PROJECT_ID=$DOSEHEARTH_FIREBASE_PROJECT_ID
+          --dart-define=DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID=$DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID
+          --dart-define=DOSEHEARTH_FIREBASE_ANDROID_APP_ID=$DOSEHEARTH_FIREBASE_ANDROID_APP_ID
+          --dart-define=DOSEHEARTH_FIREBASE_IOS_APP_ID=$DOSEHEARTH_FIREBASE_IOS_APP_ID
+      - name: Stage the explicitly unsigned qualification artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/ios/iphoneos/Runner.app
+          test -d "$app"
+          mkdir -p dist/ios
+          target="dist/ios/DoseHearth-Mobile-${{ needs.prepare.outputs.version }}-ios-UNSIGNED-QUALIFICATION.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$target"
+          test -s "$target"
+      - name: Upload iOS qualification asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-ios
+          path: mobile/dist/ios/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: needs.prepare.outputs.release_enabled == 'true'
     needs:
@@ -461,6 +613,7 @@ jobs:
       - native-server
       - docker-bundles
       - android-mobile
+      - ios-mobile
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

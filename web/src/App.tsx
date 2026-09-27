@@ -5,9 +5,11 @@ import {
   clearToken,
   storedToken,
   type Forecast,
+  type CaregiverAlert,
   type DoseAction,
   type DoseInventoryAttention,
   type Medication,
+  type ProfileScope,
   type Profile,
   type RoutineAnchor,
   type ScheduledDose,
@@ -16,10 +18,14 @@ import {
 } from "./api";
 import {
   countResolvedToday,
+  canUseDoseAction,
   doseStatusLabel,
   formatDay,
   formatDaysRemaining,
   formatTime,
+  hasGrantedAction,
+  hasGrantedCapability,
+  hasGrantedCapabilityForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -31,6 +37,7 @@ import { AddMedicationDialog, AddProfileDialog } from "./forms";
 import { AddRegimenDialog } from "./RegimenForm";
 import { ChangePasswordForm, Household } from "./Household";
 import { Inventory } from "./Inventory";
+import { Records } from "./Records";
 import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
 import { DoseActions } from "./DoseActions";
@@ -42,7 +49,7 @@ type Boot =
   | "must-change-password"
   | "ready"
   | "unreachable";
-type View = "overview" | "inventory" | "household" | "settings";
+type View = "overview" | "inventory" | "records" | "household" | "settings";
 type DialogName = "profile" | "medication" | "regimen" | null;
 
 type HouseholdData = {
@@ -53,6 +60,7 @@ type HouseholdData = {
   forecasts: Record<string, Forecast>;
   anchors: RoutineAnchor[];
   inventoryAttention: DoseInventoryAttention[];
+  caregiverAlerts: CaregiverAlert[];
 };
 
 const EMPTY: HouseholdData = {
@@ -63,6 +71,7 @@ const EMPTY: HouseholdData = {
   forecasts: {},
   anchors: [],
   inventoryAttention: [],
+  caregiverAlerts: [],
 };
 
 function Icon({ children }: { children: ReactNode }) {
@@ -111,6 +120,7 @@ export function App() {
   const [boot, setBoot] = useState<Boot>("checking");
   const [session, setSession] = useState<Session | null>(null);
   const [role, setRole] = useState<string>("guest");
+  const [profileScope, setProfileScope] = useState<ProfileScope | null>(null);
   const [data, setData] = useState<HouseholdData>(EMPTY);
   const [selectedProfile, setSelectedProfile] = useState<string>("everyone");
   const [dialog, setDialog] = useState<DialogName>(null);
@@ -118,6 +128,9 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [view, setView] = useState<View>("overview");
   const [accountId, setAccountId] = useState<string>("");
+  const [deploymentMode, setDeploymentMode] = useState<
+    "single_household" | "multi_household"
+  >("single_household");
 
   const load = useCallback(async (viewerRole: string) => {
     try {
@@ -125,14 +138,16 @@ export function App() {
         viewerRole === "manager"
           ? api.doseInventoryAttention()
           : Promise.resolve<DoseInventoryAttention[]>([]);
-      const [profiles, medications, schedule, lots, anchors, attentionItems] = await Promise.all([
-        api.profiles(),
-        api.medications(),
-        api.today(),
-        api.lots(),
-        api.routineAnchors(),
-        inventoryAttention,
-      ]);
+      const [profiles, medications, schedule, lots, anchors, attentionItems, caregiverAlerts] =
+        await Promise.all([
+          api.profiles(),
+          api.medications(),
+          api.today(),
+          api.lots(),
+          api.routineAnchors(),
+          inventoryAttention,
+          api.caregiverInbox().catch(() => []),
+        ]);
       // Forecasts are per medication; a failure on one must not blank the page.
       const entries = await Promise.all(
         medications.map(async (medication) => {
@@ -154,6 +169,7 @@ export function App() {
         forecasts,
         anchors,
         inventoryAttention: attentionItems,
+        caregiverAlerts,
       });
       setLoadError(null);
     } catch (caught) {
@@ -177,6 +193,7 @@ export function App() {
       try {
         const status = await api.setupStatus();
         if (cancelled) return;
+        setDeploymentMode(status.deployment_mode);
         if (!status.configured) {
           setBoot("unconfigured");
           return;
@@ -189,6 +206,7 @@ export function App() {
         if (cancelled) return;
         setRole(me.role);
         setAccountId(me.account_id);
+        setProfileScope(me.profile_scope);
         if (me.password_reset_required) {
           setBoot("must-change-password");
           return;
@@ -217,6 +235,7 @@ export function App() {
     setSession(next);
     setRole(next.role);
     setAccountId(next.account_id);
+    setProfileScope(next.profile_scope);
     // A fresh sign-in always starts at the dashboard. Without this, a nav
     // selection left over from a previous account on this device (the app
     // never fully unmounts across sign-out/sign-in) could drop the newly
@@ -236,6 +255,7 @@ export function App() {
     const me = await api.me();
     setRole(me.role);
     setAccountId(me.account_id);
+    setProfileScope(me.profile_scope);
     setView("overview");
     await load(me.role);
     setBoot("ready");
@@ -276,6 +296,15 @@ export function App() {
         }
       }
       setNotice(caught instanceof ApiError ? caught.message : "Could not record the dose.");
+    }
+  }
+
+  async function acknowledgeCaregiverAlert(alertId: string) {
+    try {
+      await api.acknowledgeCaregiverAlert(alertId);
+      await load(role);
+    } catch (caught) {
+      setNotice(caught instanceof ApiError ? caught.message : "Could not acknowledge the alert.");
     }
   }
 
@@ -358,7 +387,13 @@ export function App() {
   }
 
   if (boot === "unconfigured" || boot === "signed-out") {
-    return <Welcome configured={boot === "signed-out"} onAuthenticated={onAuthenticated} />;
+    return (
+      <Welcome
+        configured={boot === "signed-out"}
+        deploymentMode={deploymentMode}
+        onAuthenticated={onAuthenticated}
+      />
+    );
   }
 
   if (boot === "must-change-password") {
@@ -392,6 +427,35 @@ export function App() {
   }
 
   const canManage = role === "manager";
+  // A caregiver or guest can be granted these actions on specific profiles
+  // (see ProfileAccessAdmin); the server already authorizes each request by
+  // capability, so the Records workspace must not stay behind the coarser
+  // manager-only gate below it once granted.
+  const canViewDocuments =
+    canManage || hasGrantedCapability(profileScope, "view_documents", "documents");
+  const documentUploadProfileIds = canManage
+    ? data.profiles.map((profile) => profile.id)
+    : data.profiles
+        .filter((profile) =>
+          hasGrantedCapabilityForProfile(
+            profileScope,
+            profile.id,
+            "upload_documents",
+            "documents",
+          ),
+        )
+        .map((profile) => profile.id);
+  const canUploadDocuments = documentUploadProfileIds.length > 0;
+  const canViewRecordExports =
+    canManage || hasGrantedCapability(profileScope, "view_records", "records");
+  const canAccessRecords = canViewDocuments || canUploadDocuments || canViewRecordExports;
+  // A caregiver or guest can be granted view_schedule without log_dose, and
+  // the server rejects a dose mutation for a profile that grant doesn't
+  // cover. Managers administer every profile; members log doses for their
+  // own linked profile (the only one view_schedule ever returns them). Both
+  // still need the per-profile check for a caregiver/guest's own grant.
+  const canLogDoseFor = (profileId: string) =>
+    canUseDoseAction(role, profileScope, profileId, "log_dose");
   const displayName = session?.display_name ?? "You";
 
   return (
@@ -435,6 +499,14 @@ export function App() {
             active={view === "inventory"}
             onClick={() => setView("inventory")}
           />
+          {canAccessRecords && (
+            <NavItem
+              icon="▤"
+              label="Records & sharing"
+              active={view === "records"}
+              onClick={() => setView("records")}
+            />
+          )}
           <p className="nav-heading">Administration</p>
           <NavItem
             icon="⚙"
@@ -475,6 +547,8 @@ export function App() {
                 ? "People and security"
                 : view === "inventory"
                   ? "Inventory"
+                  : view === "records"
+                    ? "Records & sharing"
                   : view === "settings"
                     ? "Settings"
                     : "Household overview"}
@@ -498,7 +572,22 @@ export function App() {
           <Inventory
             medications={data.medications}
             lots={data.lots}
-            canManage={role === "manager" || role === "member"}
+            canManage={
+              role === "manager" ||
+              role === "member" ||
+              hasGrantedAction(profileScope, "manage_inventory")
+            }
+            onChanged={() => load(role)}
+          />
+        ) : view === "records" && canAccessRecords ? (
+          <Records
+            profiles={data.profiles}
+            medications={data.medications}
+            anchors={data.anchors}
+            canManage={canManage}
+            canViewDocuments={canViewDocuments}
+            documentUploadProfileIds={documentUploadProfileIds}
+            canViewRecordExports={canViewRecordExports}
             onChanged={() => load(role)}
           />
         ) : view === "settings" && canManage ? (
@@ -585,10 +674,10 @@ export function App() {
               <div className="metric-icon orange">!</div>
               <div>
                 <span>Needs attention</span>
-                <strong>{attention.length + data.inventoryAttention.length}</strong>
+                <strong>{attention.length + data.inventoryAttention.length + data.caregiverAlerts.length}</strong>
                 <small>
                   {pluralize(
-                    attention.length + data.inventoryAttention.length,
+                    attention.length + data.inventoryAttention.length + data.caregiverAlerts.length,
                     "item requiring review",
                   )}
                 </small>
@@ -663,7 +752,10 @@ export function App() {
                             : ""}
                         </small>
                       </div>
-                      <DoseActions dose={dose} onResolve={(action) => void logDose(dose, action)} />
+                      {canLogDoseFor(dose.profile_id) ?
+                        <DoseActions dose={dose} onResolve={(action) => void logDose(dose, action)} /> :
+                        <span className="row-state">{doseStatusLabel(dose.status)}</span>}
+
                     </div>
                   ))}
                 </div>
@@ -676,14 +768,14 @@ export function App() {
                   <p className="eyebrow">Action required</p>
                   <h2>Attention</h2>
                 </div>
-                {attention.length + data.inventoryAttention.length > 0 && (
+                {attention.length + data.inventoryAttention.length + data.caregiverAlerts.length > 0 && (
                   <span className="attention-count">
-                    {attention.length + data.inventoryAttention.length}
+                    {attention.length + data.inventoryAttention.length + data.caregiverAlerts.length}
                   </span>
                 )}
               </div>
 
-              {attention.length === 0 && data.inventoryAttention.length === 0 ? (
+              {attention.length === 0 && data.inventoryAttention.length === 0 && data.caregiverAlerts.length === 0 ? (
                 <p className="empty-state">Nothing is waiting on a decision.</p>
               ) : (
                 <>
@@ -700,9 +792,8 @@ export function App() {
                       </p>
                       <small>Scheduled for {formatTime(dose.scheduled_at, dose.timezone)}.</small>
                     </div>
-                    <button type="button" onClick={() => void logDose(dose, "taken")}>
-                      Taken
-                    </button>
+                    {canLogDoseFor(dose.profile_id) &&
+                      <button type="button" onClick={() => void logDose(dose, "taken")}>Taken</button>}
                   </article>
                 ))}
                 {data.inventoryAttention.map((item) => (
@@ -734,6 +825,21 @@ export function App() {
                         Mark reconciled
                       </button>
                     </span>
+                  </article>
+                ))}
+                {data.caregiverAlerts.map((alert) => (
+                  <article key={alert.id} className="attention-card urgent">
+                    <div className="attention-symbol">↗</div>
+                    <div>
+                      <strong>Caregiver escalation</strong>
+                      <p>{alert.profile_name} · {alert.medication_wording}</p>
+                      <small>{alert.reason.replaceAll("_", " ")} · scheduled {formatTime(alert.scheduled_at)}</small>
+                    </div>
+                    {alert.status !== "open" ? (
+                      <span className="row-state">Acknowledged</span>
+                    ) : canUseDoseAction(role, profileScope, alert.profile_id, "acknowledge_attention") ? (
+                      <button type="button" onClick={() => void acknowledgeCaregiverAlert(alert.id)}>Acknowledge</button>
+                    ) : <span className="row-state">Open</span>}
                   </article>
                 ))}
                 </>

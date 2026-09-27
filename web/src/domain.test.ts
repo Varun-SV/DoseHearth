@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { ScheduledDose } from "./api";
+import type { ProfileScope, ScheduledDose } from "./api";
 import {
   countResolvedToday,
+  canLoadDocumentCollections,
+  canUseDoseAction,
   doseStatusLabel,
   formatDaysRemaining,
+  hasGrantedAction,
+  hasGrantedActionForProfile,
+  hasGrantedCapability,
+  hasGrantedCapabilityForProfile,
   initialsOf,
   inventoryState,
   isResolved,
@@ -187,5 +193,139 @@ describe("zonedDateTimeToIso", () => {
   it("rejects a nonexistent local time at a DST jump", () => {
     expect(() => zonedDateTimeToIso("2026-03-08T02:30", "America/New_York"))
       .toThrow(/does not exist/);
+  });
+});
+
+describe("hasGrantedAction", () => {
+  function scope(actions: string[]): ProfileScope {
+    return {
+      mode: "delegated",
+      profile_ids: ["profile-1"],
+      capabilities: [
+        { profile_id: "profile-1", actions, record_categories: [], expires_at: null },
+      ],
+    };
+  }
+
+  it("is true once the action is granted on at least one profile", () => {
+    expect(hasGrantedAction(scope(["view_documents", "view_schedule"]), "view_documents")).toBe(true);
+  });
+
+  it("is false when the account has no grant for that action", () => {
+    expect(hasGrantedAction(scope(["view_schedule"]), "view_documents")).toBe(false);
+  });
+
+  it("is false for a manager with household-wide scope and no explicit grants", () => {
+    expect(
+      hasGrantedAction({ mode: "household", profile_ids: [], capabilities: [] }, "view_documents"),
+    ).toBe(false);
+  });
+
+  it("is false before the profile scope has loaded", () => {
+    expect(hasGrantedAction(null, "view_documents")).toBe(false);
+  });
+});
+
+describe("hasGrantedActionForProfile", () => {
+  const twoProfileScope: ProfileScope = {
+    mode: "delegated",
+    profile_ids: ["profile-1", "profile-2"],
+    capabilities: [
+      {
+        profile_id: "profile-1",
+        actions: ["view_schedule", "log_dose"],
+        record_categories: [],
+        expires_at: null,
+      },
+      {
+        profile_id: "profile-2",
+        actions: ["view_schedule"],
+        record_categories: [],
+        expires_at: null,
+      },
+    ],
+  };
+
+  it("is true when the action is granted on that specific profile", () => {
+    expect(hasGrantedActionForProfile(twoProfileScope, "profile-1", "log_dose")).toBe(true);
+  });
+
+  it("is false when the action is granted on a different profile only", () => {
+    expect(hasGrantedActionForProfile(twoProfileScope, "profile-2", "log_dose")).toBe(false);
+  });
+
+  it("is false before the profile scope has loaded", () => {
+    expect(hasGrantedActionForProfile(null, "profile-1", "log_dose")).toBe(false);
+  });
+});
+
+describe("record capabilities", () => {
+  const scoped: ProfileScope = {
+    mode: "delegated",
+    profile_ids: ["profile-1", "profile-2"],
+    capabilities: [
+      {
+        profile_id: "profile-1",
+        actions: ["upload_documents"],
+        record_categories: ["documents"],
+        expires_at: null,
+      },
+      {
+        profile_id: "profile-2",
+        actions: ["upload_documents"],
+        record_categories: ["records"],
+        expires_at: null,
+      },
+    ],
+  };
+
+  it("requires the action and category on the same capability", () => {
+    expect(hasGrantedCapability(scoped, "upload_documents", "documents")).toBe(true);
+    expect(
+      hasGrantedCapabilityForProfile(
+        scoped,
+        "profile-1",
+        "upload_documents",
+        "documents",
+      ),
+    ).toBe(true);
+    expect(
+      hasGrantedCapabilityForProfile(
+        scoped,
+        "profile-2",
+        "upload_documents",
+        "documents",
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("capability-gated record and dose controls", () => {
+  const scoped: ProfileScope = {
+    mode: "delegated",
+    profile_ids: ["profile-1", "profile-2"],
+    capabilities: [
+      {
+        profile_id: "profile-1",
+        actions: ["log_dose", "acknowledge_attention"],
+        record_categories: ["doses"],
+        expires_at: null,
+      },
+    ],
+  };
+
+  it("requires either document-read or manager access before loading collections", () => {
+    expect(canLoadDocumentCollections(false, false)).toBe(false);
+    expect(canLoadDocumentCollections(true, false)).toBe(true);
+    expect(canLoadDocumentCollections(false, true)).toBe(true);
+  });
+
+  it("keeps guest mutation controls closed even if malformed scope claims an action", () => {
+    expect(canUseDoseAction("guest", scoped, "profile-1", "log_dose")).toBe(false);
+  });
+
+  it("honors caregiver actions only on the specifically granted profile", () => {
+    expect(canUseDoseAction("caregiver", scoped, "profile-1", "log_dose")).toBe(true);
+    expect(canUseDoseAction("caregiver", scoped, "profile-2", "log_dose")).toBe(false);
   });
 });

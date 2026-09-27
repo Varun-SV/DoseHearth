@@ -11,10 +11,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
-from dosehearth import migrate
+from dosehearth import migrate, throttle
 from dosehearth.db import Base, create_db_engine
 from dosehearth.migrate import current_revision, ensure_current, head_revision, upgrade_to_head
 
@@ -128,6 +129,151 @@ def test_there_is_exactly_one_head(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert len(script.get_heads()) == 1, script.get_heads()
+
+
+def test_document_scope_migration_preserves_references_and_refuses_lossy_downgrade() -> None:
+    engine = create_db_engine("sqlite://")
+    metadata = sa.MetaData()
+    documents = sa.Table(
+        "documents",
+        metadata,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("household_id", sa.Integer, nullable=False),
+        sa.Column("profile_id", sa.Integer, nullable=False),
+        sa.Column("sha256", sa.String, nullable=False),
+        sa.UniqueConstraint("household_id", "sha256", name="documents_household_hash_key"),
+    )
+    references = sa.Table(
+        "document_references",
+        metadata,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("document_id", sa.ForeignKey("documents.id", ondelete="CASCADE")),
+    )
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        config = migrate.alembic_config(connection=connection)
+        command.stamp(config, "b49d78fc19c3")
+        connection.execute(
+            documents.insert().values(
+                id=1,
+                household_id=1,
+                profile_id=1,
+                sha256="same-document",
+            )
+        )
+        connection.execute(references.insert().values(id=1, document_id=1))
+        connection.commit()
+        command.upgrade(config, "c82fa619d304")
+        connection.commit()
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+        assert connection.execute(sa.select(references.c.document_id)).all() == [(1,)]
+        connection.execute(
+            documents.insert().values(
+                id=2,
+                household_id=1,
+                profile_id=2,
+                sha256="same-document",
+            )
+        )
+        connection.commit()
+        with pytest.raises(sa.exc.IntegrityError), connection.begin_nested():
+            connection.execute(
+                documents.insert().values(
+                    id=3,
+                    household_id=1,
+                    profile_id=2,
+                    sha256="same-document",
+                )
+            )
+        connection.commit()
+        with pytest.raises(RuntimeError, match="Cannot downgrade"):
+            command.downgrade(config, "b49d78fc19c3")
+        connection.rollback()
+        assert connection.execute(sa.select(documents.c.id).order_by(documents.c.id)).all() == [
+            (1,),
+            (2,),
+        ]
+        connection.execute(documents.delete().where(documents.c.id == 2))
+        connection.commit()
+        command.downgrade(config, "b49d78fc19c3")
+        connection.commit()
+        assert connection.execute(sa.select(references.c.document_id)).all() == [(1,)]
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    engine.dispose()
+
+
+def test_push_session_migration_disables_unattributed_legacy_handles(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'push-session.sqlite3'}")
+    with engine.connect() as connection:
+        config = migrate.alembic_config(connection=connection)
+        command.upgrade(config, "c82fa619d304")
+        connection.execute(
+            text(
+                "INSERT INTO push_subscriptions "
+                "(id, household_id, account_id, device_id, platform, opaque_handle, enabled, "
+                "created_at, updated_at) VALUES "
+                "(:id, :household_id, :account_id, :device_id, 'ios', :handle, 1, :now, :now)"
+            ),
+            {
+                "id": "11111111111111111111111111111111",
+                "household_id": "22222222222222222222222222222222",
+                "account_id": "33333333333333333333333333333333",
+                "device_id": "44444444444444444444444444444444",
+                "handle": "legacy-opaque-subscription-handle",
+                "now": "2026-01-01T00:00:00+00:00",
+            },
+        )
+        connection.commit()
+
+        command.upgrade(config, "head")
+        connection.commit()
+        migrated = connection.execute(
+            text("SELECT auth_session_id, enabled FROM push_subscriptions")
+        ).one()
+        assert migrated.auth_session_id is None
+        assert migrated.enabled == 0
+
+        command.downgrade(config, "c82fa619d304")
+        connection.commit()
+        columns = {item["name"] for item in inspect(connection).get_columns("push_subscriptions")}
+        assert "auth_session_id" not in columns
+    engine.dispose()
+
+
+def test_throttle_identity_migration_preserves_lockout_keys_without_readable_pii(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'throttle-pii.sqlite3'}")
+    with engine.connect() as connection:
+        config = migrate.alembic_config(connection=connection)
+        command.upgrade(config, "d91e8b5f7a20")
+        for index in range(3):
+            connection.execute(
+                text(
+                    "INSERT INTO login_attempts "
+                    "(id, login_name, client_ip, successful, occurred_at) VALUES "
+                    "(:id, 'manager', '203.0.113.8', 0, :occurred_at)"
+                ),
+                {
+                    "id": f"{index + 1:032x}",
+                    "occurred_at": "2026-09-10T12:00:00+00:00",
+                },
+            )
+        connection.commit()
+
+        command.upgrade(config, "head")
+        connection.commit()
+        migrated = connection.execute(
+            text("SELECT DISTINCT login_name, client_ip FROM login_attempts")
+        ).one()
+
+        assert migrated.login_name == throttle._identity_key(
+            "login", "manager", "single-household"
+        )
+        assert migrated.client_ip == throttle._identity_key("address", "203.0.113.8")
+        assert "manager" not in migrated.login_name
+        assert "203.0.113.8" not in migrated.client_ip
 
 
 def test_a_url_encoded_credential_does_not_break_config(tmp_path: Path) -> None:

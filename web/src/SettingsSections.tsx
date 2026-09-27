@@ -427,104 +427,6 @@ export function SecuritySection({
   );
 }
 
-export function BackupsSection({ status }: { status: ServerStatus }) {
-  const { runtime } = status;
-  return (
-    <div className="set-section">
-      <SectionHeader
-        kicker="Durability"
-        title="Backups & Storage"
-        capability="planned"
-        description="Where household data lives, and what DoseHearth does not yet do for you."
-      />
-
-      <SettingsCard
-        title="Storage"
-        capability="read-only"
-        description="The database backing this household."
-      >
-        <FactGrid>
-          <Fact
-            label="Database backend"
-            value={runtime.database_backend}
-            hint={
-              runtime.database_backend === "sqlite"
-                ? "A single embedded database file inside the installed data directory."
-                : "An external database server configured on the host."
-            }
-          />
-          <Fact
-            label="Schema migrations"
-            value={runtime.auto_migrate ? "Applied automatically on start" : "Applied by an operator"}
-            hint={
-              runtime.auto_migrate
-                ? "A household server has no database administrator, so it migrates itself on boot."
-                : "DOSEHEARTH_AUTO_MIGRATE is false. The server still refuses to start against a stale schema."
-            }
-          />
-        </FactGrid>
-        <p className="set-fact-hint">
-          The data directory path is host configuration and is deliberately not exposed to the
-          browser. Native installers retain it across package removal and upgrades.
-        </p>
-      </SettingsCard>
-
-      <SettingsCard
-        title="Automated backup and restore"
-        capability="planned"
-        description="Not implemented — there is nothing to switch on here yet."
-      >
-        <p className="set-prose">
-          DoseHearth does not yet schedule backups, verify a restore, or export household data
-          from this UI. No control on this page performs a backup, and none is shown as though
-          it did.
-        </p>
-        <NotImplementedNote>
-          Until the automated workflow exists, use a backup procedure appropriate to the live
-          database backend and test a restore before relying on it.
-        </NotImplementedNote>
-        {runtime.database_backend === "postgresql" ? (
-          <HostInstruction title="Manual PostgreSQL backup:">
-            <p className="set-prose">
-              Household database records live in PostgreSQL, not in the native application data
-              directory. If this is the shipped Compose deployment, run the following from the
-              Compose project directory; it uses the database identity already configured inside
-              the PostgreSQL container:
-            </p>
-            <pre className="set-code">
-              <code>
-                {"docker compose exec -T postgres sh -c 'pg_dump -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" --format=custom' > dosehearth-postgres.dump"}
-              </code>
-            </pre>
-            <p className="set-fact-hint">
-              If PostgreSQL is hosted externally instead, use that server or provider's supported
-              <code> pg_dump</code>, snapshot, or backup workflow rather than this Compose command.
-              Store the result securely, back up operator-owned configuration separately, and test
-              a restore into a disposable database before treating the backup as usable.
-            </p>
-          </HostInstruction>
-        ) : runtime.database_backend === "sqlite" ? (
-          <HostInstruction title="Manual backup for this SQLite/native backend:">
-            <p className="set-prose">
-              Stop the DoseHearth service, copy the retained installed data directory with the
-              host's own backup tooling, restart the service, and verify restoration using a
-              separate test location before relying on the backup.
-            </p>
-          </HostInstruction>
-        ) : (
-          <HostInstruction title={`Manual backup for ${runtime.database_backend}:`}>
-            <p className="set-prose">
-              Use that database engine's supported consistent backup/export procedure. Do not
-              assume that copying the native DoseHearth data directory captures an external
-              database, and verify a restore independently.
-            </p>
-          </HostInstruction>
-        )}
-      </SettingsCard>
-    </div>
-  );
-}
-
 export function IntegrationsSection({
   status,
   onOpenAi,
@@ -543,12 +445,13 @@ export function IntegrationsSection({
       <SettingsCard
         title="AI provider"
         capability="configurable"
-        description="Reserved for the reviewed document workflow in the next cumulative PR."
+        description="Optional structured proposals inside the reviewed document workflow."
       >
         <p className="set-prose">
-          An OpenAI-compatible endpoint can be configured, but the document/OCR approval workflow
-          is not implemented yet. Push relay, SMTP, and signed webhook delivery are configured
-          independently below.
+          Local OCR works without a model. A manager may configure a local OpenAI-compatible
+          endpoint to propose structured fields; every proposal still requires human review,
+          prescription approval, schedule preview, and explicit activation. Push relay, SMTP,
+          and signed webhook delivery are configured independently below.
         </p>
         <div className="set-actions">
           <button className="set-button primary" type="button" onClick={onOpenAi}>
@@ -600,11 +503,17 @@ export function AboutSection({ status }: { status: ServerStatus }) {
         <ul className="set-capability-list">
           <li>Household setup, authentication, and session management</li>
           <li>Profiles, medication catalogue, and per-profile authorization</li>
-          <li>Regimens with explicit supersession, fixed-interval and PRN schedules</li>
-          <li>Timezone and DST resolution</li>
-          <li>Dose logging with offline idempotency</li>
-          <li>Inventory lots, an explicit transaction ledger, and run-out forecasting</li>
-          <li>Manager-controlled AI provider configuration</li>
+          <li>Schedule Model V2: calendar, selected dates, elapsed, PRN, cycles, tapers, variants, and routine-relative rules</li>
+          <li>Stable occurrence identity, explicit travel contexts, and DST resolution</li>
+          <li>Cross-device dose revisions, compensating inventory effects, and encrypted mobile outboxes</li>
+          <li>Unit/expiry-aware inventory ledger, forecasts, and reconciliation Attention</li>
+          <li>Encrypted documents, local OCR, human review, approved prescription activation, and optional local model proposals</li>
+          <li>Mobile camera/file capture with on-device OCR proposals</li>
+          <li>Encrypted verified backups, SQLite offline restore, PostgreSQL disposable restore tests, pre-upgrade snapshots, WebDAV/S3 delivery, and backup-health alerts</li>
+          <li>FHIR R4/R5 reviewed exchange and expiring emergency sharing</li>
+          <li>In-app escalation plus opaque push, SMTP, and signed webhook delivery adapters</li>
+          <li>Self-hostable/hosted opaque relay service with encrypted provider-token storage</li>
+          <li>PostgreSQL forced row-level tenant isolation, separate runtime/migration/backup/restore roles, and supervised tenant provisioning</li>
           <li>
             Host network policy and, on Windows, a notification-area controller
             {network.available ? "" : " (managed by the surrounding deployment here)"}
@@ -618,10 +527,11 @@ export function AboutSection({ status }: { status: ServerStatus }) {
         description="Known gaps, stated so this page is not mistaken for a complete feature set."
       >
         <ul className="set-capability-list muted">
-          <li>Document capture and OCR extraction</li>
-          <li>Push notification relay</li>
-          <li>Caregiver escalation workflow</li>
-          <li>Automated backup and verified restore</li>
+          <li>Production Android/iOS signing and real-device qualification</li>
+          <li>Operator replacement restore for a live PostgreSQL installation</li>
+          <li>HealthKit, Health Connect, calendars, widgets, wearable, Home Assistant, and MQTT integrations</li>
+          <li>Barcode/document-language packs and structured lab/general-record workflows</li>
+          <li>Human-reviewed translations, accessibility, security, safety, and distribution qualification</li>
           <li>Changing household name, default timezone, or locale after setup</li>
           <li>Changing host network policy from this browser (host administrator only)</li>
         </ul>

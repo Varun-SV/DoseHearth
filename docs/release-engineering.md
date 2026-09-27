@@ -10,7 +10,9 @@
 | Developer Docker setup bundles | Build short-lived source archives | No automatic run | Never |
 | Coordinated product release | No build | Runs only when `VERSION` changes on `main`, or on a manual rebuild | Draft first; published only after every required job succeeds |
 
-The tracked version is currently `0.1.0-dev.0`. A prerelease identifier containing `dev`, `development`, or `snapshot` disables every release job. Therefore merging the release-engineering pull request installs the pipeline but cannot create a tag, draft, package, image, store submission, or published release.
+The tracked version is read from `VERSION` (currently `0.1.6`). A prerelease identifier containing
+`dev`, `development`, or `snapshot` disables every release job. Other versions create a private
+draft first and publish only after the exact required asset set succeeds.
 
 ## Atomic release flow
 
@@ -20,8 +22,7 @@ flowchart TD
   C --> D["Private draft release"]
   D --> B["Required platform builds"]
   B --> T["Package lifecycle tests"]
-  T --> S["Configured store submissions"]
-  S --> A["Exact asset matrix, checksums, SPDX, provenance"]
+  T --> A["Exact asset matrix, checksums, SPDX, provenance"]
   A --> P["Automatic publication"]
 ```
 
@@ -37,12 +38,17 @@ Every release includes an SPDX manifest and an in-toto/SLSA provenance statement
 | Windows Server | MSI and portable ZIP | Every architecture officially supported by the selected Windows Server release |
 | macOS | PKG, portable ZIP, launchd service | Intel and Apple silicon |
 | Linux | DEB, RPM, pacman `.pkg.tar.zst`, PKGBUILD source bundle, TAR.GZ, systemd service | x64 and ARM64 |
+| Android | Release-mode APK and AAB | Android-supported ARM/x64 payloads in the Flutter build |
+| iOS | Explicitly unsigned qualification `.app.zip` | arm64 device build; not an installable distribution |
 
 Where an operating system does not officially support both CPU families, that operating system's official architecture is the release-blocking target.
 
 `VERSION` accepts Semantic Versioning without build metadata. GitHub's monotonically increasing run number becomes the numeric Windows and macOS installer revision, so prerelease upgrades remain ordered even where a platform cannot represent `alpha` or `beta` in its native version field.
 
-NAS packages, the release container, and the mobile store builds are not part of the release matrix. The mobile clients are still a shell that does not talk to the server, so there is nothing to publish for them yet.
+NAS packages, a registry-published server container, and mobile store submissions are not part of
+this pre-alpha matrix. The Android artifact is installable for controlled testing but may use the
+development key. The iOS archive is intentionally not installable until Apple distribution
+credentials and provisioning are supplied in a future workflow.
 
 ## Signing policy
 
@@ -53,6 +59,17 @@ Windows and Apple credential groups are optional only while they are wholly abse
 - Once a credential group is partially configured, preflight fails closed, because that usually
   means a secret was renamed or dropped rather than deliberately omitted.
 - Once a group is fully configured, its signing becomes mandatory.
+
+Android similarly uses the configured permanent update key only when all four
+`ANDROID_RELEASE_*` secrets are present; otherwise filenames say `DEVELOPMENT-SIGNED`. The current
+iOS job always says `UNSIGNED-QUALIFICATION`. A dependable distribution must add and qualify a
+signed IPA/TestFlight path before the early-release warning can be removed.
+
+Remote mobile wake-ups require the complete repository-variable group
+`DOSEHEARTH_FIREBASE_API_KEY`, `DOSEHEARTH_FIREBASE_PROJECT_ID`,
+`DOSEHEARTH_FIREBASE_MESSAGING_SENDER_ID`, `DOSEHEARTH_FIREBASE_ANDROID_APP_ID`, and
+`DOSEHEARTH_FIREBASE_IOS_APP_ID`. Preflight rejects a partial group. With no group, the apps are
+deliberately local-reminders-only and the early-release notice says so.
 
 ## Cutting a release
 
@@ -82,6 +99,8 @@ keeps day-to-day merges from publishing anything.
 | macOS | PKG and portable ZIP, Intel and Apple silicon |
 | Linux | DEB, RPM, pacman `.pkg.tar.zst`, PKGBUILD bundle, and TAR.GZ, x64 and ARM64 |
 | Docker Compose | Portable source bundles for Linux, macOS, and Windows |
+| Android | APK and AAB, permanently or development signed as labelled |
+| iOS | Unsigned release-mode qualification application ZIP |
 | Verification | `SHA256SUMS`, an SPDX SBOM, and an in-toto provenance statement |
 
 For pacman packaging, x86_64 targets Arch Linux while aarch64 targets Arch Linux ARM / compatible pacman-based aarch64 systems. Both are built from the same tested native runtime payload. Pacman packages use `sysusers.d`/`tmpfiles.d` for the service identity and retained data directory and intentionally do not auto-enable `dosehearth.service`. Each architecture also receives a versioned PKGBUILD bundle whose checksums pin the matching portable Linux archive.
@@ -107,7 +126,11 @@ repository's visibility rather than a hardcoded setting.
 
 Each native runner first executes the packaged server's `doctor` command and health endpoint. Release jobs then install the native service package, verify health, restart the service, uninstall it, and assert that the data probe remains. Windows and macOS tests execute on their matching native CPU runners; Linux runs on native x64 and ARM64 runners.
 
-These tests validate packaging mechanics. They do not waive product-level gates such as complete authentication, encrypted backups, scheduled restore tests, schema rollback, accessibility, OCR qualification, or independent security assessment. A non-development `VERSION` pull request must not be approved until those product gates are complete.
+These tests validate packaging mechanics. They do not waive product-level gates such as a live
+PostgreSQL replacement-restore drill, mobile signing/real-device behavior, integration coverage,
+accessibility, OCR/language qualification, or independent security/safety/legal assessment. A
+non-development `VERSION` pull request must not be treated as a dependable product release until
+those gates are complete, even if the early-release pipeline can technically publish it.
 
 ## Rebuild behavior
 

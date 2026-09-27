@@ -26,6 +26,7 @@
     "dosehearth-setup-{version}-windows-x86_64.zip",
     "DoseHearth-Mobile-{version}-android-*.apk",
     "DoseHearth-Mobile-{version}-android-*.aab",
+    "DoseHearth-Mobile-{version}-ios-UNSIGNED-QUALIFICATION.app.zip",
     "EARLY-RELEASE-NOTICE.md"
   ]
 }

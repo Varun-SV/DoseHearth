@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import AuditEvent, AuthSession
+from dosehearth.models import AuditEvent, AuthSession, SessionTokenDirectory
 from dosehearth.schemas import AuditEventResponse, SessionSummary
 from dosehearth.services import record_audit
 
@@ -73,6 +73,11 @@ def revoke_one_session(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
     if record.revoked_at is None:
         record.revoked_at = datetime.now(UTC)
+        session.execute(
+            SessionTokenDirectory.__table__.delete().where(
+                SessionTokenDirectory.auth_session_id == record.id
+            )
+        )
         record_audit(
             session,
             principal.household_id,
@@ -104,6 +109,11 @@ def revoke_other_sessions(
         if record.id == principal.session_id:
             continue
         record.revoked_at = moment
+        session.execute(
+            SessionTokenDirectory.__table__.delete().where(
+                SessionTokenDirectory.auth_session_id == record.id
+            )
+        )
         revoked += 1
 
     if revoked:

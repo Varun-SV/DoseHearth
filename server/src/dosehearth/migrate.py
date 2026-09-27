@@ -126,7 +126,7 @@ def stamp_head(url: str | None = None) -> None:
     stamp("head", url)
 
 
-def _legacy_baseline_state(engine: Engine) -> str:
+def legacy_baseline_state(engine: Engine) -> str:
     """Classify an unversioned database (no alembic_version row).
 
     Returns "empty" (none of the baseline tables exist — a fresh install,
@@ -164,7 +164,7 @@ def ensure_current(engine: Engine | None = None) -> str | None:
     # resolves to — see alembic_config()'s connection parameter.
     with target.connect() as connection:
         if before is None:
-            state = _legacy_baseline_state(target)
+            state = legacy_baseline_state(target)
             if state == "partial":
                 raise RuntimeError(
                     "database has some but not all of the pre-Alembic tables and no "

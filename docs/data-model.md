@@ -10,8 +10,11 @@ erDiagram
   PRESCRIPTION_VERSION ||--o{ REGIMEN : defines
   MEDICATION ||--o{ REGIMEN : scheduled_as
   MEDICATION ||--o{ STOCK_LOT : stocked_as
-  REGIMEN ||--o{ DOSE_EVENT : produces
+  REGIMEN ||--o{ OCCURRENCE_STATE : schedules
+  OCCURRENCE_STATE ||--o{ DOSE_EVENT : revised_by
   STOCK_LOT ||--o{ INVENTORY_TRANSACTION : changes
+  HOUSEHOLD ||--|| TENANT_DIRECTORY : resolves
+  PROFILE ||--o{ SHARE_GRANT : projects
 ```
 
 ## Modeling rules
@@ -27,6 +30,17 @@ erDiagram
 
 The executable schema is defined once, by the SQLAlchemy models in `server/src/dosehearth/models.py`, and is created by the server on first boot. The same definitions serve both storage profiles: SQLite for a single household and PostgreSQL for multi-household installations. Two column types bridge the gap between them — timestamps stay timezone-aware, and quantities stay exact decimals rather than floats.
 
-Household isolation is currently enforced in the application layer: every query filters on `household_id`, and the behaviour is covered by tests. `db/postgres-rls.sql` holds the database-level row policies as defence in depth, but it is **not applied**; it requires the server to set `app.household_id` per transaction, which is not yet implemented. Its header records what has to be true before it is switched on.
+SQLite is restricted to the single-household deployment mode. PostgreSQL migrations enable and
+force a `household_isolation` policy on every household-owned table. The runtime role is separately
+validated as `NOSUPERUSER`/`NOBYPASSRLS`, owns no application tables, and receives a
+transaction-local `app.household_id` before protected queries. Tenant/session/share directory
+tables contain only the minimum routing material needed to discover that context. CI includes
+negative tests showing that a runtime connection without context sees no protected household and
+that one tenant cannot read or insert another tenant's rows. `db/postgres-rls.sql` remains a readable
+reference for operators; Alembic is the executable source of policy installation.
 
-Documents, extracted fields, and share grants are described above as the target model but are not implemented; those tables are absent until the capture and review feature exists. Migrations, key management, and retention remain open.
+Documents, OCR runs, extracted fields, prescription versions, backup runs/settings, operational
+alerts, share grants/token directories, FHIR import drafts, tenant directories, and fine-grained
+profile grants are executable tables. Source document bytes live outside the relational database in
+AES-GCM envelopes bound to household/document/digest metadata; stored credentials use a host-owned
+master key. Verified encrypted backups include both the database and those companion envelopes.

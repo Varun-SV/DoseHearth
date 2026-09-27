@@ -56,6 +56,7 @@ nav:
           - Release installers: decisions/release-installers.md
       - Data model: data-model.md
       - Scheduling: scheduling.md
+      - Opaque push relay: push-relay.md
       - Local document AI: local-ai.md
       - Development: development.md
       - Release engineering: release-engineering.md

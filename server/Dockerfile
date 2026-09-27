@@ -4,7 +4,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-RUN addgroup --system dosehearth && adduser --system --ingroup dosehearth dosehearth
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+       imagemagick poppler-utils postgresql-client tesseract-ocr tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/* \
+    && addgroup --system dosehearth \
+    && adduser --system --ingroup dosehearth dosehearth \
+    && mkdir -p /var/lib/dosehearth/backups /var/lib/dosehearth/documents \
+    && chown -R dosehearth:dosehearth /var/lib/dosehearth
 
 WORKDIR /app
 COPY pyproject.toml ./

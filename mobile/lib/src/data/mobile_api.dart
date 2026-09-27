@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../auth/auth_api.dart';
 import '../domain/dose_event.dart';
@@ -51,9 +52,32 @@ abstract interface class DoseHearthWriteApi {
   });
 }
 
+/// Document operations are kept separate from the medication snapshot API so
+/// tests and offline-only clients can implement the core data contract without
+/// gaining document-upload authority accidentally.
+abstract interface class DoseHearthDocumentApi {
+  Future<List<MobileDocumentRecord>> documents(String accessToken);
+  Future<MobileDocumentRecord> uploadDocument(
+    String accessToken, {
+    required String profileId,
+    required String documentType,
+    required String filename,
+    required String mediaType,
+    required Uint8List bytes,
+    String? locale,
+  });
+  Future<void> addOnDeviceOcrProposal(
+    String accessToken, {
+    required String documentId,
+    required String text,
+    required String script,
+  });
+}
+
 typedef DoseHearthDataApiFactory = DoseHearthDataApi Function(String serverUrl);
 
-class IoDoseHearthDataApi implements DoseHearthDataApi, DoseHearthWriteApi {
+class IoDoseHearthDataApi
+    implements DoseHearthDataApi, DoseHearthWriteApi, DoseHearthDocumentApi {
   IoDoseHearthDataApi(
     String serverUrl, {
     HttpClient? httpClient,
@@ -127,6 +151,13 @@ class IoDoseHearthDataApi implements DoseHearthDataApi, DoseHearthWriteApi {
       queryParameters: <String, String>{
         'window_start': now.subtract(maxReminderPastHorizon).toIso8601String(),
         'window_end': now.add(futureHorizon).toIso8601String(),
+        // Without this, a travel_local regimen with no persisted travel
+        // context for part of the window falls back to its home timezone
+        // instead of being omitted, so this offline-first client would
+        // install native reminders at those home-zone instants while the
+        // rest of the app (mobile_data_controller's todayUnavailableReason
+        // detection) assumes unresolved travel-local doses never arrive
+        // here at all.
         'omit_unresolved_travel_local': 'true',
       },
     );
@@ -250,6 +281,74 @@ class IoDoseHearthDataApi implements DoseHearthDataApi, DoseHearthWriteApi {
     );
   }
 
+  @override
+  Future<List<MobileDocumentRecord>> documents(String accessToken) async =>
+      (await _getList('/api/v1/documents', accessToken))
+          .map(MobileDocumentRecord.fromJson)
+          .toList(growable: false);
+
+  @override
+  Future<MobileDocumentRecord> uploadDocument(
+    String accessToken, {
+    required String profileId,
+    required String documentType,
+    required String filename,
+    required String mediaType,
+    required Uint8List bytes,
+    String? locale,
+  }) async {
+    final Uri uri = Uri(
+      path: '/api/v1/documents',
+      queryParameters: <String, String>{
+        'profile_id': profileId,
+        'document_type': documentType,
+        if (locale != null && locale.trim().isNotEmpty) 'locale': locale.trim(),
+      },
+    );
+    final Object? decoded = await _request(
+      'POST',
+      uri.toString(),
+      accessToken,
+      rawBody: bytes,
+      contentType: mediaType,
+      headers: <String, String>{'X-DoseHearth-Filename': filename},
+    );
+    if (decoded is! Map<Object?, Object?>) {
+      throw const AuthApiNetworkException(
+        'DoseHearth returned an invalid document response.',
+      );
+    }
+    return MobileDocumentRecord.fromJson(Map<String, Object?>.from(decoded));
+  }
+
+  @override
+  Future<void> addOnDeviceOcrProposal(
+    String accessToken, {
+    required String documentId,
+    required String text,
+    required String script,
+  }) async {
+    final String boundedText =
+        text.length > 200000 ? text.substring(0, 200000) : text;
+    await _request(
+      'POST',
+      '/api/v1/documents/$documentId/fields',
+      accessToken,
+      body: <String, Object?>{
+        'field_key': 'document_text',
+        'raw_text': boundedText.length > 20000
+            ? boundedText.substring(0, 20000)
+            : boundedText,
+        'candidate': boundedText,
+        'page_number': 1,
+        'warnings': <String>[
+          'Generated on the mobile device with the $script OCR model. '
+              'This is an untrusted proposal and requires manager review.',
+        ],
+      },
+    );
+  }
+
   Future<List<Map<String, Object?>>> _getList(String path, String accessToken) async {
     final Object? decoded = await _get(path, accessToken);
     if (decoded is! List<Object?>) {
@@ -273,7 +372,15 @@ class IoDoseHearthDataApi implements DoseHearthDataApi, DoseHearthWriteApi {
     String path,
     String accessToken, {
     Map<String, Object?>? body,
+    List<int>? rawBody,
+    String? contentType,
+    Map<String, String> headers = const <String, String>{},
   }) async {
+    if (body != null && rawBody != null) {
+      throw const AuthApiNetworkException(
+        'A request cannot contain both JSON and raw document bytes.',
+      );
+    }
     final bool ownsClient = _httpClient == null;
     final HttpClient client = _httpClient ?? HttpClient();
     try {
@@ -287,9 +394,18 @@ class IoDoseHearthDataApi implements DoseHearthDataApi, DoseHearthWriteApi {
         };
         request.headers.set(HttpHeaders.acceptHeader, ContentType.json.mimeType);
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $accessToken');
+        for (final MapEntry<String, String> header in headers.entries) {
+          request.headers.set(header.key, header.value);
+        }
         if (body != null) {
           request.headers.contentType = ContentType.json;
           request.write(jsonEncode(body));
+        } else if (rawBody != null) {
+          request.headers.contentType = ContentType.parse(
+            contentType ?? ContentType.binary.mimeType,
+          );
+          request.contentLength = rawBody.length;
+          request.add(rawBody);
         }
         final HttpClientResponse response = await request.close();
         final String responseBody = await utf8.decoder.bind(response).join();
