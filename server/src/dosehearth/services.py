@@ -523,6 +523,12 @@ def check_prn(
 ) -> PrnDecision:
     """Evaluate a PRN regimen's prescriber-entered limits."""
 
+    if requested_at < regimen.start_at or any(
+        boundary is not None and requested_at >= boundary
+        for boundary in (regimen.end_at, regimen.stopped_at)
+    ):
+        raise ServiceError("PRN check is outside the regimen effective period")
+
     rule = _select_prn_rule(parse_schedule_plan(regimen.schedule_rule), rule_id)
     return evaluate_prn_policy(
         rule.to_domain(),
@@ -1235,6 +1241,8 @@ def _compensate_for_dose(
 
 
 _FORECAST_HORIZON_DAYS = 90
+_FORECAST_OCCURRENCE_BUDGET = 20_000
+_FORECAST_CHUNK_TARGET_OCCURRENCES = 1_000
 
 
 def _elapsed_days(delta: timedelta) -> Decimal:
@@ -1253,6 +1261,7 @@ def _regimen_consumption_events(
     *,
     rule_ids: set[UUID] | None = None,
     exclude_resolved: bool = False,
+    occurrence_budget: list[int] | None = None,
 ) -> list[tuple[datetime, Decimal]]:
     """Each of a regimen's scheduled occurrences in the window, as a
     (scheduled_at, canonical-unit quantity) event -- the actual, possibly
@@ -1264,39 +1273,123 @@ def _regimen_consumption_events(
     not silently pinned to the home zone.
     """
 
+    if all(isinstance(rule, PrnScheduleRuleV2) for rule in plan.rules):
+        return []
+
     # Every caller of this function passes its own forecast "as of" instant
     # as window_start, so it doubles as the reference for time_on()'s
     # in-the-past freeze -- a forecast is inherently forward-looking, so
     # this only matters for today's not-yet-elapsed occurrence, if any.
-    occurrences = occurrences_for_regimen(
-        session,
-        regimen,
-        window_start,
-        window_end,
-        now=window_start,
-        schedule_plan=plan,
-    )
-    resolved_ids = set(session.scalars(
-        select(OccurrenceState.occurrence_id).where(
-            OccurrenceState.household_id == regimen.household_id,
-            OccurrenceState.regimen_id == regimen.id,
-        )
-    )) if exclude_resolved else set()
-    events: list[tuple[datetime, Decimal]] = []
-    for occurrence in occurrences:
-        if occurrence.occurrence_id in resolved_ids:
-            continue
-        if rule_ids is not None and occurrence.rule_id not in rule_ids:
-            continue
-        variant = plan.variant(occurrence.dose_variant)
-        try:
-            quantity = graph.convert(
-                variant.inventory_quantity, variant.inventory_unit, canonical_unit
+    if occurrence_budget is None:
+        occurrence_budget = [_FORECAST_OCCURRENCE_BUDGET]
+    projection_start = max(window_start, regimen.start_at)
+    projection_end = window_end
+    for boundary in (regimen.end_at, regimen.stopped_at):
+        if boundary is not None:
+            projection_end = min(projection_end, boundary)
+    if projection_end <= projection_start:
+        return []
+
+    # Keep each materialized batch small, even for minute-level elapsed
+    # schedules. The overall budget prevents a long finite regimen from
+    # turning an inventory read into an unbounded event expansion.
+    chunk = _forecast_occurrence_chunk(plan)
+    resolved_ids = set(
+        session.scalars(
+            select(OccurrenceState.occurrence_id).where(
+                OccurrenceState.household_id == regimen.household_id,
+                OccurrenceState.regimen_id == regimen.id,
             )
-        except ConversionError as error:
-            raise ServiceError(str(error)) from error
-        events.append((occurrence.scheduled_at, quantity))
+        )
+    ) if exclude_resolved else set()
+    events: list[tuple[datetime, Decimal]] = []
+    seen_ids: set[UUID] = set()
+    cursor = projection_start
+    while cursor < projection_end:
+        chunk_end = min(cursor + chunk, projection_end)
+        occurrences = occurrences_for_regimen(
+            session,
+            regimen,
+            cursor,
+            chunk_end,
+            now=window_start,
+            schedule_plan=plan,
+        )
+        for occurrence in occurrences:
+            if occurrence.occurrence_id in seen_ids:
+                continue
+            seen_ids.add(occurrence.occurrence_id)
+            occurrence_budget[0] -= 1
+            if occurrence_budget[0] < 0:
+                raise ServiceError(
+                    "this schedule has too many occurrences to forecast safely; "
+                    "shorten the projection or use a less frequent interval",
+                    status_code=409,
+                )
+            if occurrence.occurrence_id in resolved_ids:
+                continue
+            if rule_ids is not None and occurrence.rule_id not in rule_ids:
+                continue
+            variant = plan.variant(occurrence.dose_variant)
+            try:
+                quantity = graph.convert(
+                    variant.inventory_quantity, variant.inventory_unit, canonical_unit
+                )
+            except ConversionError as error:
+                raise ServiceError(str(error)) from error
+            events.append((occurrence.scheduled_at, quantity))
+        cursor = chunk_end
     return events
+
+
+def _forecast_occurrence_chunk(plan: SchedulePlanV2) -> timedelta:
+    """Choose a bounded time window that yields about 1,000 occurrences."""
+
+    occurrences_per_day = 0.0
+    for rule in plan.rules:
+        if isinstance(rule, PrnScheduleRuleV2):
+            continue
+        if isinstance(rule, ElapsedScheduleRuleV2):
+            occurrences_per_day += 1_440 / float(rule.every_minutes)
+        elif isinstance(rule, CalendarScheduleRuleV2):
+            recurrence = rule.recurrence
+            if recurrence.kind == "daily":
+                rate = 1 / recurrence.interval
+            elif recurrence.kind == "weekly":
+                rate = len(recurrence.weekdays) / (7 * recurrence.interval)
+            elif recurrence.kind == "cycle":
+                rate = recurrence.on_days / (recurrence.on_days + recurrence.off_days)
+            else:
+                candidates = set(recurrence.specific_dates)
+                rate = _listed_date_rate(candidates)
+            rate += _listed_date_rate(set(rule.included_dates))
+            occurrences_per_day += rate * len(rule.local_times)
+        else:
+            assert isinstance(rule, RelativeScheduleRuleV2)
+            recurrence = rule.recurrence
+            if recurrence.kind == "daily":
+                occurrences_per_day += 1 / recurrence.interval
+            elif recurrence.kind == "weekly":
+                occurrences_per_day += len(recurrence.weekdays) / (7 * recurrence.interval)
+            elif recurrence.kind == "cycle":
+                occurrences_per_day += recurrence.on_days / (
+                    recurrence.on_days + recurrence.off_days
+                )
+            else:
+                occurrences_per_day += _listed_date_rate(set(recurrence.specific_dates))
+            occurrences_per_day += _listed_date_rate(set(rule.included_dates))
+
+    if occurrences_per_day <= 0:
+        return timedelta(days=1)
+    seconds = int(86_400 * _FORECAST_CHUNK_TARGET_OCCURRENCES / occurrences_per_day)
+    return timedelta(seconds=max(1, min(86_400, seconds)))
+
+
+def _listed_date_rate(candidates: set[Any]) -> float:
+    if not candidates:
+        return 0.0
+    span = (max(candidates) - min(candidates)).days + 1
+    return len(candidates) / span
 
 
 def projected_daily_use(
@@ -1336,6 +1429,7 @@ def projected_daily_use(
     graph = conversion_graph(medication)
 
     total = Decimal(0)
+    occurrence_budget = [_FORECAST_OCCURRENCE_BUDGET]
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
         projection_start = now
@@ -1357,6 +1451,7 @@ def projected_daily_use(
             medication.canonical_unit,
             projection_start,
             window_end,
+            occurrence_budget=occurrence_budget,
         )
         if not events:
             continue
@@ -1449,6 +1544,7 @@ def _scheduled_consumption_events(
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
     graph = conversion_graph(medication)
     events: list[tuple[datetime, Decimal]] = []
+    occurrence_budget = [_FORECAST_OCCURRENCE_BUDGET]
     continues_beyond_horizon = False
     for regimen in session.scalars(statement):
         plan = parse_schedule_plan(regimen.schedule_rule)
@@ -1456,6 +1552,7 @@ def _scheduled_consumption_events(
             _regimen_consumption_events(
                 session, regimen, plan, graph, medication.canonical_unit, now, window_end,
                 exclude_resolved=True,
+                occurrence_budget=occurrence_budget,
             )
         )
         bounded_rules = []
@@ -1479,6 +1576,7 @@ def _scheduled_consumption_events(
                     window_end,
                     bounded_end,
                     exclude_resolved=True,
+                    occurrence_budget=occurrence_budget,
                 )
             )
     events.sort(key=lambda item: item[0])

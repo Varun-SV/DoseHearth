@@ -93,6 +93,22 @@ def test_minimum_interval_blocks_a_dose_taken_too_soon(
     assert "minimum_interval" in too_soon.json()["detail"]
 
 
+def test_prn_dose_rejects_a_materially_future_device_timestamp(
+    client: TestClient,
+    household: dict[str, Any],
+    prn_regimen: dict[str, Any],
+) -> None:
+    response = _take(
+        client,
+        household,
+        prn_regimen["id"],
+        datetime.now(UTC) + timedelta(minutes=10),
+        1,
+    )
+    assert response.status_code == 422
+    assert "cannot be materially in the future" in response.text
+
+
 def test_rolling_limit_blocks_the_third_dose_in_a_day(
     client: TestClient, household: dict[str, Any], prn_regimen: dict[str, Any]
 ) -> None:
@@ -149,3 +165,36 @@ def test_prn_check_on_a_fixed_regimen_is_rejected(
         f"/api/v1/doses/prn-check/{fixed_regimen['id']}", headers=household["headers"]
     )
     assert response.status_code == 422
+
+
+def test_prn_check_after_regimen_end_is_rejected(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    now = datetime.now(UTC)
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {
+                "kind": "prn",
+                "max_doses": 2,
+                "rolling_window_hours": "24",
+            },
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(days=2)).isoformat(),
+            "end_at": (now - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    response = client.get(
+        f"/api/v1/doses/prn-check/{regimen.json()['id']}",
+        headers=household["headers"],
+    )
+    assert response.status_code == 422
+    assert "outside the regimen effective period" in response.json()["detail"]

@@ -354,6 +354,10 @@ def test_inventory_failure_persists_until_a_manager_reconciles_it(
 
     attention = client.get("/api/v1/doses/attention", headers=household["headers"]).json()
     assert [item["occurrence_id"] for item in attention] == [target["occurrence_id"]]
+    assert attention[0]["profile_name"] == "Amma"
+    assert attention[0]["medication_wording"] == "Metformin 500mg tablet"
+    assert attention[0]["inventory_quantity"] == "1"
+    assert attention[0]["inventory_unit"] == "tablet"
 
     marked = client.post(
         f"/api/v1/doses/attention/{target['occurrence_id']}/mark-reconciled",

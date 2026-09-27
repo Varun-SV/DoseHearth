@@ -894,6 +894,13 @@ class DoseEventCreate(BaseModel):
     device_sequence: int = Field(ge=0)
     note: str | None = Field(default=None, max_length=500)
 
+    @field_validator("occurred_at")
+    @classmethod
+    def _not_materially_in_the_future(cls, value: datetime) -> datetime:
+        if value > datetime.now(UTC) + timedelta(minutes=5):
+            raise ValueError("occurred_at cannot be materially in the future")
+        return value
+
 
 class DoseEventResponse(BaseModel):
     id: UUID
@@ -922,6 +929,12 @@ class DoseInventoryAttentionResponse(BaseModel):
     regimen_id: UUID
     profile_id: UUID
     current_event_id: UUID
+    profile_name: str
+    medication_wording: str
+    prescribed_quantity: Decimal | None
+    prescribed_unit: str | None
+    inventory_quantity: Decimal | None
+    inventory_unit: str | None
     action: str
     revision: int
     inventory_status: str

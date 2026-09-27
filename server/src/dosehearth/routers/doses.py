@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from dosehearth.access import accessible_profile_ids, require_profile_access, require_regimen_access
 from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import DoseEvent, OccurrenceState
+from dosehearth.models import DoseEvent, Medication, OccurrenceState, Profile, Regimen
 from dosehearth.schemas import (
     DoseEventCreate,
     DoseEventResponse,
@@ -28,6 +28,7 @@ from dosehearth.schemas import (
 from dosehearth.services import (
     ServiceError,
     check_prn,
+    parse_schedule_plan,
     record_audit,
     record_dose,
     reserve_regimen_mutation,
@@ -64,6 +65,48 @@ def _to_response(
         inventory_applied=effective_inventory_status in {"applied", "compensated"},
         current=current,
         duplicate=duplicate,
+    )
+
+
+def _inventory_attention_response(
+    session: Session,
+    state: OccurrenceState,
+) -> DoseInventoryAttentionResponse:
+    row = session.execute(
+        select(
+            Profile.display_name,
+            Medication.exact_wording,
+            DoseEvent.dose_variant_id,
+            Regimen.schedule_rule,
+        )
+        .select_from(DoseEvent)
+        .join(Regimen, Regimen.id == DoseEvent.regimen_id)
+        .join(Profile, Profile.id == state.profile_id)
+        .join(Medication, Medication.id == Regimen.medication_id)
+        .where(DoseEvent.id == state.current_event_id)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="dose details not found")
+    profile_name, medication_wording, variant_id, schedule_rule = row
+    try:
+        variant = parse_schedule_plan(schedule_rule).variant(variant_id)
+    except (ServiceError, ValueError):
+        variant = None
+    return DoseInventoryAttentionResponse(
+        occurrence_id=state.occurrence_id,
+        regimen_id=state.regimen_id,
+        profile_id=state.profile_id,
+        current_event_id=state.current_event_id,
+        profile_name=profile_name,
+        medication_wording=medication_wording,
+        prescribed_quantity=variant.prescribed_quantity if variant else None,
+        prescribed_unit=variant.prescribed_unit if variant else None,
+        inventory_quantity=variant.inventory_quantity if variant else None,
+        inventory_unit=variant.inventory_unit if variant else None,
+        action=state.action,
+        revision=state.revision,
+        inventory_status=state.inventory_status,
+        updated_at=state.updated_at,
     )
 
 
@@ -170,23 +213,56 @@ def list_doses(
 def inventory_attention(
     principal: RequireManager,
     session: Session = Depends(get_db),
-) -> list[OccurrenceState]:
-    return list(
-        session.scalars(
-            select(OccurrenceState)
-            .where(
-                OccurrenceState.household_id == principal.household_id,
-                OccurrenceState.inventory_status.in_(
-                    {
-                        "needs_stock_reconciliation",
-                        "conversion_error",
-                        "compensation_error",
-                    }
-                ),
-            )
-            .order_by(OccurrenceState.updated_at.desc())
+) -> list[DoseInventoryAttentionResponse]:
+    rows = session.execute(
+        select(
+            OccurrenceState,
+            Profile.display_name,
+            Medication.exact_wording,
+            DoseEvent.dose_variant_id,
+            Regimen.schedule_rule,
         )
-    )
+        .join(Regimen, Regimen.id == OccurrenceState.regimen_id)
+        .join(Profile, Profile.id == OccurrenceState.profile_id)
+        .join(Medication, Medication.id == Regimen.medication_id)
+        .join(DoseEvent, DoseEvent.id == OccurrenceState.current_event_id)
+        .where(
+            OccurrenceState.household_id == principal.household_id,
+            OccurrenceState.inventory_status.in_(
+                {
+                    "needs_stock_reconciliation",
+                    "conversion_error",
+                    "compensation_error",
+                }
+            ),
+        )
+        .order_by(OccurrenceState.updated_at.desc())
+    ).all()
+    responses: list[DoseInventoryAttentionResponse] = []
+    for state, profile_name, medication_wording, variant_id, schedule_rule in rows:
+        try:
+            variant = parse_schedule_plan(schedule_rule).variant(variant_id)
+        except (ServiceError, ValueError):
+            variant = None
+        responses.append(
+            DoseInventoryAttentionResponse(
+                occurrence_id=state.occurrence_id,
+                regimen_id=state.regimen_id,
+                profile_id=state.profile_id,
+                current_event_id=state.current_event_id,
+                profile_name=profile_name,
+                medication_wording=medication_wording,
+                prescribed_quantity=variant.prescribed_quantity if variant else None,
+                prescribed_unit=variant.prescribed_unit if variant else None,
+                inventory_quantity=variant.inventory_quantity if variant else None,
+                inventory_unit=variant.inventory_unit if variant else None,
+                action=state.action,
+                revision=state.revision,
+                inventory_status=state.inventory_status,
+                updated_at=state.updated_at,
+            )
+        )
+    return responses
 
 
 @router.post(
@@ -198,7 +274,7 @@ def mark_inventory_reconciled(
     payload: InventoryReconciliationMark,
     principal: RequireManager,
     session: Session = Depends(get_db),
-) -> OccurrenceState:
+) -> DoseInventoryAttentionResponse:
     state = session.scalar(
         select(OccurrenceState)
         .where(
@@ -231,7 +307,7 @@ def mark_inventory_reconciled(
         },
     )
     session.flush()
-    return state
+    return _inventory_attention_response(session, state)
 
 
 @router.get("/prn-check/{regimen_id}", response_model=PrnCheckResponse)
