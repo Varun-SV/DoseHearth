@@ -4,8 +4,11 @@ import '../auth/auth_api.dart';
 import '../auth/auth_controller.dart';
 import '../auth/auth_models.dart';
 import '../auth/auth_storage.dart';
+import '../auth/insecure_transport_consent.dart';
 import '../data/mobile_api.dart';
 import '../platform/secure_local_store.dart';
+import '../reminders/android_reminder_gateway.dart';
+import '../sync/device_identity.dart';
 import 'server_driven_home.dart';
 import 'ui.dart';
 
@@ -22,6 +25,8 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
   late final AuthController _controller;
   late final SecureKeyValueStore _store;
   late final DoseHearthDataApiFactory _dataApiFactory;
+  late final InsecureTransportConsentStore _transportConsent;
+  late final AndroidReminderGateway _authorizationReminderGateway;
   int _dataRefreshRequest = 0;
 
   @override
@@ -29,13 +34,48 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _store = widget.secureStore ?? MethodChannelSecureKeyValueStore();
-    _dataApiFactory = widget.dataApiFactory ?? (String url) => IoDoseHearthDataApi(url);
+    _authorizationReminderGateway = AndroidReminderGateway();
+    _transportConsent = InsecureTransportConsentStore(_store);
+    _dataApiFactory = widget.dataApiFactory ??
+        (String url) => IoDoseHearthDataApi(
+              url,
+              allowInsecureHttp: Uri.parse(url).scheme == 'http',
+            );
     _controller = AuthController(
       persistence: SecureAuthSessionPersistence(_store),
       cachePruner: SecureProfileCachePruner(_store),
-      apiFactory: widget.apiFactory ?? (String url) => IoDoseHearthAuthApi(url),
+      apiFactory: widget.apiFactory ??
+          (String url) => IoDoseHearthAuthApi(
+                url,
+                allowInsecureHttp: Uri.parse(url).scheme == 'http',
+              ),
+      beforeSessionCleared: _clearSessionSideEffects,
     );
     _controller.initialize();
+  }
+
+  Future<void> _clearSessionSideEffects(AuthSession session) async {
+    Object? firstError;
+    try {
+      await _authorizationReminderGateway.clearAllReminderState();
+    } on Object catch (error) {
+      firstError = error;
+    }
+    try {
+      final DoseHearthDataApi api = _dataApiFactory(session.serverUrl);
+      if (api is DoseHearthWriteApi) {
+        final DoseHearthWriteApi writeApi = api as DoseHearthWriteApi;
+        await writeApi
+            .disablePushSubscription(
+              session.accessToken,
+              deviceId: await DeviceIdentityStore(_store).deviceId(),
+            )
+            .timeout(const Duration(seconds: 3));
+      }
+    } on Object catch (error) {
+      firstError ??= error;
+    }
+    if (firstError != null) throw firstError;
   }
 
   @override
@@ -67,7 +107,10 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
         listenable: _controller,
         builder: (BuildContext context, Widget? child) => switch (_controller.phase) {
           AuthPhase.booting => const Scaffold(body: Center(child: CircularProgressIndicator())),
-          AuthPhase.signedOut => _LoginPage(controller: _controller),
+          AuthPhase.signedOut => _LoginPage(
+              controller: _controller,
+              transportConsent: _transportConsent,
+            ),
           AuthPhase.passwordChangeRequired => _PasswordPage(controller: _controller),
           AuthPhase.signedIn => _SessionRouter(
               controller: _controller,
@@ -80,8 +123,12 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
 }
 
 class _LoginPage extends StatefulWidget {
-  const _LoginPage({required this.controller});
+  const _LoginPage({
+    required this.controller,
+    required this.transportConsent,
+  });
   final AuthController controller;
+  final InsecureTransportConsentStore transportConsent;
   @override
   State<_LoginPage> createState() => _LoginPageState();
 }
@@ -108,10 +155,56 @@ class _LoginPageState extends State<_LoginPage> {
 
   Future<void> _submit() async {
     if (_login.text.trim().isEmpty || _password.text.isEmpty) return;
+    bool allowInsecureHttp = false;
+    try {
+      final String normalized = normalizeDoseHearthServerUrl(
+        _server.text,
+        allowInsecureHttp: true,
+      );
+      allowInsecureHttp = Uri.parse(normalized).scheme == 'http';
+      if (allowInsecureHttp &&
+          !await widget.transportConsent.contains(normalized)) {
+        if (!mounted) return;
+        final bool approved = await showDialog<bool>(
+              context: context,
+              builder: (BuildContext dialogContext) => AlertDialog(
+                title: const Text('Unencrypted connection'),
+                content: const Text(
+                  'This server uses HTTP. Passwords, medication records, and session tokens may be visible to devices or networks between you and the server. DoseHearth will never silently downgrade an HTTPS address.',
+                ),
+                actions: <Widget>[
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    child: const Text('Cancel'),
+                  ),
+                  FilledButton(
+                    key: const Key('approve-insecure-http'),
+                    onPressed: () => Navigator.pop(dialogContext, true),
+                    child: const Text('Connect using insecure HTTP'),
+                  ),
+                ],
+              ),
+            ) ??
+            false;
+        if (!approved) return;
+        await widget.transportConsent.approve(normalized);
+      }
+    } on FormatException {
+      // The controller presents the shared URL validation message.
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save transport consent securely.'),
+        ),
+      );
+      return;
+    }
     await widget.controller.login(
       serverUrl: _server.text,
       loginName: _login.text,
       password: _password.text,
+      allowInsecureHttp: allowInsecureHttp,
     );
     if (mounted && widget.controller.phase != AuthPhase.signedOut) _password.clear();
   }
@@ -129,7 +222,7 @@ class _LoginPageState extends State<_LoginPage> {
               const SizedBox(height: 18),
               SoftCard(
                 child: Column(children: <Widget>[
-                  TextField(key: const Key('server-url'), controller: _server, keyboardType: TextInputType.url, autocorrect: false, decoration: const InputDecoration(labelText: 'HTTPS server URL', prefixIcon: Icon(Icons.lock_outline_rounded))),
+                  TextField(key: const Key('server-url'), controller: _server, keyboardType: TextInputType.url, autocorrect: false, decoration: const InputDecoration(labelText: 'Server URL', prefixIcon: Icon(Icons.lock_outline_rounded))),
                   const SizedBox(height: 10),
                   TextField(key: const Key('login-name'), controller: _login, autocorrect: false, decoration: const InputDecoration(labelText: 'Login name', prefixIcon: Icon(Icons.person_outline_rounded))),
                   const SizedBox(height: 10),
@@ -161,7 +254,7 @@ class _LoginPageState extends State<_LoginPage> {
                 ]),
               ),
               const SizedBox(height: 10),
-              const Text('HTTPS certificate verification remains enabled. Explicit insecure HTTP consent is a separate transport change.', style: TextStyle(color: AppPalette.muted, fontSize: 10)),
+              const Text('HTTPS is the default. Insecure HTTP requires explicit consent saved separately for each server.', style: TextStyle(color: AppPalette.muted, fontSize: 10)),
             ],
           ),
         ),

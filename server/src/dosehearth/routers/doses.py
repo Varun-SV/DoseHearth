@@ -148,6 +148,7 @@ def log_dose(
             device_id=payload.device_id,
             device_sequence=payload.device_sequence,
             note=payload.note,
+            event_id=payload.event_id,
         )
     except ServiceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error

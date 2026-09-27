@@ -226,6 +226,7 @@ def create_travel_context(
             status_code=409,
             detail="cannot add travel context to an archived profile",
         )
+    _lock_profile_travel_contexts(session, principal.household_id, payload.profile_id)
     _ensure_no_overlap(session, principal.household_id, payload)
 
     context = TravelContext(

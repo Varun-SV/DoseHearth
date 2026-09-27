@@ -39,6 +39,18 @@ function dose(overrides: Partial<ScheduledDose>): ScheduledDose {
     recorded_at: null,
     resolution_revision: 0,
     inventory_status: "not_required",
+    reminder_policy: {
+      enabled: true,
+      due_grace_minutes: 60,
+      re_alert_interval_minutes: 15,
+      max_re_alerts: 2,
+      escalation_after_minutes: 90,
+      channels: ["in_app"],
+    },
+    reminder_status: "pending",
+    reminder_revision: 0,
+    reminder_re_alert_count: 0,
+    reminder_next_alert_at: null,
     ...overrides,
   };
 }

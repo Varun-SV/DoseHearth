@@ -20,7 +20,7 @@ internal class SecureSqliteStore(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "dosehearth-secure.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
         private const val TABLE = "secure_records"
         private const val KEY_ALIAS = "dosehearth-local-aes-v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -41,29 +41,39 @@ internal class SecureSqliteStore(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion == 1 && newVersion == 2) {
+            // Pre-release v1 ciphertext was authenticated but not bound to its
+            // record key. No non-disposable installation data exists yet, so
+            // invalidate that cache/outbox rather than accepting swappable
+            // ciphertext under the dependable-release storage contract.
+            db.execSQL("DROP TABLE IF EXISTS $TABLE")
+            onCreate(db)
+            return
+        }
         throw IllegalStateException(
             "Secure storage migration missing for version $oldVersion -> $newVersion",
         )
     }
 
     fun put(key: String, value: String) {
-        val encrypted = encrypt(value)
+        val encrypted = encrypt(key, value)
         val values = ContentValues().apply {
             put("record_key", key)
             put("nonce", encrypted.first)
             put("ciphertext", encrypted.second)
             put("updated_at", System.currentTimeMillis())
         }
-        writableDatabase.insertWithOnConflict(
+        val inserted = writableDatabase.insertWithOnConflict(
             TABLE,
             null,
             values,
             SQLiteDatabase.CONFLICT_REPLACE,
         )
+        check(inserted != -1L) { "Secure record could not be persisted." }
     }
 
     fun putIfAbsent(key: String, value: String): Boolean {
-        val encrypted = encrypt(value)
+        val encrypted = encrypt(key, value)
         val values = ContentValues().apply {
             put("record_key", key)
             put("nonce", encrypted.first)
@@ -90,7 +100,7 @@ internal class SecureSqliteStore(context: Context) :
             "1",
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
-            return decrypt(cursor.getBlob(0), cursor.getBlob(1))
+            return decrypt(key, cursor.getBlob(0), cursor.getBlob(1))
         }
     }
 
@@ -132,15 +142,17 @@ internal class SecureSqliteStore(context: Context) :
         }
     }
 
-    private fun encrypt(value: String): Pair<ByteArray, ByteArray> {
+    private fun encrypt(key: String, value: String): Pair<ByteArray, ByteArray> {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
         return cipher.iv to cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8))
     }
 
-    private fun decrypt(nonce: ByteArray, ciphertext: ByteArray): String {
+    private fun decrypt(key: String, nonce: ByteArray, ciphertext: ByteArray): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
         val cleartext = cipher.doFinal(ciphertext)
         return String(cleartext, StandardCharsets.UTF_8)
     }

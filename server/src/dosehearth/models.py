@@ -36,6 +36,21 @@ PROFILE_TYPES = ("adult", "child", "dependent_adult", "pet")
 ROLES = ("manager", "member", "caregiver", "guest")
 REGIMEN_STATUSES = ("active", "stopped")
 DOSE_ACTIONS = ("taken", "skipped", "refused", "held", "vomited", "missed", "other")
+REMINDER_INTERACTIONS = ("shown", "dismissed", "snoozed", "re_alerted")
+REMINDER_STATUSES = (
+    "pending",
+    "due",
+    "snoozed",
+    "escalation_due",
+    "notified",
+    "acknowledged",
+    "resolved",
+)
+CAREGIVER_ALERT_STATUSES = ("open", "acknowledged", "resolved")
+NOTIFICATION_CHANNELS = ("push", "smtp", "webhook")
+NOTIFICATION_DELIVERY_STATUSES = ("pending", "delivered", "failed", "cancelled")
+PUSH_PLATFORMS = ("android", "ios")
+PUSH_RELAY_MODES = ("disabled", "self_hosted", "hosted_opaque")
 INVENTORY_RECONCILIATION_STATUSES = (
     "not_required",
     "applied",
@@ -65,6 +80,9 @@ class Household(Base):
     default_timezone: Mapped[str] = mapped_column(Text, nullable=False, default="UTC")
     push_relay_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    reminders_advanced_through: Mapped[datetime | None] = mapped_column(
+        UtcDateTime, nullable=True
+    )
 
     profiles: Mapped[list[Profile]] = relationship(
         back_populates="household", cascade="all, delete-orphan"
@@ -254,6 +272,12 @@ class Regimen(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     instructions_as_written: Mapped[str | None] = mapped_column(Text)
     schedule_rule: Mapped[dict[str, Any]] = mapped_column(SaJSON, nullable=False)
+    # Reminder delivery is administrative policy entered by the household,
+    # not a clinical recommendation. Keeping it with the immutable regimen
+    # version makes a historical escalation explainable.
+    reminder_policy: Mapped[dict[str, Any]] = mapped_column(
+        SaJSON, nullable=False, default=dict
+    )
     # None means every DoseResolution value is permitted, matching the
     # historical behavior before this restriction existed.
     allowed_actions: Mapped[list[str] | None] = mapped_column(SaJSON)
@@ -505,6 +529,224 @@ class OccurrenceState(Base):
     updated_at: Mapped[datetime] = mapped_column(
         UtcDateTime, nullable=False, default=_now, onupdate=_now
     )
+
+
+class ReminderInteraction(Base):
+    """A device-side reminder action, separate from dose resolution.
+
+    Snoozing or dismissing a notification never says what happened to the
+    medicine. Device identity and sequence provide the same durable retry
+    contract as dose events.
+    """
+
+    __tablename__ = "reminder_interactions"
+    __table_args__ = (
+        UniqueConstraint(
+            "household_id",
+            "device_id",
+            "device_sequence",
+            name="reminder_interactions_device_seq_key",
+        ),
+        CheckConstraint(
+            "interaction IN ('shown', 'dismissed', 'snoozed', 're_alerted')",
+            name="reminder_interactions_kind_check",
+        ),
+        Index(
+            "reminder_interactions_household_occurrence_idx",
+            "household_id",
+            "occurrence_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id"), nullable=False)
+    regimen_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("regimens.id"), nullable=False)
+    occurrence_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    interaction: Mapped[str] = mapped_column(String(32), nullable=False)
+    snooze_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    recorded_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    device_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    device_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ReminderState(Base):
+    """Authoritative reminder/escalation state for one occurrence."""
+
+    __tablename__ = "reminder_states"
+    __table_args__ = (
+        UniqueConstraint(
+            "household_id", "occurrence_id", name="reminder_states_occurrence_key"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'due', 'snoozed', 'escalation_due', "
+            "'notified', 'acknowledged', 'resolved')",
+            name="reminder_states_status_check",
+        ),
+        Index("reminder_states_household_status_idx", "household_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id"), nullable=False)
+    regimen_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("regimens.id"), nullable=False)
+    occurrence_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    re_alert_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_alert_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    snoozed_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    last_interaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("reminder_interactions.id")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, nullable=False, default=_now, onupdate=_now
+    )
+
+
+class CaregiverAlert(Base):
+    """Durable Attention-inbox item for an unresolved overdue dose."""
+
+    __tablename__ = "caregiver_alerts"
+    __table_args__ = (
+        UniqueConstraint(
+            "household_id", "occurrence_id", name="caregiver_alerts_occurrence_key"
+        ),
+        CheckConstraint(
+            "status IN ('open', 'acknowledged', 'resolved')",
+            name="caregiver_alerts_status_check",
+        ),
+        Index("caregiver_alerts_household_status_idx", "household_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id"), nullable=False)
+    regimen_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("regimens.id"), nullable=False)
+    occurrence_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    reason: Mapped[str] = mapped_column(String(64), nullable=False, default="unresolved_overdue")
+    acknowledged_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    resolved_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, nullable=False, default=_now, onupdate=_now
+    )
+
+    profile: Mapped[Profile] = relationship()
+    regimen: Mapped[Regimen] = relationship()
+
+
+class PushSubscription(Base):
+    """Opaque relay handle for one signed-in mobile installation."""
+
+    __tablename__ = "push_subscriptions"
+    __table_args__ = (
+        UniqueConstraint(
+            "household_id", "account_id", "device_id", name="push_subscriptions_device_key"
+        ),
+        CheckConstraint(
+            "platform IN ('android', 'ios')", name="push_subscriptions_platform_check"
+        ),
+        Index("push_subscriptions_household_idx", "household_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    device_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False)
+    opaque_handle: Mapped[str] = mapped_column(String(512), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, nullable=False, default=_now, onupdate=_now
+    )
+
+
+class NotificationSettings(Base):
+    """Household-owned adapters for push, SMTP, and generic webhooks."""
+
+    __tablename__ = "notification_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "relay_mode IN ('disabled', 'self_hosted', 'hosted_opaque')",
+            name="notification_settings_relay_mode_check",
+        ),
+    )
+
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), primary_key=True
+    )
+    relay_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="disabled")
+    relay_url: Mapped[str | None] = mapped_column(Text)
+    relay_token: Mapped[str | None] = mapped_column(Text)
+    smtp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    smtp_host: Mapped[str | None] = mapped_column(String(255))
+    smtp_port: Mapped[int] = mapped_column(Integer, nullable=False, default=587)
+    smtp_security: Mapped[str] = mapped_column(String(16), nullable=False, default="starttls")
+    smtp_username: Mapped[str | None] = mapped_column(Text)
+    smtp_password: Mapped[str | None] = mapped_column(Text)
+    smtp_from_address: Mapped[str | None] = mapped_column(String(320))
+    smtp_recipients: Mapped[list[str]] = mapped_column(SaJSON, nullable=False, default=list)
+    webhook_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    webhook_url: Mapped[str | None] = mapped_column(Text)
+    webhook_secret: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class NotificationDelivery(Base):
+    """Retryable delivery record. Its payload is intentionally opaque."""
+
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "alert_id", "channel", "recipient_key", name="notification_deliveries_target_key"
+        ),
+        CheckConstraint(
+            "channel IN ('push', 'smtp', 'webhook')",
+            name="notification_deliveries_channel_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'delivered', 'failed', 'cancelled')",
+            name="notification_deliveries_status_check",
+        ),
+        Index(
+            "notification_deliveries_pending_idx", "status", "next_attempt_at"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
+    household_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("households.id", ondelete="CASCADE"), nullable=False
+    )
+    alert_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("caregiver_alerts.id", ondelete="CASCADE"), nullable=False
+    )
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    recipient_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    delivered_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
 
 
 class InventoryTransaction(Base):

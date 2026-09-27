@@ -3,8 +3,8 @@ import 'package:flutter/services.dart';
 /// Minimal encrypted key/value boundary used by durable mobile subsystems.
 ///
 /// Android stores each value as AES-GCM ciphertext in SQLite with the AES key
-/// held by Android Keystore. The iOS implementation will use the equivalent
-/// Keychain-backed key boundary when that host is added.
+/// held by Android Keystore. iOS stores AES-GCM-sealed files with the key held
+/// by Keychain and excludes the encrypted directory from device backups.
 abstract interface class SecureKeyValueStore {
   Future<void> put(String key, String value);
 

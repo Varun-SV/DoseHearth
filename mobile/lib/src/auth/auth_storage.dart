@@ -77,7 +77,11 @@ class SecureAuthSessionPersistence implements AuthSessionPersistence {
 abstract interface class ProfileCachePruner {
   Future<void> clearAll();
 
-  Future<void> retainProfiles(Set<String> profileIds, {required bool householdWide});
+  Future<void> retainProfiles(
+    Set<String> profileIds, {
+    required bool householdWide,
+    bool preserveAuthorizedCommands = false,
+  });
 }
 
 class SecureProfileCachePruner implements ProfileCachePruner {
@@ -93,12 +97,23 @@ class SecureProfileCachePruner implements ProfileCachePruner {
   /// logout must explicitly purge it to prevent one account's pending action
   /// from being replayed after another account signs in on the same device.
   static const String outboxPrefix = 'outbox/';
+  static const String reminderOutboxPrefix = 'reminder-outbox/';
+  static const String reminderSchedulePrefix = 'reminder/';
+  static const String nativeReminderActionPrefix = 'native-reminder-action/';
+  static const String deliveredReminderMarkerPrefix = 'delivered-reminder/';
 
   final SecureKeyValueStore _store;
 
   @override
   Future<void> clearAll() async {
-    for (final String prefix in <String>[profilePrefix, outboxPrefix]) {
+    for (final String prefix in <String>[
+      profilePrefix,
+      outboxPrefix,
+      reminderOutboxPrefix,
+      reminderSchedulePrefix,
+      nativeReminderActionPrefix,
+      deliveredReminderMarkerPrefix,
+    ]) {
       final List<String> keys = await _store.keys(prefix: prefix);
       for (final String key in keys) {
         await _store.delete(key);
@@ -110,7 +125,27 @@ class SecureProfileCachePruner implements ProfileCachePruner {
   Future<void> retainProfiles(
     Set<String> profileIds, {
     required bool householdWide,
+    bool preserveAuthorizedCommands = false,
   }) async {
+    // Pending commands are safe to retain only when the server has verified
+    // that every previously authorized profile remains in scope. Any role
+    // change or access reduction leaves this false and deletes all
+    // non-profile-keyed records fail-closed.
+    if (!preserveAuthorizedCommands) {
+      for (final String prefix in <String>[
+        outboxPrefix,
+        reminderOutboxPrefix,
+        reminderSchedulePrefix,
+        nativeReminderActionPrefix,
+        deliveredReminderMarkerPrefix,
+      ]) {
+        final List<String> keys = await _store.keys(prefix: prefix);
+        for (final String key in keys) {
+          await _store.delete(key);
+        }
+      }
+    }
+
     if (householdWide) {
       return;
     }

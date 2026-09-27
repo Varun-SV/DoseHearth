@@ -2,9 +2,9 @@
 
 ## Current status
 
-DoseHearth is pre-alpha. The server and web admin can set up a household, manage profiles and medicines, build versioned calendar/elapsed/PRN/phased schedules, preview occurrences, record corrected dose outcomes with revision conflicts, and reconcile exact inventory effects.
+DoseHearth is pre-alpha. The server, web admin, and mobile clients can manage the medication loop: versioned calendar/elapsed/PRN/phased schedules, deterministic occurrences, encrypted offline dose/reminder actions, revision conflicts and corrections, exact inventory effects, native reminders, and caregiver escalation.
 
-It does **not** yet provide complete mobile dose synchronization, qualified native alarm behavior, caregiver escalation, encrypted document/OCR review, multi-household RLS, verified backup restoration, or release-qualified packages on every target platform. It has had no independent security assessment. Use synthetic data only.
+It does **not** yet provide real-device-qualified notification delivery, encrypted document/OCR review, multi-household RLS, verified backup restoration, integrations/emergency sharing, or release-qualified packages on every target platform. It has had no independent security assessment. Use synthetic data only.
 
 !!! info "No end-user installer has been released"
     Official DoseHearth releases will include Docker-free native installers. The Docker commands below are only the current developer and evaluation route.

@@ -2,7 +2,7 @@
 
 DoseHearth is a self-hosted household medication and health-record platform in active development. Its target is a household-controlled server coordinating offline-capable Android and iOS clients, reviewed prescriptions, flexible inventory, reminders, escalation, and local document extraction.
 
-> **Project status:** pre-alpha. The server and web admin implement the medication record loop, including Schedule Model V2, occurrence validation, cross-device dose revisions, compensating inventory corrections, routine anchors, and explicit travel contexts. Mobile dose writes, native reminder orchestration, escalation, verified backup/restore, document/OCR review, multi-household RLS, and release qualification are not complete. Use synthetic data only.
+> **Project status:** pre-alpha. The server, web admin, and mobile clients implement the medication loop, including Schedule Model V2, validated occurrences, cross-device dose revisions, compensating inventory corrections, encrypted offline actions, native reminders, explicit travel contexts, and caregiver escalation. Verified backup/restore, document/OCR review, multi-household RLS, integrations/sharing, production mobile signing, and release qualification are not complete. Use synthetic data only.
 
 ## What makes DoseHearth different
 
@@ -12,7 +12,8 @@ DoseHearth is a self-hosted household medication and health-record platform in a
 - Stock forecasts derived from active prescriptions; physical stock changes only after a confirmed dose or explicit inventory transaction.
 - Deterministic calendar, elapsed, PRN, cycle, alternating, taper, and routine-relative schedule rules with stable logical occurrence identity.
 - Append-only dose revisions with cross-device conflicts and compensating inventory corrections.
-- Planned for the dependable release: offline native reminders and writes, re-alert/escalation, verified backups, and reviewed multilingual OCR/document extraction.
+- Offline native reminders and writes, re-alert/escalation, an in-app caregiver inbox, SMTP, and signed generic webhooks.
+- Planned for the dependable release: verified backups and reviewed multilingual OCR/document extraction.
 - No cloud AI dependency and no medical advice, diagnosis, interaction checking, or automated dosage changes.
 
 ## Repository layout

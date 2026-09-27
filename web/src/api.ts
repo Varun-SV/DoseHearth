@@ -228,6 +228,18 @@ export type DoseStatus =
   | "other"
   | "missed";
 
+export type ReminderChannel = "in_app" | "push" | "smtp" | "webhook";
+
+export type ReminderPolicy = {
+  enabled: boolean;
+  due_grace_minutes: number;
+  re_alert_interval_minutes: number;
+  max_re_alerts: number;
+  escalation_after_minutes: number;
+  channels: ReminderChannel[];
+};
+
+
 export type DoseAction = "taken" | "skipped" | "refused" | "held" | "vomited" | "missed" | "other";
 
 export type ScheduledDose = {
@@ -256,6 +268,11 @@ export type ScheduledDose = {
   recorded_at: string | null;
   resolution_revision: number;
   inventory_status: string;
+  reminder_policy: ReminderPolicy;
+  reminder_status: string;
+  reminder_revision: number;
+  reminder_re_alert_count: number;
+  reminder_next_alert_at: string | null;
 };
 
 export type StockLot = {
@@ -407,6 +424,7 @@ export type Regimen = {
   home_timezone: string;
   timezone_behavior: string;
   instructions_as_written: string | null;
+  reminder_policy: ReminderPolicy;
   start_at: string;
   end_at: string | null;
   stopped_at: string | null;
@@ -419,6 +437,7 @@ export type RegimenCreatePayload = {
   home_timezone: string;
   timezone_behavior: "home" | "travel_local" | "elapsed";
   instructions_as_written?: string | null;
+  reminder_policy?: ReminderPolicy;
   allowed_actions?: DoseAction[] | null;
   start_at: string;
   end_at?: string | null;
@@ -465,6 +484,55 @@ export type DoseInventoryAttention = {
   revision: number;
   inventory_status: string;
   updated_at: string;
+};
+
+export type NotificationSettings = {
+  relay_mode: "disabled" | "self_hosted" | "hosted_opaque";
+  relay_url: string | null;
+  relay_token_configured: boolean;
+  smtp_enabled: boolean;
+  smtp_host: string | null;
+  smtp_port: number;
+  smtp_security: "none" | "starttls" | "tls";
+  smtp_username: string | null;
+  smtp_password_configured: boolean;
+  smtp_from_address: string | null;
+  smtp_recipients: string[];
+  webhook_enabled: boolean;
+  webhook_url: string | null;
+  webhook_secret_configured: boolean;
+  updated_at: string | null;
+};
+
+export type NotificationSettingsUpdate = Partial<{
+  relay_mode: NotificationSettings["relay_mode"];
+  relay_url: string | null;
+  relay_token: string | null;
+  clear_relay_token: boolean;
+  smtp_enabled: boolean;
+  smtp_host: string | null;
+  smtp_port: number;
+  smtp_security: NotificationSettings["smtp_security"];
+  smtp_username: string | null;
+  smtp_password: string | null;
+  clear_smtp_password: boolean;
+  smtp_from_address: string | null;
+  smtp_recipients: string[];
+  webhook_enabled: boolean;
+  webhook_url: string | null;
+  webhook_secret: string | null;
+  clear_webhook_secret: boolean;
+}>;
+
+export type NotificationDelivery = {
+  id: string;
+  alert_id: string;
+  channel: "push" | "smtp" | "webhook";
+  status: "pending" | "delivered" | "failed" | "cancelled";
+  attempts: number;
+  next_attempt_at: string;
+  delivered_at: string | null;
+  last_error: string | null;
 };
 
 export function storedToken(): string | null {
@@ -832,6 +900,24 @@ export const api = {
     request<DoseInventoryAttention>(
       `/api/v1/doses/attention/${occurrenceId}/mark-reconciled`,
       { method: "POST", body: JSON.stringify({ note }) },
+    ),
+
+  notificationSettings: () =>
+    request<NotificationSettings>("/api/v1/reminders/settings"),
+
+  saveNotificationSettings: (payload: NotificationSettingsUpdate) =>
+    request<NotificationSettings>("/api/v1/reminders/settings", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  notificationDeliveries: (limit = 100) =>
+    request<NotificationDelivery[]>(`/api/v1/reminders/deliveries?limit=${limit}`),
+
+  retryNotificationDelivery: (deliveryId: string) =>
+    request<NotificationDelivery>(
+      `/api/v1/reminders/deliveries/${deliveryId}/retry`,
+      { method: "POST" },
     ),
 
   aiSettings: () => request<AiSettings>("/api/v1/settings/ai"),

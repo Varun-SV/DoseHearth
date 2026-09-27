@@ -268,6 +268,65 @@ def test_device_sequence_retry_must_match_the_original_payload(
     assert "different dose-event payload" in collision.json()["detail"]
 
 
+def test_client_event_id_retry_survives_a_new_device_sequence_without_double_stock(
+    client: TestClient,
+    household: dict,
+    fixed_regimen: dict,
+) -> None:
+    target = _target(client, household, fixed_regimen["id"])
+    event_id = str(uuid4())
+    payload = {
+        "event_id": event_id,
+        "regimen_id": target["regimen_id"],
+        "occurrence_id": target["occurrence_id"],
+        "scheduled_at": target["scheduled_at"],
+        "expected_revision": 0,
+        "action": "taken",
+        "occurred_at": datetime.now(UTC).isoformat(),
+        "device_id": "71000000-0000-4000-8000-000000000007",
+        "device_sequence": 1,
+    }
+    first = client.post("/api/v1/doses", headers=household["headers"], json=payload)
+    assert first.status_code == 201, first.text
+    replay = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={**payload, "device_sequence": 2},
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["id"] == event_id
+    assert replay.json()["duplicate"] is True
+
+    reconstructed_native_retry = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            **payload,
+            "device_sequence": 3,
+            # A native action record can outlive its local outbox acknowledgement.
+            # Reconstructing it from the refreshed schedule sees the current
+            # revision, but the immutable event ID and semantic payload are the
+            # same accepted action rather than a new correction.
+            "expected_revision": 1,
+        },
+    )
+    assert reconstructed_native_retry.status_code == 201, reconstructed_native_retry.text
+    assert reconstructed_native_retry.json()["id"] == event_id
+    assert reconstructed_native_retry.json()["duplicate"] is True
+
+    with db.session_scope() as session:
+        lot = session.scalars(select(StockLot)).one()
+        consumes = list(
+            session.scalars(
+                select(InventoryTransaction).where(
+                    InventoryTransaction.transaction_type == "consume"
+                )
+            )
+        )
+    assert lot.quantity == Decimal("2.9")
+    assert len(consumes) == 1
+
+
 def test_client_scheduled_time_is_not_authoritative_metadata(
     client: TestClient,
     household: dict,
@@ -437,6 +496,85 @@ def test_prescribed_strength_and_inventory_consumption_are_independent(
     assert resolved.status_code == 201, resolved.text
     with db.session_scope() as session:
         assert session.scalars(select(StockLot)).one().quantity == Decimal("2.8")
+
+
+def test_lot_expiry_uses_the_household_timezone_during_travel(
+    client: TestClient,
+    household: dict,
+) -> None:
+    """Household inventory expiry follows the configured household timezone,
+    even when a profile has a verified travel context in another zone."""
+
+    medication = client.post(
+        "/api/v1/medications",
+        headers=household["headers"],
+        json={
+            "exact_wording": "Boundary med 100mg tablet",
+            "canonical_unit": "tablet",
+            "dose_form": "tablet",
+        },
+    ).json()
+    client.post(
+        "/api/v1/inventory/lots",
+        headers=household["headers"],
+        json={
+            "medication_id": medication["id"],
+            "quantity": "5",
+            "canonical_unit": "tablet",
+            "expires_on": "2026-03-01",
+        },
+    )
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": medication["id"],
+            "schedule_rule": {"kind": "fixed", "local_times": ["08:00"]},
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": "2026-02-01T00:00:00Z",
+        },
+    ).json()
+    target = _target(client, household, regimen["id"])
+
+    # This instant is still on the lot's expiry date in the household's
+    # Asia/Kolkata timezone but on the next date in the travel timezone.
+    # The household inventory policy therefore still treats this lot as usable.
+    occurred_at = datetime(2026, 3, 1, 17, 0, tzinfo=UTC)
+    travel = client.post(
+        "/api/v1/travel-contexts",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "timezone": "Etc/GMT-8",
+            "effective_from": (occurred_at - timedelta(days=1)).isoformat(),
+            "effective_until": (occurred_at + timedelta(days=1)).isoformat(),
+            "note": "Verified before travel",
+        },
+    )
+    assert travel.status_code == 201, travel.text
+
+    response = client.post(
+        "/api/v1/doses",
+        headers=household["headers"],
+        json={
+            "regimen_id": target["regimen_id"],
+            "occurrence_id": target["occurrence_id"],
+            "occurrence_kind": "scheduled",
+            "rule_id": target["rule_id"],
+            "dose_variant_id": target["dose_variant_id"],
+            "scheduled_at": target["scheduled_at"],
+            "expected_revision": 0,
+            "action": "taken",
+            "occurred_at": occurred_at.isoformat(),
+            "device_id": "70000000-0000-0000-0000-000000000007",
+            "device_sequence": 1,
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["inventory_status"] == "applied"
 
 
 @pytest.mark.parametrize("boundary", ["start", "end", "stop"])

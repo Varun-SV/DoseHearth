@@ -4,6 +4,7 @@ import {
   type Medication,
   type OccurrencePreview,
   type Profile,
+  type ReminderChannel,
   type RoutineAnchor,
   type SchedulePlanV2,
   type DoseAction,
@@ -175,6 +176,14 @@ export function AddRegimenDialog({
   const [startAt, setStartAt] = useState(localInputValue());
   const [endAt, setEndAt] = useState("");
   const [instructions, setInstructions] = useState("");
+  const [remindersEnabled, setRemindersEnabled] = useState(true);
+  const [dueGraceMinutes, setDueGraceMinutes] = useState("60");
+  const [reAlertIntervalMinutes, setReAlertIntervalMinutes] = useState("15");
+  const [maxReAlerts, setMaxReAlerts] = useState("2");
+  const [escalationAfterMinutes, setEscalationAfterMinutes] = useState("90");
+  const [reminderChannels, setReminderChannels] = useState<ReminderChannel[]>(["in_app"]);
+
+
   const [consumingActions, setConsumingActions] = useState<DoseAction[]>(["taken"]);
   const [allowedActions, setAllowedActions] = useState<DoseAction[]>(ALL_DOSE_ACTIONS);
   const [acknowledgeConcurrent, setAcknowledgeConcurrent] = useState(false);
@@ -473,6 +482,14 @@ export function AddRegimenDialog({
         home_timezone: timezone.trim(),
         timezone_behavior: behavior(),
         instructions_as_written: instructions.trim() || null,
+        reminder_policy: {
+          enabled: remindersEnabled,
+          due_grace_minutes: Number.parseInt(dueGraceMinutes, 10),
+          re_alert_interval_minutes: Number.parseInt(reAlertIntervalMinutes, 10),
+          max_re_alerts: Number.parseInt(maxReAlerts, 10),
+          escalation_after_minutes: Number.parseInt(escalationAfterMinutes, 10),
+          channels: reminderChannels,
+        },
         allowed_actions: allowedActions.length === ALL_DOSE_ACTIONS.length
           ? null
           : allowedActions,
@@ -611,6 +628,28 @@ export function AddRegimenDialog({
             )}
           </fieldset>
           <label>Instructions exactly as written<textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} maxLength={1000} /></label>
+
+          <fieldset className="dialog-fieldset">
+            <legend>Reminder and caregiver escalation</legend>
+            <label className="checkbox-row"><input type="checkbox" checked={remindersEnabled} onChange={(event) => setRemindersEnabled(event.target.checked)} /><span>Enable reminders for this regimen</span></label>
+            <div className="field-row two-column">
+              <label>Due grace (minutes)<input type="number" value={dueGraceMinutes} onChange={(event) => setDueGraceMinutes(event.target.value)} inputMode="numeric" min="1" max="1440" required /></label>
+              <label>Re-alert every (minutes)<input type="number" value={reAlertIntervalMinutes} onChange={(event) => setReAlertIntervalMinutes(event.target.value)} inputMode="numeric" min="1" max="1440" required /></label>
+              <label>Maximum re-alerts<input type="number" value={maxReAlerts} onChange={(event) => setMaxReAlerts(event.target.value)} inputMode="numeric" min="0" max="20" required /></label>
+              <label>Escalate after (minutes)<input type="number" value={escalationAfterMinutes} onChange={(event) => setEscalationAfterMinutes(event.target.value)} inputMode="numeric" min="1" max="10080" required /></label>
+            </div>
+            <span className="field-hint">Escalation is administrative. It never changes the prescribed schedule or dose.</span>
+            <div className="weekday-grid" aria-label="Escalation channels">
+              <label className="weekday-toggle"><input type="checkbox" checked disabled /><span>In-app</span></label>
+              {([
+                ["push", "Push"],
+                ["smtp", "Email"],
+                ["webhook", "Webhook"],
+              ] as [ReminderChannel, string][]).map(([channel, label]) => (
+                <label key={channel} className="weekday-toggle"><input type="checkbox" checked={reminderChannels.includes(channel)} onChange={() => setReminderChannels((current) => current.includes(channel) ? current.filter((item) => item !== channel) : [...current, channel])} /><span>{label}</span></label>
+              ))}
+            </div>
+          </fieldset>
 
           <div className="schedule-preview"><div className="panel-heading"><div><strong>30-day simulator</strong><small>Check the dates, local times, variants, DST and travel policy before activation.</small></div><button type="button" onClick={() => void showPreview()} disabled={previewing}>{previewing ? "Building…" : "Preview"}</button></div>{previewError && <p className="form-error" role="alert">{previewError}</p>}{preview.length > 0 && <ol>{preview.slice(0, 16).map((item) => <li key={item.occurrence_id}><time>{item.nominal_local?.replace("T", " ") ?? new Date(item.scheduled_at).toISOString()}</time><span>{item.dose_variant_id ? previewVariantLabels[item.dose_variant_id] : "Dose"} · {item.timezone ?? "elapsed UTC"}</span></li>)}</ol>}{preview.length > 16 && <small>And {preview.length - 16} more occurrences in this window.</small>}</div>
 

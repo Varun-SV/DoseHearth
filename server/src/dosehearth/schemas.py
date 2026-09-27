@@ -116,6 +116,40 @@ ScheduleRule = Annotated[
 ]
 
 
+class ReminderPolicy(BaseModel):
+    """Household-entered reminder policy for one regimen version.
+
+    These timings control administrative alerts only; DoseHearth never derives
+    them from medication data or treats them as clinical instructions.
+    """
+
+    enabled: bool = True
+    due_grace_minutes: int = Field(default=60, ge=1, le=1440)
+    re_alert_interval_minutes: int = Field(default=15, ge=1, le=1440)
+    max_re_alerts: int = Field(default=2, ge=0, le=20)
+    escalation_after_minutes: int = Field(default=90, ge=1, le=10080)
+    channels: list[Literal["in_app", "push", "smtp", "webhook"]] = Field(
+        default_factory=lambda: ["in_app"]
+    )
+
+    @field_validator("channels")
+    @classmethod
+    def _unique_channels(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("reminder policy channels must be unique")
+        if "in_app" not in value:
+            raise ValueError(
+                "the in-app Attention inbox is the required authoritative escalation channel"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _escalation_after_grace(self) -> ReminderPolicy:
+        if self.escalation_after_minutes < self.due_grace_minutes:
+            raise ValueError("escalation must not begin before the due grace period ends")
+        return self
+
+
 # Schedule model V2 ---------------------------------------------------------
 
 
@@ -272,7 +306,7 @@ class ElapsedScheduleRuleV2(BaseModel):
     rule_id: UUID = Field(default_factory=uuid4)
     dose_variant_id: UUID
     anchor_utc: AwareDatetime
-    every_minutes: Decimal = Field(gt=0, le=Decimal(60 * 24 * 30))
+    every_minutes: Decimal = Field(ge=1, le=Decimal(60 * 24 * 30))
 
     def to_domain(self) -> IntervalRule:
         return IntervalRule(
@@ -594,6 +628,7 @@ class RegimenCreate(BaseModel):
     home_timezone: str = Field(min_length=1, max_length=64)
     timezone_behavior: Literal["home", "travel_local", "elapsed"] = "home"
     instructions_as_written: str | None = Field(default=None, max_length=1000)
+    reminder_policy: ReminderPolicy = Field(default_factory=ReminderPolicy)
     start_at: AwareDatetime
     end_at: AwareDatetime | None = None
     # Safety rule: a new prescription never silently stops or replaces an
@@ -722,6 +757,7 @@ class RegimenResponse(BaseModel):
     home_timezone: str
     timezone_behavior: str
     instructions_as_written: str | None
+    reminder_policy: ReminderPolicy
     start_at: datetime
     end_at: datetime | None
     stopped_at: datetime | None
@@ -848,6 +884,11 @@ class ScheduledDoseResponse(BaseModel):
     recorded_at: datetime | None
     resolution_revision: int
     inventory_status: str
+    reminder_policy: ReminderPolicy
+    reminder_status: str
+    reminder_revision: int
+    reminder_re_alert_count: int
+    reminder_next_alert_at: datetime | None
 
 
 class SchedulePreviewRequest(BaseModel):
@@ -881,6 +922,7 @@ class OccurrenceResponse(BaseModel):
 
 
 class DoseEventCreate(BaseModel):
+    event_id: UUID = Field(default_factory=uuid4)
     regimen_id: UUID
     occurrence_id: UUID
     occurrence_kind: Literal["scheduled", "prn"] | None = None
@@ -922,6 +964,170 @@ class DoseEventResponse(BaseModel):
     inventory_applied: bool
     current: bool = True
     duplicate: bool = False
+
+
+class ReminderInteractionCreate(BaseModel):
+    event_id: UUID = Field(default_factory=uuid4)
+    regimen_id: UUID
+    occurrence_id: UUID
+    scheduled_at: AwareDatetime
+    expected_revision: int = Field(default=0, ge=0)
+    interaction: Literal["shown", "dismissed", "snoozed", "re_alerted"]
+    snooze_until: AwareDatetime | None = None
+    occurred_at: AwareDatetime
+    device_id: UUID
+    device_sequence: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _snooze_contract(self) -> ReminderInteractionCreate:
+        if self.interaction == "snoozed":
+            if self.snooze_until is None:
+                raise ValueError("snooze_until is required for a snoozed reminder")
+            if self.snooze_until <= self.occurred_at:
+                raise ValueError("snooze_until must be after occurred_at")
+        elif self.snooze_until is not None:
+            raise ValueError("snooze_until is only valid for a snoozed reminder")
+        return self
+
+
+class ReminderInteractionResponse(BaseModel):
+    id: UUID
+    regimen_id: UUID
+    profile_id: UUID
+    occurrence_id: UUID
+    scheduled_at: datetime
+    interaction: str
+    snooze_until: datetime | None
+    occurred_at: datetime
+    recorded_at: datetime
+    state_status: str
+    revision: int
+    re_alert_count: int
+    next_alert_at: datetime | None
+    duplicate: bool = False
+
+
+class CaregiverAlertResponse(BaseModel):
+    id: UUID
+    occurrence_id: UUID
+    regimen_id: UUID
+    profile_id: UUID
+    profile_name: str
+    medication_wording: str
+    scheduled_at: datetime
+    status: str
+    reason: str
+    acknowledged_by: UUID | None
+    acknowledged_at: datetime | None
+    resolved_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReminderAdvanceResponse(BaseModel):
+    scanned_occurrences: int
+    alerts_created: int
+    alerts_resolved: int
+    deliveries_queued: int
+
+
+class PushSubscriptionRegister(BaseModel):
+    device_id: UUID
+    platform: Literal["android", "ios"]
+    provider_token: str = Field(min_length=16, max_length=8192)
+
+
+class PushRegistrationStatus(BaseModel):
+    enabled: bool
+    relay_mode: Literal["disabled", "self_hosted", "hosted_opaque"]
+    registration_required: bool
+
+
+class PushSubscriptionResponse(ORMModel):
+    id: UUID
+    device_id: UUID
+    platform: str
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class NotificationSettingsUpdate(BaseModel):
+    relay_mode: Literal["disabled", "self_hosted", "hosted_opaque"] | None = None
+    relay_url: str | None = Field(default=None, max_length=2048)
+    relay_token: str | None = Field(default=None, max_length=8192)
+    clear_relay_token: bool = False
+    smtp_enabled: bool | None = None
+    smtp_host: str | None = Field(default=None, max_length=255)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    smtp_security: Literal["none", "starttls", "tls"] | None = None
+    smtp_username: str | None = Field(default=None, max_length=512)
+    smtp_password: str | None = Field(default=None, max_length=8192)
+    clear_smtp_password: bool = False
+    smtp_from_address: str | None = Field(default=None, max_length=320)
+    smtp_recipients: list[str] | None = Field(default=None, max_length=100)
+    webhook_enabled: bool | None = None
+    webhook_url: str | None = Field(default=None, max_length=512)
+    webhook_secret: str | None = Field(default=None, max_length=8192)
+    clear_webhook_secret: bool = False
+
+    @field_validator("smtp_from_address")
+    @classmethod
+    def _from_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if (
+            not cleaned
+            or "@" not in cleaned
+            or any(char.isspace() for char in cleaned)
+        ):
+            raise ValueError("smtp_from_address must be a valid email address")
+        return cleaned
+
+    @field_validator("smtp_recipients")
+    @classmethod
+    def _email_recipients(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned = [item.strip() for item in value]
+        if any(
+            not item or "@" not in item or any(char.isspace() for char in item)
+            for item in cleaned
+        ):
+            raise ValueError("smtp_recipients must contain valid email addresses")
+        if len(cleaned) != len(set(item.lower() for item in cleaned)):
+            raise ValueError("smtp_recipients must be unique")
+        return cleaned
+
+
+class NotificationSettingsResponse(BaseModel):
+    relay_mode: str
+    relay_url: str | None
+    relay_token_configured: bool
+    smtp_enabled: bool
+    smtp_host: str | None
+    smtp_port: int
+    smtp_security: str
+    smtp_username: str | None
+    smtp_password_configured: bool
+    smtp_from_address: str | None
+    smtp_recipients: list[str]
+    webhook_enabled: bool
+    webhook_url: str | None
+    webhook_secret_configured: bool
+    updated_at: datetime | None
+
+
+class NotificationDeliveryResponse(ORMModel):
+    id: UUID
+    alert_id: UUID
+    channel: str
+    status: str
+    attempts: int
+    next_attempt_at: datetime
+    delivered_at: datetime | None
+    last_error: str | None
 
 
 class DoseInventoryAttentionResponse(BaseModel):

@@ -41,14 +41,20 @@ class AuthApiNetworkException implements Exception {
   String toString() => 'AuthApiNetworkException($message)';
 }
 
-String normalizeDoseHearthServerUrl(String value) {
+String normalizeDoseHearthServerUrl(
+  String value, {
+  bool allowInsecureHttp = false,
+}) {
   final String trimmed = value.trim();
   final Uri? uri = Uri.tryParse(trimmed);
   if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
     throw const FormatException('Enter a complete DoseHearth server URL.');
   }
-  if (uri.scheme.toLowerCase() != 'https') {
-    throw const FormatException('DoseHearth mobile connections require HTTPS.');
+  final String scheme = uri.scheme.toLowerCase();
+  if (scheme != 'https' && !(allowInsecureHttp && scheme == 'http')) {
+    throw const FormatException(
+      'Use HTTPS, or explicitly approve insecure HTTP for this server.',
+    );
   }
   if (uri.userInfo.isNotEmpty || uri.query.isNotEmpty || uri.fragment.isNotEmpty) {
     throw const FormatException('Use the server origin only, without credentials or query text.');
@@ -59,8 +65,14 @@ String normalizeDoseHearthServerUrl(String value) {
 }
 
 class IoDoseHearthAuthApi implements DoseHearthAuthApi {
-  IoDoseHearthAuthApi(String serverUrl, {HttpClient? httpClient})
-      : _serverUrl = normalizeDoseHearthServerUrl(serverUrl),
+  IoDoseHearthAuthApi(
+    String serverUrl, {
+    HttpClient? httpClient,
+    bool allowInsecureHttp = false,
+  })  : _serverUrl = normalizeDoseHearthServerUrl(
+          serverUrl,
+          allowInsecureHttp: allowInsecureHttp,
+        ),
         _httpClient = httpClient;
 
   final String _serverUrl;

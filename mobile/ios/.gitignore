@@ -1,0 +1,10 @@
+Pods/
+.symlinks/
+Flutter/Generated.xcconfig
+Flutter/ephemeral/
+Flutter/flutter_export_environment.sh
+Runner/GeneratedPluginRegistrant.h
+Runner/GeneratedPluginRegistrant.m
+*.xcuserstate
+xcuserdata/
+DerivedData/

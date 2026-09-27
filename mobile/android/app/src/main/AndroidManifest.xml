@@ -11,7 +11,7 @@
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
-        android:usesCleartextTraffic="false">
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -34,6 +34,9 @@
             android:name=".AlarmReceiver"
             android:exported="false" />
         <receiver
+            android:name=".ReminderActionReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".BootReceiver"
             android:enabled="true"
             android:exported="false">
@@ -46,6 +49,12 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="firebase_analytics_collection_enabled"
+            android:value="false" />
     </application>
 
     <queries>
