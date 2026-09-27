@@ -17,7 +17,11 @@ import {
 } from "./api";
 import { Dialog } from "./forms";
 import type { Profile } from "./api";
-import { AccessAssignments, ProfilesPanel } from "./ProfileAccessAdmin";
+import {
+  AccessAssignments,
+  ProfilesPanel,
+  RoutineAndTravelPanel,
+} from "./ProfileAccessAdmin";
 
 const MINIMUM_PASSWORD_LENGTH = 12;
 
@@ -88,6 +92,7 @@ export function Household({
       {tab === "members" && isManager && (
         <>
           <ProfilesPanel profiles={profiles} onChanged={onProfilesChanged} />
+          <RoutineAndTravelPanel profiles={profiles} onChanged={onProfilesChanged} />
           <Members
             currentAccountId={accountId}
             onAccountsChanged={() => setAccessRevision((value) => value + 1)}

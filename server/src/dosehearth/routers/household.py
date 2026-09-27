@@ -3,17 +3,33 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from dosehearth.access import accessible_medication_ids, accessible_profile_ids
 from dosehearth.auth import CurrentPrincipal, RequireManager
 from dosehearth.db import get_db
-from dosehearth.models import AuditEvent, DoseEvent, Medication, Profile, Regimen, StockLot
+from dosehearth.models import (
+    AuditEvent,
+    DoseEvent,
+    Household,
+    Medication,
+    Profile,
+    Regimen,
+    RoutineAnchor,
+    RoutineEvent,
+    StockLot,
+    TravelContext,
+)
 from dosehearth.schemas import (
+    HouseholdTimezoneResponse,
+    HouseholdTimezoneUpdate,
     MedicationCreate,
     MedicationResponse,
     ProfileCreate,
@@ -29,6 +45,9 @@ MOBILE_AUDIT_TARGET_TYPES = (
     "regimen",
     "dose_event",
     "stock_lot",
+    "routine_anchor",
+    "routine_event",
+    "travel_context",
 )
 
 
@@ -58,6 +77,18 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             StockLot.household_id == principal.household_id,
             StockLot.medication_id.in_(medication_scope),
         )
+        routine_anchor_ids = select(RoutineAnchor.id).where(
+            RoutineAnchor.household_id == principal.household_id,
+            RoutineAnchor.profile_id.in_(profile_scope),
+        )
+        routine_event_ids = select(RoutineEvent.id).where(
+            RoutineEvent.household_id == principal.household_id,
+            RoutineEvent.profile_id.in_(profile_scope),
+        )
+        travel_context_ids = select(TravelContext.id).where(
+            TravelContext.household_id == principal.household_id,
+            TravelContext.profile_id.in_(profile_scope),
+        )
         visible_target = or_(
             and_(AuditEvent.target_type == "profile", AuditEvent.target_id.in_(profile_scope)),
             and_(AuditEvent.target_type == "regimen", AuditEvent.target_id.in_(regimen_ids)),
@@ -69,6 +100,18 @@ def _scoped_mobile_revision(session: Session, principal: CurrentPrincipal) -> in
             and_(
                 AuditEvent.target_type == "stock_lot",
                 AuditEvent.target_id.in_(stock_lot_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "routine_anchor",
+                AuditEvent.target_id.in_(routine_anchor_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "routine_event",
+                AuditEvent.target_id.in_(routine_event_ids),
+            ),
+            and_(
+                AuditEvent.target_type == "travel_context",
+                AuditEvent.target_id.in_(travel_context_ids),
             ),
         )
         count = session.scalar(
@@ -102,6 +145,72 @@ def mobile_data_revision(
     return {"revision": _scoped_mobile_revision(session, principal)}
 
 
+@router.get("/household/timezone", response_model=HouseholdTimezoneResponse)
+def read_household_timezone(
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> HouseholdTimezoneResponse:
+    """Report the stored household timezone and whether this build resolves it.
+
+    An installation configured before the timezone was validated at setup can
+    be carrying a value that no longer resolves. Reporting it verbatim, with
+    the verdict alongside, lets a manager see what to correct without the
+    server having guessed on their behalf.
+    """
+
+    household = session.get(Household, principal.household_id)
+    if household is None:
+        raise HTTPException(status_code=404, detail="household not found")
+    try:
+        ZoneInfo(household.default_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        resolvable = False
+    else:
+        resolvable = True
+    return HouseholdTimezoneResponse(
+        default_timezone=household.default_timezone, resolvable=resolvable
+    )
+
+
+@router.put("/household/timezone", response_model=HouseholdTimezoneResponse)
+def repair_household_timezone(
+    payload: HouseholdTimezoneUpdate,
+    principal: RequireManager,
+    session: Session = Depends(get_db),
+) -> HouseholdTimezoneResponse:
+    """Set the household timezone to a validated IANA zone.
+
+    This is the repair path for an installation whose stored timezone this
+    build cannot resolve: schedules and inventory forecasts refuse to compute
+    against such a value rather than silently treating it as UTC, and only a
+    manager saying what the zone should be can clear that.
+    """
+
+    candidate = payload.default_timezone.strip()
+    try:
+        ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise HTTPException(
+            status_code=422, detail=f"unknown IANA timezone {candidate!r}"
+        ) from error
+    household = session.get(Household, principal.household_id)
+    if household is None:
+        raise HTTPException(status_code=404, detail="household not found")
+    previous = household.default_timezone
+    household.default_timezone = candidate
+    session.flush()
+    record_audit(
+        session,
+        principal.household_id,
+        principal.account_id,
+        "household.timezone_repaired",
+        "household",
+        household.id,
+        {"previous": previous, "current": candidate},
+    )
+    return HouseholdTimezoneResponse(default_timezone=candidate, resolvable=True)
+
+
 @router.get("/profiles", response_model=list[ProfileResponse])
 def list_profiles(
     principal: CurrentPrincipal,
@@ -125,6 +234,15 @@ def create_profile(
     principal: RequireManager,
     session: Session = Depends(get_db),
 ) -> Profile:
+    if payload.timezone:
+        try:
+            ZoneInfo(payload.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown IANA timezone {payload.timezone!r}",
+            ) from error
+
     profile = Profile(
         household_id=principal.household_id,
         profile_type=payload.profile_type,
@@ -149,16 +267,47 @@ def create_profile(
 def archive_profile(
     profile_id: UUID,
     principal: RequireManager,
+    stop_active_regimens: bool = False,
     session: Session = Depends(get_db),
 ) -> None:
     """Archive rather than delete: a profile's dose history is a record the
     household may need to keep."""
 
+    locked_archived_at = lock_profile(session, principal.household_id, profile_id)
     profile = _get_profile(session, principal.household_id, profile_id)
-    if profile.archived_at is None:
-        from datetime import UTC, datetime
+    active_regimens = list(
+        session.scalars(
+            select(Regimen).where(
+                Regimen.household_id == principal.household_id,
+                Regimen.profile_id == profile.id,
+                Regimen.status == "active",
+            )
+        )
+    )
+    if active_regimens and not stop_active_regimens:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "profile has active regimens; explicitly stop them to archive",
+                "regimen_ids": [str(item.id) for item in active_regimens],
+            },
+        )
 
-        profile.archived_at = datetime.now(UTC)
+    if locked_archived_at is None:
+        archived_at = datetime.now(UTC)
+        for regimen in active_regimens:
+            regimen.status = "stopped"
+            regimen.stopped_at = archived_at
+            regimen.stopped_by = principal.account_id
+            record_audit(
+                session,
+                principal.household_id,
+                principal.account_id,
+                "regimen.stopped_for_profile_archive",
+                "regimen",
+                regimen.id,
+            )
+        profile.archived_at = archived_at
         record_audit(
             session,
             principal.household_id,
@@ -166,6 +315,7 @@ def archive_profile(
             "profile.archived",
             "profile",
             profile.id,
+            {"stopped_regimen_ids": [str(item.id) for item in active_regimens]},
         )
 
 
@@ -226,6 +376,45 @@ def _get_profile(session: Session, household_id: UUID, profile_id: UUID) -> Prof
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
     return profile
+
+
+def lock_profile(session: Session, household_id: UUID, profile_id: UUID) -> datetime | None:
+    """Serialize profile archival against concurrent schedule mutations.
+
+    PostgreSQL uses a row lock. SQLite ignores FOR UPDATE, so reserve its
+    single writer with a self-assignment update before reading archival state.
+    """
+
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            result = session.execute(
+                update(Profile)
+                .where(Profile.id == profile_id, Profile.household_id == household_id)
+                .values(archived_at=Profile.archived_at)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="profile not found"
+                )
+            return session.scalar(
+                select(Profile.archived_at).where(
+                    Profile.id == profile_id,
+                    Profile.household_id == household_id,
+                )
+            )
+        row = session.execute(
+            select(Profile.archived_at)
+            .where(Profile.id == profile_id, Profile.household_id == household_id)
+            .with_for_update()
+        ).first()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
+        return row[0]
+    except OperationalError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="another profile update is in progress; refresh and retry",
+        ) from error
 
 
 def get_medication(session: Session, household_id: UUID, medication_id: UUID) -> Medication:

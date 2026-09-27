@@ -41,6 +41,12 @@ export function doseStatusLabel(status: DoseStatus): string {
       return "Skipped";
     case "refused":
       return "Refused";
+    case "held":
+      return "Held";
+    case "vomited":
+      return "Vomited";
+    case "other":
+      return "Other outcome";
     case "missed":
       return "Missed";
     case "due":
@@ -54,7 +60,15 @@ export function doseStatusLabel(status: DoseStatus): string {
 
 /** True once a dose has an outcome, so the log buttons can be hidden. */
 export function isResolved(status: DoseStatus): boolean {
-  return status === "taken" || status === "skipped" || status === "refused" || status === "missed";
+  return (
+    status === "taken" ||
+    status === "skipped" ||
+    status === "refused" ||
+    status === "held" ||
+    status === "vomited" ||
+    status === "other" ||
+    status === "missed"
+  );
 }
 
 /** Days remaining, without rounding a real shortfall down to a bare "0 days". */

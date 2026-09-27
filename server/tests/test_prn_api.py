@@ -51,7 +51,9 @@ def _take(
         headers=household["headers"],
         json={
             "regimen_id": regimen_id,
-            "occurrence_id": f"33333333-3333-3333-3333-{sequence:012d}",
+            # A PRN administration is deliberately client-created UUIDv4;
+            # scheduled logical slots occupy the UUIDv5 identity space.
+            "occurrence_id": f"33333333-3333-4333-8333-{sequence:012d}",
             "action": "taken",
             "occurred_at": when.isoformat(),
             "device_id": DEVICE,
@@ -89,6 +91,22 @@ def test_minimum_interval_blocks_a_dose_taken_too_soon(
     too_soon = _take(client, household, prn_regimen["id"], now, 2)
     assert too_soon.status_code == 409
     assert "minimum_interval" in too_soon.json()["detail"]
+
+
+def test_prn_dose_rejects_a_materially_future_device_timestamp(
+    client: TestClient,
+    household: dict[str, Any],
+    prn_regimen: dict[str, Any],
+) -> None:
+    response = _take(
+        client,
+        household,
+        prn_regimen["id"],
+        datetime.now(UTC) + timedelta(minutes=10),
+        1,
+    )
+    assert response.status_code == 422
+    assert "cannot be materially in the future" in response.text
 
 
 def test_rolling_limit_blocks_the_third_dose_in_a_day(
@@ -130,7 +148,7 @@ def test_skipping_a_prn_dose_is_not_limited(
         headers=household["headers"],
         json={
             "regimen_id": prn_regimen["id"],
-            "occurrence_id": "44444444-4444-4444-4444-444444444444",
+            "occurrence_id": "44444444-4444-4444-8444-444444444444",
             "action": "skipped",
             "occurred_at": now.isoformat(),
             "device_id": DEVICE,
@@ -147,3 +165,36 @@ def test_prn_check_on_a_fixed_regimen_is_rejected(
         f"/api/v1/doses/prn-check/{fixed_regimen['id']}", headers=household["headers"]
     )
     assert response.status_code == 422
+
+
+def test_prn_check_after_regimen_end_is_rejected(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    now = datetime.now(UTC)
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=household["headers"],
+        json={
+            "profile_id": household["profile"]["id"],
+            "medication_id": household["medication"]["id"],
+            "schedule_rule": {
+                "kind": "prn",
+                "max_doses": 2,
+                "rolling_window_hours": "24",
+            },
+            "dose_quantity": "1",
+            "dose_unit": "tablet",
+            "home_timezone": "Asia/Kolkata",
+            "start_at": (now - timedelta(days=2)).isoformat(),
+            "end_at": (now - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    response = client.get(
+        f"/api/v1/doses/prn-check/{regimen.json()['id']}",
+        headers=household["headers"],
+    )
+    assert response.status_code == 422
+    assert "outside the regimen effective period" in response.json()["detail"]

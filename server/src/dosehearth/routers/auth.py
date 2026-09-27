@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
@@ -80,6 +81,14 @@ def run_setup(payload: SetupRequest, session: Session = Depends(get_db)) -> Scop
             status_code=status.HTTP_409_CONFLICT,
             detail="this server is already configured",
         )
+
+    try:
+        ZoneInfo(payload.default_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"unknown IANA timezone {payload.default_timezone!r}",
+        ) from error
 
     household = Household(
         name=payload.household_name,

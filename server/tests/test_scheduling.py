@@ -124,6 +124,40 @@ class PrnPolicyTests(TestCase):
         self.assertEqual(decision.reason, "rolling_limit")
         self.assertEqual(decision.next_permitted_at, datetime(2026, 8, 2, 13, tzinfo=UTC))
 
+    def test_a_backdated_dose_is_checked_against_later_confirmed_doses_too(self) -> None:
+        """Two existing doses already 2h and 6h apart pass the rolling
+        limit on their own (any 24h window sees at most 2). Backfilling a
+        third, earlier dose must still be checked against the window that
+        the LATER doses fall into, not just what came before the backfill:
+        filtering to predecessors alone would see zero prior doses and
+        wrongly permit it, letting three doses land in one 24h window."""
+
+        policy = PrnPolicy(max_doses=2, rolling_window=timedelta(hours=24))
+        later_doses = [
+            datetime(2026, 8, 2, 10, tzinfo=UTC),
+            datetime(2026, 8, 2, 14, tzinfo=UTC),
+        ]
+        backdated_request = datetime(2026, 8, 2, 8, tzinfo=UTC)
+
+        decision = evaluate_prn_policy(policy, later_doses, backdated_request)
+
+        self.assertFalse(decision.permitted)
+        self.assertEqual(decision.reason, "rolling_limit")
+
+    def test_a_backdated_dose_is_checked_against_a_later_doses_minimum_interval(self) -> None:
+        policy = PrnPolicy(
+            max_doses=10,
+            rolling_window=timedelta(hours=24),
+            minimum_interval=timedelta(hours=4),
+        )
+        later_dose = [datetime(2026, 8, 2, 10, tzinfo=UTC)]
+        backdated_request = datetime(2026, 8, 2, 9, tzinfo=UTC)
+
+        decision = evaluate_prn_policy(policy, later_dose, backdated_request)
+
+        self.assertFalse(decision.permitted)
+        self.assertEqual(decision.reason, "minimum_interval")
+
     def test_minimum_interval_can_be_stricter(self) -> None:
         policy = PrnPolicy(
             max_doses=4,

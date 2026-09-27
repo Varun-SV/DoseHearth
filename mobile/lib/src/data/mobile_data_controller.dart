@@ -171,9 +171,7 @@ class MobileDataController extends ChangeNotifier {
         : session.profileScope.profileIdSet;
     return regimens.any(
       (MobileRegimen item) =>
-          item.status == 'active' &&
-          item.scheduleRule['kind']?.toString() == 'fixed' &&
-          item.timezoneBehavior == 'travel_local' &&
+          item.travelContextUnresolved &&
           (allowed == null || allowed.contains(item.profileId)),
     );
   }
@@ -184,7 +182,7 @@ class MobileDataController extends ChangeNotifier {
   ) async {
     // Regimens are read before Today so the client can label any unresolved
     // travel-local schedules. The mobile Today endpoint deliberately omits only
-    // fixed travel-local occurrences that lack verified travel context; home
+    // travel-local occurrences that lack verified travel context; home
     // and elapsed schedules remain visible for every authorized profile.
     final List<Object> base = await Future.wait<Object>(
       <Future<Object>>[

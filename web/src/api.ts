@@ -101,6 +101,121 @@ export type Medication = {
   unit_conversions: { from_unit: string; to_unit: string; multiplier: string }[];
 };
 
+export type DoseVariant = {
+  variant_id: string;
+  label: string;
+  prescribed_quantity: string;
+  prescribed_unit: string;
+  inventory_quantity: string;
+  inventory_unit: string;
+};
+
+export type CalendarRecurrence = {
+  kind: "daily" | "weekly" | "specific_dates" | "cycle";
+  anchor_date?: string | null;
+  interval?: number;
+  weekdays?: number[];
+  specific_dates?: string[];
+  on_days?: number | null;
+  off_days?: number | null;
+};
+
+export type ScheduleRuleV2 =
+  | {
+      kind: "calendar";
+      rule_id: string;
+      dose_variant_id: string;
+      local_times: string[];
+      recurrence: CalendarRecurrence;
+      included_dates?: string[];
+      excluded_dates?: string[];
+      active_from?: string | null;
+      active_until?: string | null;
+      ambiguous_time_policy?: "earlier" | "later";
+    }
+  | {
+      kind: "relative";
+      rule_id: string;
+      dose_variant_id: string;
+      routine_anchor_id: string;
+      offset_minutes: number;
+      recurrence: CalendarRecurrence;
+      included_dates?: string[];
+      excluded_dates?: string[];
+      active_from?: string | null;
+      active_until?: string | null;
+      ambiguous_time_policy?: "earlier" | "later";
+    }
+  | {
+      kind: "elapsed_interval";
+      rule_id: string;
+      dose_variant_id: string;
+      anchor_utc: string;
+      every_minutes: string;
+    }
+  | {
+      kind: "prn";
+      rule_id: string;
+      dose_variant_id: string;
+      max_doses: number;
+      rolling_window_hours: string;
+      minimum_interval_hours: string | null;
+    };
+
+export type SchedulePlanV2 = {
+  version: 2;
+  inventory_consuming_actions?: DoseAction[];
+  dose_variants: DoseVariant[];
+  rules: ScheduleRuleV2[];
+};
+
+export type RoutineAnchor = {
+  id: string;
+  profile_id: string;
+  label: string;
+  default_local_time: string;
+  archived_at: string | null;
+};
+
+export type RoutineAnchorOverride = {
+  id: string;
+  routine_anchor_id: string;
+  local_date: string;
+  local_time: string | null;
+  note: string | null;
+};
+
+export type TravelContext = {
+  id: string;
+  profile_id: string;
+  timezone: string;
+  effective_from: string;
+  effective_until: string | null;
+  verified_by: string;
+  note: string | null;
+  created_at: string;
+};
+
+export type TravelImpact = {
+  occurrence_id: string;
+  regimen_id: string;
+  medication_wording: string;
+  before_scheduled_at: string | null;
+  before_timezone: string | null;
+  after_scheduled_at: string | null;
+  after_timezone: string | null;
+};
+
+export type OccurrencePreview = {
+  occurrence_id: string;
+  rule_id: string;
+  dose_variant_id: string | null;
+  scheduled_at: string;
+  nominal_local: string | null;
+  nominal_slot: string | null;
+  timezone: string | null;
+};
+
 export type DoseStatus =
   | "upcoming"
   | "due"
@@ -108,10 +223,19 @@ export type DoseStatus =
   | "taken"
   | "skipped"
   | "refused"
+  | "held"
+  | "vomited"
+  | "other"
   | "missed";
 
+export type DoseAction = "taken" | "skipped" | "refused" | "held" | "vomited" | "missed" | "other";
+
 export type ScheduledDose = {
+  allowed_actions?: DoseAction[] | null;
   occurrence_id: string;
+  rule_id: string;
+  dose_variant_id: string;
+  dose_variant_label: string;
   regimen_id: string;
   profile_id: string;
   profile_name: string;
@@ -119,12 +243,19 @@ export type ScheduledDose = {
   medication_wording: string;
   scheduled_at: string;
   nominal_local: string | null;
+  nominal_slot: string | null;
   timezone: string | null;
+  prescribed_quantity: string;
+  prescribed_unit: string;
+  inventory_quantity: string;
+  inventory_unit: string;
   dose_quantity: string;
   dose_unit: string;
   status: DoseStatus;
   recorded_action: string | null;
   recorded_at: string | null;
+  resolution_revision: number;
+  inventory_status: string;
 };
 
 export type StockLot = {
@@ -143,6 +274,7 @@ export type InventoryTransaction = {
   stock_lot_id: string;
   medication_id: string;
   dose_event_id: string | null;
+  reverses_transaction_id: string | null;
   actor_account_id: string | null;
   actor_display_name: string | null;
   transaction_type: string;
@@ -163,6 +295,8 @@ export type Forecast = {
   projected_runout_at: string | null;
   expired_lot_ids: string[];
   expiring_lot_ids: string[];
+  forecastability: string;
+  schedule_horizon_days: number;
   disclaimer: string;
 };
 
@@ -266,6 +400,7 @@ export type Regimen = {
   medication_id: string;
   medication_wording: string;
   status: string;
+  schedule: SchedulePlanV2;
   schedule_rule: Record<string, unknown>;
   dose_quantity: string;
   dose_unit: string;
@@ -275,6 +410,61 @@ export type Regimen = {
   start_at: string;
   end_at: string | null;
   stopped_at: string | null;
+};
+
+export type RegimenCreatePayload = {
+  profile_id: string;
+  medication_id: string;
+  schedule: SchedulePlanV2;
+  home_timezone: string;
+  timezone_behavior: "home" | "travel_local" | "elapsed";
+  instructions_as_written?: string | null;
+  allowed_actions?: DoseAction[] | null;
+  start_at: string;
+  end_at?: string | null;
+  supersedes_regimen_id?: string | null;
+  acknowledge_concurrent?: boolean;
+};
+
+export type LegacyRegimenCreatePayload = {
+  profile_id: string;
+  medication_id: string;
+  schedule_rule: Record<string, unknown>;
+  dose_quantity: string;
+  dose_unit: string;
+  home_timezone: string;
+  timezone_behavior: string;
+  start_at: string;
+  supersedes_regimen_id?: string | null;
+  acknowledge_concurrent?: boolean;
+};
+
+export type DoseEventResult = {
+  id: string;
+  occurrence_id: string;
+  action: string;
+  revision: number;
+  inventory_status: string;
+  inventory_applied: boolean;
+  duplicate: boolean;
+  current: boolean;
+};
+
+export type DoseInventoryAttention = {
+  occurrence_id: string;
+  regimen_id: string;
+  profile_id: string;
+  current_event_id: string;
+  profile_name: string;
+  medication_wording: string;
+  prescribed_quantity: string | null;
+  prescribed_unit: string | null;
+  inventory_quantity: string | null;
+  inventory_unit: string | null;
+  action: string;
+  revision: number;
+  inventory_status: string;
+  updated_at: string;
 };
 
 export function storedToken(): string | null {
@@ -355,6 +545,9 @@ function detailOf(body: unknown): string | null {
   if (!body || typeof body !== "object") return null;
   const detail = (body as { detail?: unknown }).detail;
   if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object" && "message" in detail) {
+    return String((detail as { message: unknown }).message);
+  }
   if (Array.isArray(detail)) {
     return detail
       .map((item) => {
@@ -442,8 +635,11 @@ export const api = {
     timezone?: string | null;
   }) => request<Profile>("/api/v1/profiles", { method: "POST", body: JSON.stringify(payload) }),
 
-  archiveProfile: (profileId: string) =>
-    request<void>(`/api/v1/profiles/${profileId}`, { method: "DELETE" }),
+  archiveProfile: (profileId: string, stopActiveRegimens = false) =>
+    request<void>(
+      `/api/v1/profiles/${profileId}?stop_active_regimens=${stopActiveRegimens ? "true" : "false"}`,
+      { method: "DELETE" },
+    ),
 
   profileAccess: () => request<ProfileAccess[]>("/api/v1/profile-access"),
 
@@ -482,18 +678,25 @@ export const api = {
 
   regimens: () => request<Regimen[]>("/api/v1/regimens"),
 
-  createRegimen: (payload: {
-    profile_id: string;
-    medication_id: string;
-    schedule_rule: Record<string, unknown>;
-    dose_quantity: string;
-    dose_unit: string;
+  createRegimen: (payload: RegimenCreatePayload | LegacyRegimenCreatePayload) =>
+    request<Regimen>("/api/v1/regimens", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  previewSchedule: (payload: {
+    schedule: SchedulePlanV2;
+    profile_id?: string | null;
     home_timezone: string;
-    timezone_behavior: string;
-    start_at: string;
-    supersedes_regimen_id?: string | null;
-    acknowledge_concurrent?: boolean;
-  }) => request<Regimen>("/api/v1/regimens", { method: "POST", body: JSON.stringify(payload) }),
+    timezone_behavior: "home" | "travel_local" | "elapsed";
+    travel_timezone?: string | null;
+    window_start: string;
+    window_end: string;
+  }) =>
+    request<OccurrencePreview[]>("/api/v1/schedule/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   stopRegimen: (regimenId: string, reason: string | null) =>
     request<Regimen>(`/api/v1/regimens/${regimenId}/stop`, {
@@ -502,6 +705,68 @@ export const api = {
     }),
 
   today: () => request<ScheduledDose[]>("/api/v1/schedule/today"),
+
+  routineAnchors: (profileId?: string) =>
+    request<RoutineAnchor[]>(
+      `/api/v1/routines/anchors${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
+    ),
+
+  createRoutineAnchor: (payload: {
+    profile_id: string;
+    label: string;
+    default_local_time: string;
+  }) =>
+    request<RoutineAnchor>("/api/v1/routines/anchors", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  setRoutineAnchorOverride: (
+    anchorId: string,
+    payload: { local_date: string; local_time: string | null; note?: string | null },
+  ) =>
+    request<RoutineAnchorOverride>(`/api/v1/routines/anchors/${anchorId}/overrides`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  archiveRoutineAnchor: (anchorId: string) =>
+    request<void>(`/api/v1/routines/anchors/${anchorId}`, { method: "DELETE" }),
+
+  travelContexts: (profileId?: string) =>
+    request<TravelContext[]>(
+      `/api/v1/travel-contexts${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
+    ),
+
+  createTravelContext: (payload: {
+    profile_id: string;
+    timezone: string;
+    effective_from: string;
+    effective_until?: string | null;
+    note?: string | null;
+  }) =>
+    request<TravelContext>("/api/v1/travel-contexts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  previewTravelContext: (payload: {
+    profile_id: string;
+    timezone: string;
+    effective_from: string;
+    effective_until?: string | null;
+    note?: string | null;
+  }) =>
+    request<TravelImpact[]>("/api/v1/travel-contexts/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  endTravelContext: (contextId: string, payload: { effective_until: string }) =>
+    request<TravelContext>(`/api/v1/travel-contexts/${contextId}/end`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   lots: () => request<StockLot[]>("/api/v1/inventory/lots"),
 
@@ -539,18 +804,35 @@ export const api = {
   forecast: (medicationId: string) =>
     request<Forecast>(`/api/v1/inventory/forecast/${medicationId}`),
 
-  logDose: (dose: ScheduledDose, action: "taken" | "skipped") =>
-    request<{ id: string; duplicate: boolean; inventory_applied: boolean }>("/api/v1/doses", {
+  logDose: (
+    dose: ScheduledDose,
+    action: DoseAction,
+  ) =>
+    request<DoseEventResult>("/api/v1/doses", {
       method: "POST",
       body: JSON.stringify({
         regimen_id: dose.regimen_id,
         occurrence_id: dose.occurrence_id,
+        occurrence_kind: "scheduled",
+        rule_id: dose.rule_id,
+        dose_variant_id: dose.dose_variant_id,
+        scheduled_at: dose.scheduled_at,
+        expected_revision: dose.resolution_revision,
         action,
         occurred_at: new Date().toISOString(),
         device_id: deviceId(),
         device_sequence: nextSequence(),
       }),
     }),
+
+  doseInventoryAttention: () =>
+    request<DoseInventoryAttention[]>("/api/v1/doses/attention"),
+
+  markDoseInventoryReconciled: (occurrenceId: string, note: string) =>
+    request<DoseInventoryAttention>(
+      `/api/v1/doses/attention/${occurrenceId}/mark-reconciled`,
+      { method: "POST", body: JSON.stringify({ note }) },
+    ),
 
   aiSettings: () => request<AiSettings>("/api/v1/settings/ai"),
 

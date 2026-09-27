@@ -19,6 +19,10 @@ function transactionLabel(kind: string): string {
   } as Record<string, string>)[kind] ?? kind;
 }
 
+function formatCalendarDate(value: string): string {
+  return new Date(`${value}T12:00:00`).toLocaleDateString();
+}
+
 export function Inventory({
   medications,
   lots,
@@ -94,7 +98,7 @@ export function Inventory({
                       <td><strong>{medication?.exact_wording ?? "Unknown medication"}</strong></td>
                       <td>{lot.quantity} {lot.canonical_unit}</td>
                       <td>{lot.batch_number ?? "—"}</td>
-                      <td>{lot.expires_on ? new Date(lot.expires_on).toLocaleDateString() : "—"}</td>
+                      <td>{lot.expires_on ? formatCalendarDate(lot.expires_on) : "—"}</td>
                       <td>{lot.location ?? "—"}</td>
                       <td className="row-actions">
                         {canManage && (

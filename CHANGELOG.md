@@ -6,6 +6,36 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+### Added
+
+- Schedule Model V2 supports multiple rules and dose variants, weekday and calendar-day
+  recurrence, selected dates and exclusions, elapsed intervals, PRN limits, cycles,
+  alternating doses, phased tapers, and planned/observed routine-relative schedules.
+- Profile-scoped travel contexts have explicit effective periods, audit history, and a
+  mandatory occurrence-impact preview in the web administrator.
+- Dose occurrences now have authoritative revision state, cross-device conflict detection,
+  immutable corrections, compensating stock entries, and a persistent inventory-attention queue.
+
+### Changed
+
+- Logical calendar occurrence IDs derive from regimen version, rule, nominal local slot, and
+  dose variant; resolved UTC time and timezone database output are metadata rather than identity.
+- Prescribed dose amounts and exact inventory consumption are modeled separately and projected
+  through unit-aware, expiry-aware FEFO inventory calculations.
+- Schedule history includes stopped regimens whose effective lifetime overlaps the requested
+  window, and profile archive requires an explicit decision about active regimens.
+- The web regimen builder exposes the complete V2 schedule vocabulary with a 30-day preview,
+  home/travel timezone policy, instructions, effective boundaries, and mixed-unit-safe stock UI.
+
+### Fixed
+
+- A second device can no longer consume inventory twice for the same logical occurrence, and a
+  taken dose corrected to a non-taken outcome restores stock through an auditable ledger entry.
+- Scheduled dose writes regenerate and verify occurrence identity instead of trusting arbitrary
+  client UUID or scheduled-time metadata; deliberate PRN administrations use UUIDv4 identities.
+- Stock-entry units are rejected before persistence when they cannot convert to a medication's
+  canonical unit, and inventory reconciliation failures remain visible until resolved.
+
 ## 0.1.6 - 2026-08-14
 
 ### Added

@@ -22,6 +22,164 @@ class AmbiguousTimePolicy(StrEnum):
     LATER = "later"
 
 
+class CalendarRecurrenceKind(StrEnum):
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    SPECIFIC_DATES = "specific_dates"
+    CYCLE = "cycle"
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarRecurrence:
+    """A recurrence expressed in calendar dates, never elapsed hours."""
+
+    kind: CalendarRecurrenceKind
+    anchor_date: date | None = None
+    interval: int = 1
+    weekdays: frozenset[int] = frozenset()
+    specific_dates: frozenset[date] = frozenset()
+    on_days: int | None = None
+    off_days: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.interval <= 0:
+            raise ValueError("calendar recurrence interval must be positive")
+        if any(day < 0 or day > 6 for day in self.weekdays):
+            raise ValueError("weekdays must contain values from 0 to 6")
+        if self.kind is CalendarRecurrenceKind.DAILY and self.anchor_date is None:
+            raise ValueError("daily recurrence requires anchor_date")
+        if self.kind is CalendarRecurrenceKind.WEEKLY:
+            if self.anchor_date is None:
+                raise ValueError("weekly recurrence requires anchor_date")
+            if not self.weekdays:
+                raise ValueError("weekly recurrence requires at least one weekday")
+        if self.kind is CalendarRecurrenceKind.SPECIFIC_DATES and not self.specific_dates:
+            raise ValueError("specific-date recurrence requires at least one date")
+        if self.kind is CalendarRecurrenceKind.CYCLE:
+            if self.anchor_date is None:
+                raise ValueError("cycle recurrence requires anchor_date")
+            if self.on_days is None or self.on_days <= 0:
+                raise ValueError("cycle recurrence requires positive on_days")
+            if self.off_days is None or self.off_days <= 0:
+                raise ValueError("cycle recurrence requires positive off_days")
+
+    def includes(self, candidate: date) -> bool:
+        if self.kind is CalendarRecurrenceKind.SPECIFIC_DATES:
+            return candidate in self.specific_dates
+
+        assert self.anchor_date is not None
+        delta_days = (candidate - self.anchor_date).days
+        if delta_days < 0:
+            return False
+        if self.kind is CalendarRecurrenceKind.DAILY:
+            return delta_days % self.interval == 0
+        if self.kind is CalendarRecurrenceKind.WEEKLY:
+            return candidate.weekday() in self.weekdays and (delta_days // 7) % self.interval == 0
+
+        assert self.on_days is not None and self.off_days is not None
+        cycle_length = self.on_days + self.off_days
+        return delta_days % cycle_length < self.on_days
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarLocalRule:
+    rule_id: UUID
+    local_times: tuple[time, ...]
+    recurrence: CalendarRecurrence
+    home_timezone: str
+    timezone_behavior: TimezoneBehavior = TimezoneBehavior.HOME
+    included_dates: frozenset[date] = frozenset()
+    excluded_dates: frozenset[date] = frozenset()
+    active_from: date | None = None
+    active_until: date | None = None
+    ambiguous_time_policy: AmbiguousTimePolicy = AmbiguousTimePolicy.EARLIER
+    dose_variant: str = "default"
+
+    def __post_init__(self) -> None:
+        if not self.local_times:
+            raise ValueError("at least one local time is required")
+        if any(moment.tzinfo is not None for moment in self.local_times):
+            raise ValueError("local times must not include tzinfo")
+        if self.timezone_behavior is TimezoneBehavior.ELAPSED:
+            raise ValueError("calendar rules cannot use elapsed behavior")
+        if self.active_from and self.active_until and self.active_until < self.active_from:
+            raise ValueError("active_until cannot be before active_from")
+        if self.included_dates & self.excluded_dates:
+            raise ValueError("a date cannot be both included and excluded")
+
+    def includes(self, candidate: date) -> bool:
+        if self.active_from is not None and candidate < self.active_from:
+            return False
+        if self.active_until is not None and candidate > self.active_until:
+            return False
+        if candidate in self.excluded_dates:
+            return False
+        return candidate in self.included_dates or self.recurrence.includes(candidate)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutineAnchor:
+    anchor_id: UUID
+    label: str
+    default_local_time: time
+    overrides: tuple[tuple[date, time | None], ...] = ()
+    actual_events: tuple[datetime, ...] = ()
+    actual_event_recorded_at: tuple[datetime, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.label.strip():
+            raise ValueError("routine anchor label cannot be empty")
+        if self.default_local_time.tzinfo is not None:
+            raise ValueError("routine anchor time must not include tzinfo")
+        dates = [item[0] for item in self.overrides]
+        if len(dates) != len(set(dates)):
+            raise ValueError("routine anchor overrides must have unique dates")
+        if any(value is not None and value.tzinfo is not None for _, value in self.overrides):
+            raise ValueError("routine anchor override times must not include tzinfo")
+        for event in (*self.actual_events, *self.actual_event_recorded_at):
+            _require_aware(event, "routine anchor actual event")
+        if self.actual_event_recorded_at and (
+            len(self.actual_event_recorded_at) != len(self.actual_events)
+        ):
+            raise ValueError("each actual routine event needs its recording timestamp")
+
+    def time_on(self, candidate: date) -> time | None:
+        return dict(self.overrides).get(candidate, self.default_local_time)
+
+
+@dataclass(frozen=True, slots=True)
+class RelativeLocalRule:
+    rule_id: UUID
+    anchor_id: UUID
+    offset: timedelta
+    recurrence: CalendarRecurrence
+    home_timezone: str
+    timezone_behavior: TimezoneBehavior = TimezoneBehavior.HOME
+    included_dates: frozenset[date] = frozenset()
+    excluded_dates: frozenset[date] = frozenset()
+    active_from: date | None = None
+    active_until: date | None = None
+    ambiguous_time_policy: AmbiguousTimePolicy = AmbiguousTimePolicy.EARLIER
+    dose_variant: str = "default"
+
+    def __post_init__(self) -> None:
+        if self.timezone_behavior is TimezoneBehavior.ELAPSED:
+            raise ValueError("relative rules cannot use elapsed behavior")
+        if self.active_from and self.active_until and self.active_until < self.active_from:
+            raise ValueError("active_until cannot be before active_from")
+        if self.included_dates & self.excluded_dates:
+            raise ValueError("a date cannot be both included and excluded")
+
+    def includes(self, candidate: date) -> bool:
+        if self.active_from is not None and candidate < self.active_from:
+            return False
+        if self.active_until is not None and candidate > self.active_until:
+            return False
+        if candidate in self.excluded_dates:
+            return False
+        return candidate in self.included_dates or self.recurrence.includes(candidate)
+
+
 @dataclass(frozen=True, slots=True)
 class FixedLocalRule:
     rule_id: UUID
@@ -64,6 +222,7 @@ class Occurrence:
     nominal_local: datetime | None
     timezone: str | None
     dose_variant: str
+    nominal_slot: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,19 +279,169 @@ def generate_fixed_occurrences(
                                 regimen_version_id,
                                 rule,
                                 nominal,
-                                zone_name,
-                                scheduled_utc,
                             ),
                             rule_id=rule.rule_id,
                             scheduled_at=scheduled_utc,
                             nominal_local=nominal,
                             timezone=zone_name,
                             dose_variant=rule.dose_variant,
+                            nominal_slot=nominal.isoformat(),
                         )
                     )
         current += timedelta(days=1)
 
     return sorted(occurrences, key=lambda occurrence: occurrence.scheduled_at)
+
+
+def generate_calendar_occurrences(
+    regimen_version_id: UUID,
+    rule: CalendarLocalRule,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    travel_timezone: str | None = None,
+) -> list[Occurrence]:
+    """Generate recurrences tied to logical local calendar slots."""
+
+    start_utc, end_utc = _validated_window(window_start, window_end)
+    zone_name = _effective_zone(rule, travel_timezone)
+    zone = _zone(zone_name)
+    first_date = start_utc.astimezone(zone).date() - timedelta(days=1)
+    final_date = end_utc.astimezone(zone).date() + timedelta(days=1)
+    occurrences: list[Occurrence] = []
+
+    for candidate in _calendar_candidate_dates(rule, first_date, final_date):
+        if not rule.includes(candidate):
+            continue
+        for local_time in sorted(rule.local_times):
+            nominal = datetime.combine(candidate, local_time)
+            aware = _resolve_local_time(nominal, zone, rule.ambiguous_time_policy)
+            scheduled_utc = aware.astimezone(UTC)
+            if start_utc <= scheduled_utc < end_utc:
+                slot = nominal.isoformat()
+                occurrences.append(
+                    Occurrence(
+                        occurrence_id=_calendar_occurrence_id(
+                            regimen_version_id,
+                            rule.rule_id,
+                            slot,
+                            rule.dose_variant,
+                        ),
+                        rule_id=rule.rule_id,
+                        scheduled_at=scheduled_utc,
+                        nominal_local=nominal,
+                        timezone=zone_name,
+                        dose_variant=rule.dose_variant,
+                        nominal_slot=slot,
+                    )
+                )
+    return sorted(occurrences, key=lambda occurrence: occurrence.scheduled_at)
+
+
+def generate_relative_occurrences(
+    regimen_version_id: UUID,
+    rule: RelativeLocalRule,
+    anchor: RoutineAnchor,
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    travel_timezone: str | None = None,
+    now: datetime | None = None,
+) -> list[Occurrence]:
+    """Generate occurrences relative to a planned routine anchor.
+
+    The anchor date, not the shifted UTC instant, is the logical slot. This is
+    important for a reminder such as "30 minutes before dinner": moving the
+    planned dinner time changes delivery metadata without turning it into a
+    different prescribed occurrence.
+
+    Actual observations can move a future occurrence only when received before
+    both its planned and adjusted instants. Once selected, that instant remains
+    stable in history. Omitting ``now`` produces the planned schedule only.
+    """
+
+    if anchor.anchor_id != rule.anchor_id:
+        raise ValueError("relative rule references a different routine anchor")
+    start_utc, end_utc = _validated_window(window_start, window_end)
+    zone_name = _effective_zone(rule, travel_timezone)
+    zone = _zone(zone_name)
+    first_date = start_utc.astimezone(zone).date() - timedelta(days=2)
+    final_date = end_utc.astimezone(zone).date() + timedelta(days=2)
+    occurrences: list[Occurrence] = []
+
+    for anchor_date in _calendar_candidate_dates(rule, first_date, final_date):
+        if not rule.includes(anchor_date):
+            continue
+        anchor_time = anchor.time_on(anchor_date)
+        if anchor_time is None:
+            continue
+        planned_nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
+        planned_utc = _resolve_local_time(
+            planned_nominal, zone, rule.ambiguous_time_policy
+        ).astimezone(UTC)
+        if now is not None:
+            # Use when the observation became known, rather than the time of
+            # this read, to prevent a previously adjusted slot reverting later.
+            recorded_times = anchor.actual_event_recorded_at or anchor.actual_events
+            observations = sorted(zip(anchor.actual_events, recorded_times, strict=True))
+            for event, recorded_at in observations:
+                if event > now or recorded_at > now or recorded_at >= planned_utc:
+                    continue
+                local_event = event.astimezone(zone)
+                if local_event.date() != anchor_date:
+                    continue
+                actual_time = local_event.time().replace(tzinfo=None)
+                actual_nominal = datetime.combine(anchor_date, actual_time) + rule.offset
+                actual_utc = _resolve_local_time(
+                    actual_nominal, zone, rule.ambiguous_time_policy
+                ).astimezone(UTC)
+                if recorded_at <= actual_utc:
+                    anchor_time = actual_time
+                    break
+        nominal = datetime.combine(anchor_date, anchor_time) + rule.offset
+        aware = _resolve_local_time(nominal, zone, rule.ambiguous_time_policy)
+        scheduled_utc = aware.astimezone(UTC)
+        if start_utc <= scheduled_utc < end_utc:
+            slot = f"{anchor.anchor_id}:{anchor_date.isoformat()}"
+            occurrences.append(
+                Occurrence(
+                    occurrence_id=_calendar_occurrence_id(
+                        regimen_version_id,
+                        rule.rule_id,
+                        slot,
+                        rule.dose_variant,
+                    ),
+                    rule_id=rule.rule_id,
+                    scheduled_at=scheduled_utc,
+                    nominal_local=nominal,
+                    timezone=zone_name,
+                    dose_variant=rule.dose_variant,
+                    nominal_slot=slot,
+                )
+            )
+    return sorted(occurrences, key=lambda occurrence: occurrence.scheduled_at)
+
+
+def _calendar_candidate_dates(
+    rule: CalendarLocalRule | RelativeLocalRule,
+    first_date: date,
+    final_date: date,
+) -> Iterable[date]:
+    """Avoid walking every intervening day for an explicit finite date list.
+
+    A valid specific-date regimen can intentionally contain an occurrence
+    years after its first one. Iterating the whole calendar span makes exact
+    finite-schedule forecasting needlessly proportional to the gap rather
+    than to the number of dates the household actually entered.
+    """
+
+    if rule.recurrence.kind is CalendarRecurrenceKind.SPECIFIC_DATES:
+        return sorted(
+            candidate
+            for candidate in rule.recurrence.specific_dates | rule.included_dates
+            if first_date <= candidate <= final_date
+        )
+    return iter_dates(first_date, final_date)
 
 
 def generate_interval_occurrences(
@@ -156,10 +465,7 @@ def generate_interval_occurrences(
         if scheduled_at >= end_utc:
             break
         if scheduled_at >= start_utc:
-            key = (
-                f"{regimen_version_id}:{rule.rule_id}:interval:{index}:"
-                f"{scheduled_at.isoformat()}:{rule.dose_variant}"
-            )
+            key = f"{regimen_version_id}:{rule.rule_id}:interval:{index}:{rule.dose_variant}"
             occurrences.append(
                 Occurrence(
                     occurrence_id=uuid5(OCCURRENCE_NAMESPACE, key),
@@ -168,6 +474,7 @@ def generate_interval_occurrences(
                     nominal_local=None,
                     timezone=None,
                     dose_variant=rule.dose_variant,
+                    nominal_slot=f"interval:{index}",
                 )
             )
         index += 1
@@ -180,27 +487,58 @@ def evaluate_prn_policy(
     confirmed_doses: Iterable[datetime],
     requested_at: datetime,
 ) -> PrnDecision:
-    """Enforce clinician-entered PRN limits without making a clinical recommendation."""
+    """Enforce clinician-entered PRN limits without making a clinical recommendation.
+
+    Checked against confirmed doses on both sides of ``requested_at``, not
+    only those recorded before it: an offline sync or a correction can
+    insert a dose earlier than doses that are already confirmed, and that
+    backdated insertion must not be allowed to violate the interval or
+    rolling-window limits against doses that already exist after it.
+    """
 
     _require_aware(requested_at, "requested_at")
     requested_utc = requested_at.astimezone(UTC)
-    prior = sorted(
-        dose.astimezone(UTC)
-        for dose in confirmed_doses
-        if _is_aware(dose) and dose.astimezone(UTC) <= requested_utc
-    )
+    doses = sorted(dose.astimezone(UTC) for dose in confirmed_doses if _is_aware(dose))
+    prior = [dose for dose in doses if dose <= requested_utc]
+    later = [dose for dose in doses if dose > requested_utc]
 
     candidates: list[tuple[datetime, str]] = []
-    if policy.minimum_interval and prior:
-        interval_ready = prior[-1] + policy.minimum_interval
-        if requested_utc < interval_ready:
-            candidates.append((interval_ready, "minimum_interval"))
+    if policy.minimum_interval:
+        if prior:
+            interval_ready = prior[-1] + policy.minimum_interval
+            if requested_utc < interval_ready:
+                candidates.append((interval_ready, "minimum_interval"))
+        if later and later[0] - requested_utc < policy.minimum_interval:
+            # A confirmed dose already exists too soon after the requested
+            # time. There is no future instant at which this exact
+            # (possibly backdated) request becomes valid, so no meaningful
+            # next_permitted_at exists for this branch.
+            candidates.append((later[0], "minimum_interval"))
 
-    window_start = requested_utc - policy.rolling_window
-    in_window = [dose for dose in prior if dose > window_start]
-    if len(in_window) >= policy.max_doses:
+    def _window_exceeded(window_end: datetime) -> bool:
+        window_start = window_end - policy.rolling_window
+        count = sum(1 for dose in doses if window_start < dose <= window_end)
+        return count + 1 > policy.max_doses
+
+    if _window_exceeded(requested_utc):
+        window_start = requested_utc - policy.rolling_window
+        in_window = [dose for dose in prior if dose > window_start]
         limit_ready = in_window[-policy.max_doses] + policy.rolling_window
         candidates.append((limit_ready, "rolling_limit"))
+    elif violated_later := next(
+        (
+            dose
+            for dose in later
+            if dose - requested_utc < policy.rolling_window and _window_exceeded(dose)
+        ),
+        None,
+    ):
+        # Inserting requested_utc would overflow a rolling window that ends
+        # at an already-confirmed later dose. No amount of shifting this
+        # request forward changes that dose's own history, so the reported
+        # instant is that dose's own timestamp rather than a genuine
+        # next_permitted_at.
+        candidates.append((violated_later, "rolling_limit"))
 
     if not candidates:
         return PrnDecision(permitted=True, next_permitted_at=None, reason=None)
@@ -209,7 +547,10 @@ def evaluate_prn_policy(
     return PrnDecision(permitted=False, next_permitted_at=next_at, reason=reason)
 
 
-def _effective_zone(rule: FixedLocalRule, travel_timezone: str | None) -> str:
+def _effective_zone(
+    rule: FixedLocalRule | CalendarLocalRule | RelativeLocalRule,
+    travel_timezone: str | None,
+) -> str:
     if rule.timezone_behavior is TimezoneBehavior.TRAVEL_LOCAL:
         if not travel_timezone:
             raise ValueError("travel_timezone is required for travel_local behavior")
@@ -253,13 +594,18 @@ def _fixed_occurrence_id(
     regimen_version_id: UUID,
     rule: FixedLocalRule,
     nominal: datetime,
-    zone_name: str,
-    scheduled_utc: datetime,
 ) -> UUID:
-    key = (
-        f"{regimen_version_id}:{rule.rule_id}:fixed:{nominal.isoformat()}:"
-        f"{zone_name}:{scheduled_utc.isoformat()}:{rule.dose_variant}"
-    )
+    key = f"{regimen_version_id}:{rule.rule_id}:fixed:{nominal.isoformat()}:{rule.dose_variant}"
+    return uuid5(OCCURRENCE_NAMESPACE, key)
+
+
+def _calendar_occurrence_id(
+    regimen_version_id: UUID,
+    rule_id: UUID,
+    nominal_slot: str,
+    dose_variant: str,
+) -> UUID:
+    key = f"{regimen_version_id}:{rule_id}:calendar:{nominal_slot}:{dose_variant}"
     return uuid5(OCCURRENCE_NAMESPACE, key)
 
 

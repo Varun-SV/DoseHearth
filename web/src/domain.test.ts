@@ -11,10 +11,14 @@ import {
   pluralize,
   toneFor,
 } from "./domain";
+import { zonedDateTimeToIso } from "./RegimenForm";
 
 function dose(overrides: Partial<ScheduledDose>): ScheduledDose {
   return {
     occurrence_id: "occurrence",
+    rule_id: "rule",
+    dose_variant_id: "variant",
+    dose_variant_label: "Standard dose",
     regimen_id: "regimen",
     profile_id: "profile",
     profile_name: "Amma",
@@ -22,12 +26,19 @@ function dose(overrides: Partial<ScheduledDose>): ScheduledDose {
     medication_wording: "Metformin 500mg tablet",
     scheduled_at: new Date().toISOString(),
     nominal_local: null,
+    nominal_slot: null,
     timezone: null,
+    prescribed_quantity: "1",
+    prescribed_unit: "tablet",
+    inventory_quantity: "1",
+    inventory_unit: "tablet",
     dose_quantity: "1",
     dose_unit: "tablet",
     status: "upcoming",
     recorded_action: null,
     recorded_at: null,
+    resolution_revision: 0,
+    inventory_status: "not_required",
     ...overrides,
   };
 }
@@ -72,6 +83,12 @@ describe("doseStatusLabel", () => {
     expect(doseStatusLabel("overdue")).toBe("Overdue");
     expect(doseStatusLabel("upcoming")).toBe("Upcoming");
   });
+
+  it("names the outcomes added alongside taken/skipped/refused", () => {
+    expect(doseStatusLabel("held")).toBe("Held");
+    expect(doseStatusLabel("vomited")).toBe("Vomited");
+    expect(doseStatusLabel("other")).toBe("Other outcome");
+  });
 });
 
 describe("isResolved", () => {
@@ -80,6 +97,16 @@ describe("isResolved", () => {
     expect(isResolved("skipped")).toBe(true);
     expect(isResolved("due")).toBe(false);
     expect(isResolved("overdue")).toBe(false);
+  });
+
+  it("treats the outcomes added alongside taken/skipped/refused as resolved too", () => {
+    // Recording one of these must hide the logging controls and count
+    // toward the resolved tally, exactly like "taken" or "skipped" --
+    // otherwise the row still looks unresolved and a user can submit a
+    // contradictory second resolution.
+    expect(isResolved("held")).toBe(true);
+    expect(isResolved("vomited")).toBe(true);
+    expect(isResolved("other")).toBe(true);
   });
 });
 
@@ -116,6 +143,18 @@ describe("countResolvedToday", () => {
       total: 1,
     });
   });
+
+  it("counts a vomited or held dose recorded ahead of its scheduled time", () => {
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    expect(countResolvedToday([dose({ status: "vomited", scheduled_at: future })])).toEqual({
+      resolved: 1,
+      total: 1,
+    });
+    expect(countResolvedToday([dose({ status: "held", scheduled_at: future })])).toEqual({
+      resolved: 1,
+      total: 1,
+    });
+  });
 });
 
 describe("formatDaysRemaining", () => {
@@ -124,5 +163,17 @@ describe("formatDaysRemaining", () => {
     expect(formatDaysRemaining(1)).toBe("1 day");
     expect(formatDaysRemaining(14.5)).toBe("14 days");
     expect(formatDaysRemaining(null)).toBe("No active dosing");
+  });
+});
+
+describe("zonedDateTimeToIso", () => {
+  it("interprets regimen boundaries in the selected home timezone", () => {
+    expect(zonedDateTimeToIso("2026-08-21T08:00", "Asia/Kolkata"))
+      .toBe("2026-08-21T02:30:00.000Z");
+  });
+
+  it("rejects a nonexistent local time at a DST jump", () => {
+    expect(() => zonedDateTimeToIso("2026-03-08T02:30", "America/New_York"))
+      .toThrow(/does not exist/);
   });
 });

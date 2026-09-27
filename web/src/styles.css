@@ -257,6 +257,31 @@ input:focus-visible, select:focus-visible { outline: 3px solid rgba(105, 83, 216
 .dialog-fieldset legend { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); padding: 0 6px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 6px; }
 .dialog-actions button { border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 8px; padding: 8px 13px; font-size: 12px; cursor: pointer; }
+.schedule-dialog { width: min(820px, 100%); }
+.schedule-dialog .dialog-heading { align-items: flex-start; }
+.schedule-dialog .dialog-heading h2 { margin-top: 2px; }
+.weekday-grid { display: grid; grid-template-columns: repeat(7, minmax(48px, 1fr)); gap: 7px; }
+.weekday-toggle { margin: 0; }
+.weekday-toggle input { position: absolute; opacity: 0; pointer-events: none; }
+.weekday-toggle span { display: block; padding: 8px 4px; border: 1px solid var(--line); border-radius: 8px; text-align: center; color: var(--muted); cursor: pointer; }
+.weekday-toggle input:checked + span { border-color: var(--violet); background: var(--violet-soft); color: var(--violet); font-weight: 700; }
+.weekday-toggle input:focus-visible + span { outline: 2px solid var(--violet); outline-offset: 2px; }
+.phase-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: #faf9fd; }
+.schedule-preview { border: 1px solid var(--line); border-radius: 12px; padding: 13px; margin-bottom: 14px; background: #faf9fd; }
+.schedule-preview .panel-heading { margin-bottom: 8px; }
+.schedule-preview .panel-heading small { display: block; max-width: 520px; margin-top: 3px; }
+.schedule-preview ol { max-height: 220px; overflow-y: auto; margin: 8px 0; padding-left: 24px; }
+.schedule-preview li { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 5px 0; font-size: 12px; }
+.schedule-preview li span { color: var(--muted); }
+.context-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
+.context-grid h3 { margin-bottom: 10px; }
+.context-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+.context-card small { display: block; margin-top: 3px; color: var(--muted); }
+
+@media (max-width: 620px) {
+  .weekday-grid { grid-template-columns: repeat(4, 1fr); }
+  .context-grid { grid-template-columns: 1fr; }
+}
 .checkbox-row { display: flex; gap: 9px; align-items: flex-start; font-weight: 400; font-size: 11px; color: var(--muted); line-height: 1.5; margin-bottom: 14px; }
 .checkbox-row input { width: auto; margin: 2px 0 0; }
 

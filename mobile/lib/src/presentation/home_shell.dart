@@ -203,11 +203,30 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                             _AuthorizedProfileTile(profile: profile),
                         ],
                       ),
+                      if (data?.todayUnavailableReason != null) ...<Widget>[
+                        const SizedBox(height: 20),
+                        SoftCard(
+                          child: Row(
+                            children: <Widget>[
+                              const Icon(
+                                Icons.travel_explore_outlined,
+                                color: AppPalette.orange,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  data!.todayUnavailableReason!,
+                                  style: const TextStyle(color: AppPalette.muted),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 20),
                       _RecordSection(
                         title: 'Today',
-                        emptyMessage: data?.todayUnavailableReason ??
-                            'No scheduled doses were returned for today.',
+                        emptyMessage: 'No scheduled doses were returned for today.',
                         children: <Widget>[
                           for (final MobileScheduledDose dose
                               in data?.today ?? const <MobileScheduledDose>[])
