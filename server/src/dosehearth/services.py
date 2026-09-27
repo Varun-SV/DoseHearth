@@ -15,8 +15,8 @@ from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -127,6 +127,22 @@ class ReminderAdvanceResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ProposedTravelContext:
+    """A travel context a caller is considering but has not persisted.
+
+    Projecting with one lets a preview run the *same* segmentation the
+    persisted read runs, instead of approximating it by applying the proposed
+    zone uniformly across the window. The two differ wherever segmentation
+    matters -- most visibly at an eastward boundary, where a slot falls
+    through both segments and only the home-zone fallback keeps it alive.
+    """
+
+    timezone: str
+    effective_from: datetime
+    effective_until: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedDoseOccurrence:
     occurrence_id: UUID
     kind: str
@@ -174,6 +190,7 @@ def occurrences_for_regimen(
     travel_timezone: str | None = None,
     now: datetime | None = None,
     schedule_plan: SchedulePlanV2 | None = None,
+    proposed_travel_context: ProposedTravelContext | None = None,
 ) -> list[Occurrence]:
     """Generate occurrences for one regimen, clamped to its validity period.
 
@@ -185,6 +202,10 @@ def occurrences_for_regimen(
     retime an occurrence the caller is about to display or persist against
     (see ``generate_relative_occurrences``). Callers should pass the same
     instant they attribute the result to.
+
+    ``proposed_travel_context`` projects a travel-local regimen as if that
+    context were already persisted alongside the stored ones, so a caller can
+    see exactly what saving it would produce.
     """
 
     plan = schedule_plan or parse_schedule_plan(regimen.schedule_rule)
@@ -215,6 +236,7 @@ def occurrences_for_regimen(
                 regimen,
                 effective_start - padding,
                 effective_end + padding,
+                proposed=proposed_travel_context,
             ):
                 for occurrence in _generate_plan_occurrences(
                     session,
@@ -344,8 +366,10 @@ def _travel_segments(
     regimen: Regimen,
     window_start: datetime,
     window_end: datetime,
+    *,
+    proposed: ProposedTravelContext | None = None,
 ) -> list[tuple[datetime, datetime, str]]:
-    contexts = list(
+    stored = list(
         session.scalars(
             select(TravelContext)
             .where(
@@ -360,6 +384,14 @@ def _travel_segments(
             .order_by(TravelContext.effective_from)
         )
     )
+    contexts: list[TravelContext | ProposedTravelContext] = list(stored)
+    if proposed is not None and proposed.effective_from < window_end and (
+        proposed.effective_until is None or proposed.effective_until > window_start
+    ):
+        # Callers only offer a proposal they have already checked for overlap
+        # against the stored contexts, so position is decided by start alone.
+        contexts.append(proposed)
+        contexts.sort(key=lambda item: item.effective_from)
     segments: list[tuple[datetime, datetime, str]] = []
     cursor = window_start
     for context in contexts:
@@ -557,6 +589,12 @@ def check_prn(
 ) -> PrnDecision:
     """Evaluate a PRN regimen's prescriber-entered limits."""
 
+    if requested_at < regimen.start_at or any(
+        boundary is not None and requested_at >= boundary
+        for boundary in (regimen.end_at, regimen.stopped_at)
+    ):
+        raise ServiceError("PRN check is outside the regimen effective period")
+
     rule = _select_prn_rule(parse_schedule_plan(regimen.schedule_rule), rule_id)
     return evaluate_prn_policy(
         rule.to_domain(),
@@ -586,13 +624,18 @@ def _effective_taken_times(
     rule_id: UUID,
     excluding_occurrence_id: UUID | None = None,
 ) -> list[datetime]:
+    # PRN limits describe actual administrations, not one display label.
+    # A prescription can explicitly make another outcome (for example, "vomited")
+    # inventory-consuming; that outcome must count toward its maximum and
+    # minimum interval exactly as "taken" does.
+    consuming_actions = parse_schedule_plan(regimen.schedule_rule).inventory_consuming_actions
     statement = (
         select(DoseEvent.occurred_at)
         .join(OccurrenceState, OccurrenceState.current_event_id == DoseEvent.id)
         .where(
             OccurrenceState.household_id == regimen.household_id,
             OccurrenceState.regimen_id == regimen.id,
-            OccurrenceState.action == "taken",
+            OccurrenceState.action.in_(consuming_actions),
             DoseEvent.rule_id == rule_id,
         )
     )
@@ -682,6 +725,35 @@ def _resolve_dose_occurrence(
         # the two identity spaces disjoint.
         if occurrence_id.version != 4:
             raise ServiceError("PRN occurrence_id must be a freshly generated UUIDv4")
+        # A V1 PRN occurrence_id was only ever unique within its own regimen,
+        # so the schedule-V2 migration stores it under a regimen-scoped
+        # identity and keeps the raw ID in nominal_slot. A device that queued
+        # this administration offline before the upgrade still replays the raw
+        # V1 UUID. Resolving it back to the migrated identity is what stops
+        # that replay from opening a second, parallel history for a dose the
+        # migration already carried across -- the same remapping the scheduled
+        # path does in _legacy_scheduled_occurrence. Scoped to this regimen,
+        # so two regimens that reused one raw ID stay independent.
+        migrated = session.scalar(
+            select(DoseEvent)
+            .where(
+                DoseEvent.regimen_id == regimen.id,
+                DoseEvent.occurrence_kind == "prn",
+                DoseEvent.nominal_slot == f"prn:{occurrence_id}",
+                DoseEvent.occurrence_id != occurrence_id,
+            )
+            .order_by(DoseEvent.revision.desc())
+            .limit(1)
+        )
+        if migrated is not None:
+            return ResolvedDoseOccurrence(
+                occurrence_id=migrated.occurrence_id,
+                kind="prn",
+                rule_id=migrated.rule_id,
+                variant=plan.variant(migrated.dose_variant_id),
+                scheduled_at=None,
+                nominal_slot=migrated.nominal_slot,
+            )
         if occurred_at < regimen.start_at or any(
             boundary is not None and occurred_at >= boundary
             for boundary in (regimen.end_at, regimen.stopped_at)
@@ -736,6 +808,66 @@ def _resolve_dose_occurrence(
     )
 
 
+def reserve_regimen_mutation(
+    session: Session,
+    household_id: UUID,
+    regimen_id: UUID,
+) -> None:
+    """Reserve the regimen's write serialization point.
+
+    PostgreSQL holds a row lock. SQLite ignores ``FOR UPDATE``, so its
+    self-assignment UPDATE deliberately acquires SQLite's single-writer
+    reservation before any mutable dose decision reads current state. A
+    competing stale reader cannot silently promote to a second writer; it is
+    returned as a retryable conflict instead.
+    """
+
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(
+                update(Regimen)
+                .where(
+                    Regimen.id == regimen_id,
+                    Regimen.household_id == household_id,
+                )
+                .values(status=Regimen.status)
+            )
+        else:
+            session.execute(
+                select(Regimen.id)
+                .where(
+                    Regimen.id == regimen_id,
+                    Regimen.household_id == household_id,
+                )
+                .with_for_update()
+            ).first()
+    except OperationalError as error:
+        raise ServiceError(
+            "another regimen update is in progress; refresh and retry",
+            status_code=409,
+        ) from error
+
+
+def lock_regimen_mutation(
+    session: Session,
+    household_id: UUID,
+    regimen_id: UUID,
+) -> Regimen:
+    """Reserve and refresh one regimen before deriving a mutable schedule."""
+
+    reserve_regimen_mutation(session, household_id, regimen_id)
+    regimen = session.scalar(
+        select(Regimen)
+        .where(
+            Regimen.id == regimen_id,
+            Regimen.household_id == household_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if regimen is None:
+        raise ServiceError("regimen not found", status_code=404)
+    return regimen
+
 def record_dose(
     session: Session,
     *,
@@ -761,11 +893,9 @@ def record_dose(
     client replaying its outbox cannot double-log a dose.
     """
 
-    # Share the regimen lock with reminder advancement, including the first
-    # dose resolution when there is no occurrence-state row to lock yet.
-    session.scalar(select(Regimen.id).where(
-        Regimen.id == regimen.id, Regimen.household_id == household_id,
-    ).with_for_update())
+    # Reserve the same regimen serialization point as reminder advancement
+    # before either idempotency read, including a first dose with no state row.
+    regimen = lock_regimen_mutation(session, household_id, regimen.id)
     existing_by_id = session.get(DoseEvent, event_id) if event_id is not None else None
     if existing_by_id is not None:
         same_request = (
@@ -892,20 +1022,13 @@ def record_dose(
             status_code=409,
         )
 
-    if action == "taken" and resolved.kind == "prn":
-        # Each PRN dose gets a fresh, unrelated occurrence_id, so the
-        # per-occurrence lock above does not serialize two concurrent PRN
-        # doses against the same rule: both could read the same prior
-        # history, both pass the rolling/minimum-interval check, and both
-        # commit -- persisting more taken doses than the rule permits.
-        # Locking the regimen row serializes the check-then-record for
-        # every PRN dose against it.
-        session.execute(
-            select(Regimen.id).where(Regimen.id == regimen.id).with_for_update()
-        ).first()
-        prn_rule = _select_prn_rule(
-            parse_schedule_plan(regimen.schedule_rule), resolved.rule_id
-        )
+    plan = parse_schedule_plan(regimen.schedule_rule)
+    consuming_actions = plan.inventory_consuming_actions
+    if action in consuming_actions and resolved.kind == "prn":
+        # PRN administrations use distinct occurrence IDs.  The regimen lock
+        # above therefore serializes this rule-wide check with every other
+        # consuming PRN administration and with relative-routine rewrites.
+        prn_rule = _select_prn_rule(plan, resolved.rule_id)
         decision = evaluate_prn_policy(
             prn_rule.to_domain(),
             _effective_taken_times(
@@ -954,7 +1077,6 @@ def record_dose(
     _flush_dose_transition(session)
 
     previous_action = current_event.action if current_event is not None else None
-    consuming_actions = parse_schedule_plan(regimen.schedule_rule).inventory_consuming_actions
     consumes = action in consuming_actions
     previously_consumed = previous_action in consuming_actions
     if consumes and not previously_consumed:
@@ -1749,15 +1871,31 @@ def _consume_for_dose(
         for lot in lots
     ]
 
+    # Expiry is a household inventory decision, not a per-person one. The
+    # forecast decides what is still usable in the household timezone, so
+    # deciding it here in the profile's or regimen's zone lets the same lot
+    # read as expired in one view and usable in the other -- for a dose near
+    # local midnight, across zones far enough apart, on the same instant.
+    #
+    # An unresolvable household timezone cannot fail this call. The docstring
+    # above is explicit: the person took the medicine, and inventory trouble
+    # never refuses to record that. There is no honest day boundary to use, so
+    # the stock is left for the household to reconcile and the repair route
+    # (PUT /api/v1/household/timezone) fixes the cause.
+    household = session.get(Household, household_id)
+    if household is None:
+        return "needs_stock_reconciliation"
+    try:
+        inventory_zone = household_zone(household)
+    except ServiceError:
+        return "needs_stock_reconciliation"
     try:
         result = consume_confirmed_dose(
             domain_lots,
             variant.inventory_quantity,
             variant.inventory_unit,
             graph,
-            as_of=event.occurred_at.astimezone(
-                _zone_at(session, regimen, event.occurred_at)
-            ).date(),
+            as_of=event.occurred_at.astimezone(inventory_zone).date(),
         )
     except InsufficientStockError:
         return "needs_stock_reconciliation"
@@ -1870,6 +2008,8 @@ def _compensate_for_dose(
 
 
 _FORECAST_HORIZON_DAYS = 90
+_FORECAST_OCCURRENCE_BUDGET = 20_000
+_FORECAST_CHUNK_TARGET_OCCURRENCES = 1_000
 
 
 def _elapsed_days(delta: timedelta) -> Decimal:
@@ -1888,6 +2028,7 @@ def _regimen_consumption_events(
     *,
     rule_ids: set[UUID] | None = None,
     exclude_resolved: bool = False,
+    occurrence_budget: list[int] | None = None,
 ) -> list[tuple[datetime, Decimal]]:
     """Each of a regimen's scheduled occurrences in the window, as a
     (scheduled_at, canonical-unit quantity) event -- the actual, possibly
@@ -1899,38 +2040,72 @@ def _regimen_consumption_events(
     not silently pinned to the home zone.
     """
 
+    if all(isinstance(rule, PrnScheduleRuleV2) for rule in plan.rules):
+        return []
+
     # Every caller of this function passes its own forecast "as of" instant
     # as window_start, so it doubles as the reference for time_on()'s
     # in-the-past freeze -- a forecast is inherently forward-looking, so
     # this only matters for today's not-yet-elapsed occurrence, if any.
-    occurrences = occurrences_for_regimen(
-        session,
-        regimen,
-        window_start,
-        window_end,
-        now=window_start,
-        schedule_plan=plan,
-    )
-    resolved_ids = set(session.scalars(
-        select(OccurrenceState.occurrence_id).where(
-            OccurrenceState.household_id == regimen.household_id,
-            OccurrenceState.regimen_id == regimen.id,
-        )
-    )) if exclude_resolved else set()
-    events: list[tuple[datetime, Decimal]] = []
-    for occurrence in occurrences:
-        if occurrence.occurrence_id in resolved_ids:
-            continue
-        if rule_ids is not None and occurrence.rule_id not in rule_ids:
-            continue
-        variant = plan.variant(occurrence.dose_variant)
-        try:
-            quantity = graph.convert(
-                variant.inventory_quantity, variant.inventory_unit, canonical_unit
+    if occurrence_budget is None:
+        occurrence_budget = [_FORECAST_OCCURRENCE_BUDGET]
+    projection_start = max(window_start, regimen.start_at)
+    projection_end = window_end
+    for boundary in (regimen.end_at, regimen.stopped_at):
+        if boundary is not None:
+            projection_end = min(projection_end, boundary)
+    if projection_end <= projection_start:
+        return []
+
+    # Keep each materialized batch small, even for minute-level elapsed
+    # schedules. The overall budget prevents a long finite regimen from
+    # turning an inventory read into an unbounded event expansion.
+    chunk = _forecast_occurrence_chunk(plan)
+    resolved_ids = set(
+        session.scalars(
+            select(OccurrenceState.occurrence_id).where(
+                OccurrenceState.household_id == regimen.household_id,
+                OccurrenceState.regimen_id == regimen.id,
             )
-        except ConversionError as error:
-            raise ServiceError(str(error)) from error
-        events.append((occurrence.scheduled_at, quantity))
+        )
+    ) if exclude_resolved else set()
+    events: list[tuple[datetime, Decimal]] = []
+    seen_ids: set[UUID] = set()
+    cursor = projection_start
+    while cursor < projection_end:
+        chunk_end = min(cursor + chunk, projection_end)
+        occurrences = occurrences_for_regimen(
+            session,
+            regimen,
+            cursor,
+            chunk_end,
+            now=window_start,
+            schedule_plan=plan,
+        )
+        for occurrence in occurrences:
+            if occurrence.occurrence_id in seen_ids:
+                continue
+            seen_ids.add(occurrence.occurrence_id)
+            occurrence_budget[0] -= 1
+            if occurrence_budget[0] < 0:
+                raise ServiceError(
+                    "this schedule has too many occurrences to forecast safely; "
+                    "shorten the projection or use a less frequent interval",
+                    status_code=409,
+                )
+            if occurrence.occurrence_id in resolved_ids:
+                continue
+            if rule_ids is not None and occurrence.rule_id not in rule_ids:
+                continue
+            variant = plan.variant(occurrence.dose_variant)
+            try:
+                quantity = graph.convert(
+                    variant.inventory_quantity, variant.inventory_unit, canonical_unit
+                )
+            except ConversionError as error:
+                raise ServiceError(str(error)) from error
+            events.append((occurrence.scheduled_at, quantity))
+        cursor = chunk_end
     return events
 
 
@@ -1941,6 +2116,8 @@ def _projected_regimen_daily_use(
     graph: ConversionGraph,
     canonical_unit: str,
     projection_start: datetime,
+    *,
+    occurrence_budget: list[int] | None = None,
 ) -> Decimal:
     """Average one selected regimen plan over its effective projection window."""
 
@@ -1953,6 +2130,7 @@ def _projected_regimen_daily_use(
         canonical_unit,
         projection_start,
         window_end,
+        occurrence_budget=occurrence_budget,
     )
     if not events:
         return Decimal(0)
@@ -1963,6 +2141,56 @@ def _projected_regimen_daily_use(
         if boundary is not None:
             effective_end = min(effective_end, boundary)
     return quantity / _elapsed_days(effective_end - effective_start)
+
+
+def _forecast_occurrence_chunk(plan: SchedulePlanV2) -> timedelta:
+    """Choose a bounded time window that yields about 1,000 occurrences."""
+
+    occurrences_per_day = 0.0
+    for rule in plan.rules:
+        if isinstance(rule, PrnScheduleRuleV2):
+            continue
+        if isinstance(rule, ElapsedScheduleRuleV2):
+            occurrences_per_day += 1_440 / float(rule.every_minutes)
+        elif isinstance(rule, CalendarScheduleRuleV2):
+            recurrence = rule.recurrence
+            if recurrence.kind == "daily":
+                rate = 1 / recurrence.interval
+            elif recurrence.kind == "weekly":
+                rate = len(recurrence.weekdays) / (7 * recurrence.interval)
+            elif recurrence.kind == "cycle":
+                rate = recurrence.on_days / (recurrence.on_days + recurrence.off_days)
+            else:
+                candidates = set(recurrence.specific_dates)
+                rate = _listed_date_rate(candidates)
+            rate += _listed_date_rate(set(rule.included_dates))
+            occurrences_per_day += rate * len(rule.local_times)
+        else:
+            assert isinstance(rule, RelativeScheduleRuleV2)
+            recurrence = rule.recurrence
+            if recurrence.kind == "daily":
+                occurrences_per_day += 1 / recurrence.interval
+            elif recurrence.kind == "weekly":
+                occurrences_per_day += len(recurrence.weekdays) / (7 * recurrence.interval)
+            elif recurrence.kind == "cycle":
+                occurrences_per_day += recurrence.on_days / (
+                    recurrence.on_days + recurrence.off_days
+                )
+            else:
+                occurrences_per_day += _listed_date_rate(set(recurrence.specific_dates))
+            occurrences_per_day += _listed_date_rate(set(rule.included_dates))
+
+    if occurrences_per_day <= 0:
+        return timedelta(days=1)
+    seconds = int(86_400 * _FORECAST_CHUNK_TARGET_OCCURRENCES / occurrences_per_day)
+    return timedelta(seconds=max(1, min(86_400, seconds)))
+
+
+def _listed_date_rate(candidates: set[Any]) -> float:
+    if not candidates:
+        return 0.0
+    span = (max(candidates) - min(candidates)).days + 1
+    return len(candidates) / span
 
 
 def projected_daily_use(
@@ -2002,6 +2230,7 @@ def projected_daily_use(
     graph = conversion_graph(medication)
 
     total = Decimal(0)
+    occurrence_budget = [_FORECAST_OCCURRENCE_BUDGET]
     for regimen in regimens:
         plan = parse_schedule_plan(regimen.schedule_rule)
         projection_start = now
@@ -2021,6 +2250,7 @@ def projected_daily_use(
             graph,
             medication.canonical_unit,
             projection_start,
+            occurrence_budget=occurrence_budget,
         )
     return total
 
@@ -2102,6 +2332,7 @@ def _scheduled_consumption_events(
         statement = statement.where(Regimen.profile_id.in_(profile_ids))
     graph = conversion_graph(medication)
     events: list[tuple[datetime, Decimal]] = []
+    occurrence_budget = [_FORECAST_OCCURRENCE_BUDGET]
     continues_beyond_horizon = False
     tail_contributions: list[tuple[datetime, Decimal]] = []
     for regimen in session.scalars(statement):
@@ -2110,6 +2341,7 @@ def _scheduled_consumption_events(
             _regimen_consumption_events(
                 session, regimen, plan, graph, medication.canonical_unit, now, window_end,
                 exclude_resolved=True,
+                occurrence_budget=occurrence_budget,
             )
         )
         unbounded_rules = []
@@ -2133,6 +2365,7 @@ def _scheduled_consumption_events(
                 graph,
                 medication.canonical_unit,
                 activation_at,
+                occurrence_budget=occurrence_budget,
             )
             if rate > 0:
                 tail_contributions.append((activation_at, rate))
@@ -2147,6 +2380,7 @@ def _scheduled_consumption_events(
                     window_end,
                     bounded_end,
                     exclude_resolved=True,
+                    occurrence_budget=occurrence_budget,
                 )
             )
     events.sort(key=lambda item: item[0])
@@ -2201,6 +2435,28 @@ def _forecastability(
     return "deterministic_schedule"
 
 
+def household_zone(household: Household) -> ZoneInfo:
+    """The household's configured timezone, or a deterministic failure.
+
+    The pre-upgrade setup endpoint accepted any string here, so an existing
+    installation can carry a value this build cannot resolve -- a zone dropped
+    from the tz database, or simply a typo nobody validated. Falling back to
+    UTC would silently restate every projected dose time in an installation
+    whose whole purpose is an accurate medication record, so the stored value
+    is left exactly as it is and the caller is told what a manager must repair.
+    """
+
+    try:
+        return ZoneInfo(household.default_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ServiceError(
+            f"the household timezone {household.default_timezone!r} is not a known "
+            "IANA timezone; a manager must set a valid household timezone before "
+            "schedules and inventory forecasts can be computed",
+            status_code=409,
+        ) from error
+
+
 def forecast_medication(
     session: Session,
     household_id: UUID,
@@ -2213,7 +2469,7 @@ def forecast_medication(
     household = session.get(Household, household_id)
     if household is None:
         raise ServiceError("household not found", status_code=404)
-    moment = (as_of or datetime.now(UTC)).astimezone(ZoneInfo(household.default_timezone))
+    moment = (as_of or datetime.now(UTC)).astimezone(household_zone(household))
     lots = list(
         session.scalars(
             select(StockLot).where(

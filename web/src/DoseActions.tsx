@@ -1,7 +1,7 @@
 import type { DoseAction, ScheduledDose } from "./api";
 import { doseStatusLabel, isResolved } from "./domain";
 
-export const DOSE_ACTIONS: DoseAction[] = ["taken", "skipped", "refused", "held", "vomited", "other"];
+export const DOSE_ACTIONS: DoseAction[] = ["taken", "skipped", "refused", "held", "vomited", "missed", "other"];
 
 export function permittedDoseActions(dose: ScheduledDose): DoseAction[] {
   return DOSE_ACTIONS.filter((action) => dose.allowed_actions == null || dose.allowed_actions.includes(action));

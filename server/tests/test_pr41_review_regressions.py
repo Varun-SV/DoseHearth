@@ -3,11 +3,12 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from dosehearth.domain.inventory import ConversionGraph, StockLot, forecast_runout
 
@@ -1430,3 +1431,234 @@ def test_dose_log_rejects_an_action_outside_the_regimens_allowed_actions(
         },
     )
     assert permitted.status_code == 201, permitted.text
+
+
+def _store_household_timezone(value: str) -> None:
+    """Write a household timezone the API would never accept.
+
+    /setup validates the zone, so the only way to reach the state a legacy
+    installation is in -- configured before that validation existed -- is to
+    put the value there directly.
+    """
+
+    from sqlalchemy import select
+
+    from dosehearth import db
+    from dosehearth.models import Household
+
+    with db.session_scope() as session:
+        household = session.scalars(select(Household)).one()
+        household.default_timezone = value
+
+
+def test_an_unresolvable_legacy_household_timezone_is_actionable_not_a_500(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """Forecasting must not crash on a timezone this build cannot resolve.
+
+    An installation set up before /setup validated the zone can be carrying
+    one that no longer resolves. `ZoneInfo(...)` on it raised straight out of
+    forecast_medication, past its error handling, as a 500 with nothing a
+    manager could act on -- and there was no route to repair the value.
+    """
+
+    _store_household_timezone("Mars/Olympus_Mons")
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 409, forecast.text
+    detail = forecast.json()["detail"]
+    # Actionable: it names the offending value and what must happen next.
+    assert "Mars/Olympus_Mons" in detail
+    assert "manager" in detail
+
+    # The stored value is preserved exactly as it was. Quietly reinterpreting
+    # it as UTC would restate every recorded and projected dose time.
+    current = client.get("/api/v1/household/timezone", headers=household["headers"])
+    assert current.status_code == 200, current.text
+    assert current.json() == {
+        "default_timezone": "Mars/Olympus_Mons",
+        "resolvable": False,
+    }
+
+
+def test_a_manager_can_repair_an_unresolvable_household_timezone(
+    client: TestClient,
+    household: dict[str, Any],
+) -> None:
+    """The repair path: an explicit manager decision, then forecasting works."""
+
+    _store_household_timezone("Mars/Olympus_Mons")
+
+    rejected = client.put(
+        "/api/v1/household/timezone",
+        headers=household["headers"],
+        json={"default_timezone": "Also/Not_Real"},
+    )
+    assert rejected.status_code == 422, rejected.text
+
+    # Still untouched after a rejected repair.
+    assert (
+        client.get("/api/v1/household/timezone", headers=household["headers"]).json()[
+            "default_timezone"
+        ]
+        == "Mars/Olympus_Mons"
+    )
+
+    repaired = client.put(
+        "/api/v1/household/timezone",
+        headers=household["headers"],
+        json={"default_timezone": "Asia/Kolkata"},
+    )
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json() == {"default_timezone": "Asia/Kolkata", "resolvable": True}
+
+    forecast = client.get(
+        f"/api/v1/inventory/forecast/{household['medication']['id']}",
+        headers=household["headers"],
+    )
+    assert forecast.status_code == 200, forecast.text
+
+
+def test_lot_expiry_on_consumption_follows_the_household_inventory_timezone(
+    client: TestClient,
+    manager: dict[str, str],
+) -> None:
+    """Expiry is a household inventory decision, not a per-person one.
+
+    The forecast decides what is still usable in the household timezone. If a
+    consumed dose decides it in the profile's zone instead, the same lot reads
+    as usable in one view and expired in the other for a dose taken near local
+    midnight -- and stock is silently drawn from an expired lot.
+
+    Household is Asia/Kolkata (UTC+5:30); the profile is America/Los_Angeles
+    (UTC-7). At 19:00Z on the expiry date it is already the next day in the
+    household zone -- so the lot has expired -- while it is still mid-afternoon
+    on the expiry date for the profile.
+    """
+
+    from dosehearth import db
+    from dosehearth.models import DoseEvent, Household, Profile, StockLot
+
+    profile = client.post(
+        "/api/v1/profiles",
+        headers=manager,
+        json={
+            "display_name": "Traveller",
+            "profile_type": "adult",
+            "timezone": "America/Los_Angeles",
+        },
+    ).json()
+    medication = client.post(
+        "/api/v1/medications",
+        headers=manager,
+        json={
+            "exact_wording": "Warfarin 5mg tablet",
+            "canonical_unit": "tablet",
+            "dose_form": "tablet",
+            "unit_conversions": [],
+        },
+    ).json()
+    lot = client.post(
+        "/api/v1/inventory/lots",
+        headers=manager,
+        json={
+            "medication_id": medication["id"],
+            "quantity": "10",
+            "canonical_unit": "tablet",
+            "expires_on": "2026-03-10",
+        },
+    )
+    assert lot.status_code == 201, lot.text
+
+    with db.session_scope() as session:
+        household = session.scalars(select(Household)).one()
+        assert household.default_timezone == "Asia/Kolkata"
+        assert session.get(Profile, UUID(profile["id"])).timezone == "America/Los_Angeles"
+
+    occurred_at = datetime(2026, 3, 10, 19, 0, tzinfo=UTC)
+    # Asia/Kolkata: 2026-03-11 00:30 -> past the expiry date.
+    assert occurred_at.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat() == "2026-03-11"
+    # America/Los_Angeles: 2026-03-10 12:00 -> still on it.
+    assert (
+        occurred_at.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+        == "2026-03-10"
+    )
+
+    variant_id = uuid4()
+    rule_id = uuid4()
+    regimen = client.post(
+        "/api/v1/regimens",
+        headers=manager,
+        json={
+            "profile_id": profile["id"],
+            "medication_id": medication["id"],
+            "schedule": {
+                "version": 2,
+                "dose_variants": [
+                    {
+                        "variant_id": str(variant_id),
+                        "label": "One tablet",
+                        "prescribed_quantity": "1",
+                        "prescribed_unit": "tablet",
+                        "inventory_quantity": "1",
+                        "inventory_unit": "tablet",
+                    }
+                ],
+                "rules": [
+                    {
+                        "kind": "elapsed_interval",
+                        "rule_id": str(rule_id),
+                        "dose_variant_id": str(variant_id),
+                        "anchor_utc": occurred_at.isoformat(),
+                        "every_minutes": str(60 * 24 * 30),
+                    }
+                ],
+            },
+            "home_timezone": "Asia/Kolkata",
+            "timezone_behavior": "elapsed",
+            "start_at": (occurred_at - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert regimen.status_code == 201, regimen.text
+
+    schedule = client.get(
+        "/api/v1/schedule",
+        headers=manager,
+        params={
+            "window_start": (occurred_at - timedelta(hours=1)).isoformat(),
+            "window_end": (occurred_at + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert schedule.status_code == 200, schedule.text
+    occurrence = next(
+        item for item in schedule.json() if item["regimen_id"] == regimen.json()["id"]
+    )
+
+    dose = client.post(
+        "/api/v1/doses",
+        headers=manager,
+        json={
+            "regimen_id": regimen.json()["id"],
+            "occurrence_id": occurrence["occurrence_id"],
+            "scheduled_at": occurrence["scheduled_at"],
+            "expected_revision": 0,
+            "action": "taken",
+            "occurred_at": occurred_at.isoformat(),
+            "device_id": str(uuid4()),
+            "device_sequence": 1,
+        },
+    )
+    assert dose.status_code == 201, dose.text
+
+    with db.session_scope() as session:
+        event = session.scalars(select(DoseEvent)).one()
+        # Judged in the household zone the lot had expired, so nothing was
+        # drawn from it and the household is asked to reconcile. Judged in the
+        # profile's zone it would have read as usable and been consumed.
+        assert event.inventory_status == "needs_stock_reconciliation"
+        remaining = session.scalars(select(StockLot)).one()
+        assert remaining.quantity == Decimal("10")

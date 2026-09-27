@@ -183,6 +183,7 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
   }
 
   Future<void> _recordPrnDose(MobileRegimen regimen) async {
+    if (!regimen.canRecordPrnAt(DateTime.now().toUtc())) return;
     final List<Map<String, Object?>> rules = regimen.prnRules;
     if (rules.isEmpty) return;
     Map<String, Object?>? selected = rules.length == 1 ? rules.first : null;
@@ -203,6 +204,9 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
       );
       if (selected == null) return;
     }
+    // The selection dialog can remain open across a regimen's end time or
+    // another refresh. Recheck immediately before writing the local action.
+    if (!regimen.canRecordPrnAt(DateTime.now().toUtc())) return;
     await _controller.recordPrnDose(regimen, rule: selected);
   }
 
@@ -260,6 +264,9 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
           final bool encryptedOffline =
               data != null && (showingCached || (offline && persisted));
           final bool inMemoryOnlyOffline = data != null && offline && !persisted;
+          final DateTime todayStart = DateTime.now().toUtc().subtract(
+                const Duration(hours: 12),
+              );
           final DateTime todayLimit = DateTime.now().toUtc().add(
                 const Duration(hours: 24),
               );
@@ -267,7 +274,9 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                   const <MobileScheduledDose>[])
               .where(
                 (MobileScheduledDose item) =>
-                    !item.scheduledAt.isAfter(todayLimit) || item.needsAttention,
+                    (!item.scheduledAt.isBefore(todayStart) &&
+                        !item.scheduledAt.isAfter(todayLimit)) ||
+                    item.needsAttention,
               )
               .toList(growable: false);
           final Map<String, MobileProfile> profilesById = <String, MobileProfile>{
@@ -527,6 +536,10 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
                               regimen: regimen,
                               profile: profilesById[regimen.profileId],
                               onRecordPrn: _controller.canResolveDoses &&
+                                      regimen.canRecordPrnAt(
+                                        DateTime.now().toUtc(),
+                                      ) &&
+                                      regimen.allowsDoseAction('taken') &&
                                       regimen.prnRules.isNotEmpty
                                   ? () => _recordPrnDose(regimen)
                                   : null,
@@ -877,11 +890,12 @@ class _ScheduledDoseTile extends StatelessWidget {
                   onPressed: () => onResolve(DoseResolution.taken),
                   child: const Text('Taken'),
                 ),
-                TextButton(
-                  key: Key('snooze-${dose.occurrenceId}'),
-                  onPressed: onSnooze,
-                  child: const Text('Snooze'),
-                ),
+                if (dose.canSnooze)
+                  TextButton(
+                    key: Key('snooze-${dose.occurrenceId}'),
+                    onPressed: onSnooze,
+                    child: const Text('Snooze'),
+                  ),
                 if (otherActions.isNotEmpty)
                   PopupMenuButton<DoseResolution>(
                   tooltip: 'Other dose outcome',

@@ -76,6 +76,56 @@ def _verified_travel_occurrences(
             now=now,
         ):
             by_id.setdefault(occurrence.occurrence_id, occurrence)
+
+    # An eastward jump between *contiguous verified* contexts can make one
+    # nominal local slot land after the previous segment in its old zone and
+    # before the next segment in its new zone. Reconcile only that provable
+    # boundary case. Do not apply the ordinary home-zone fallback here: doing
+    # so would turn an arbitrary mid-trip or uncovered gap into a misleading
+    # verified occurrence.
+    for previous, following in zip(contexts, contexts[1:], strict=False):
+        boundary = previous.effective_until
+        if (
+            boundary is None
+            or boundary != following.effective_from
+            or previous.timezone == following.timezone
+        ):
+            continue
+        prior_candidates = {
+            item.occurrence_id: item
+            for item in occurrences_for_regimen(
+                session, regimen, padded_start, padded_end,
+                travel_timezone=previous.timezone, now=now,
+            )
+        }
+        following_candidates = {
+            item.occurrence_id: item
+            for item in occurrences_for_regimen(
+                session, regimen, padded_start, padded_end,
+                travel_timezone=following.timezone, now=now,
+            )
+        }
+        for occurrence_id, prior in prior_candidates.items():
+            later = following_candidates.get(occurrence_id)
+            if (
+                occurrence_id in by_id
+                or later is None
+                or prior.scheduled_at < boundary
+                or later.scheduled_at >= boundary
+            ):
+                continue
+            # The retained old-zone instant must fall inside the directly
+            # following context, not merely any later verified interval.  If
+            # that context ended first, this is an unresolved gap rather than
+            # a boundary reconciliation.
+            if (
+                following.effective_from <= prior.scheduled_at
+                and (
+                    following.effective_until is None
+                    or prior.scheduled_at < following.effective_until
+                )
+            ):
+                by_id[occurrence_id] = prior
     return sorted(
         (item for item in by_id.values() if window_start <= item.scheduled_at < window_end),
         key=lambda item: (item.scheduled_at, str(item.rule_id)),

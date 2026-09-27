@@ -166,6 +166,7 @@ class MobileScheduledDose {
         'other',
       }.contains(status);
   bool get pending => const <String>{'upcoming', 'due', 'overdue'}.contains(status);
+  bool get canSnooze => status == 'due' || status == 'overdue';
 
   Map<String, Object?> toJson() => <String, Object?>{
         'occurrence_id': occurrenceId,

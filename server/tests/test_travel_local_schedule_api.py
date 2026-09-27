@@ -313,32 +313,25 @@ def test_travel_contexts_for_one_profile_cannot_overlap(
     assert overlap.status_code == 409
 
 
+
 def test_travel_context_creation_rechecks_archival_after_locking(
     client: TestClient,
     household: dict[str, Any],
     monkeypatch: Any,
 ) -> None:
-    """If a profile is archived in the gap between _get_profile's read and
-    the profile-row lock, the request must still catch it: the archival
-    committed before the lock (and the archival-aware check that runs
-    after it) actually ran, so it must not be judged against the stale
-    in-memory value _get_profile already returned."""
+    """The profile is read after its travel-write serialization point."""
 
-    real_get_profile = travel_router._get_profile
+    real_lock = travel_router._lock_profile_travel_contexts
 
-    def get_profile_then_archive_concurrently(
-        session: Any, household_id: UUID, profile_id: UUID
-    ) -> Profile:
-        # Loads the real profile first (still unarchived), then simulates
-        # a concurrent manager's archival committing before this request's
-        # lock is acquired.
-        profile = real_get_profile(session, household_id, profile_id)
+    def archive_then_lock(session: Any, household_id: UUID, profile_id: UUID) -> None:
+        # Model another manager's archival committing before this request takes
+        # its profile lock.  Loading the profile after the lock must see it.
         with db.session_scope() as other_session:
             other_session.get(Profile, profile_id).archived_at = datetime.now(UTC)
-        return profile
+        real_lock(session, household_id, profile_id)
 
     monkeypatch.setattr(
-        travel_router, "_get_profile", get_profile_then_archive_concurrently
+        travel_router, "_lock_profile_travel_contexts", archive_then_lock
     )
 
     response = client.post(
@@ -352,8 +345,6 @@ def test_travel_context_creation_rechecks_archival_after_locking(
     )
     assert response.status_code == 409
     assert "archived profile" in response.json()["detail"]
-
-
 def test_travel_warning_covers_requested_horizon_and_excludes_prn(client, household):
     regimen = _create_travel_local_regimen(client, household)
     now = datetime.now(UTC)
@@ -414,6 +405,11 @@ def test_verified_travel_projection_is_independent_of_window_start(client, house
     with db.session_scope() as session:
         regimen = session.get(Regimen, UUID(created["id"]))
         regimen.start_at = boundary - timedelta(days=2)
+        # Move the daily recurrence onto the backdated start too, otherwise it
+        # yields no dates in this window and the comparison below is [] == [].
+        regimen.schedule_rule["rules"][0]["recurrence"]["anchor_date"] = (
+            (boundary - timedelta(days=2)).date().isoformat()
+        )
         for zone, start, end in [
             ("Asia/Kolkata", boundary - timedelta(days=2), boundary),
             ("Europe/London", boundary, None),
@@ -429,6 +425,62 @@ def test_verified_travel_projection_is_independent_of_window_start(client, house
             session, regimen, boundary - timedelta(days=1), end, now=boundary
         )
         narrow = _verified_travel_occurrences(session, regimen, boundary, end, now=boundary)
+        # Guard the comparison against silently degrading to [] == [] again.
+        assert wide and narrow
         assert [(d.occurrence_id, d.scheduled_at) for d in narrow] == [
             (d.occurrence_id, d.scheduled_at) for d in wide if boundary <= d.scheduled_at < end
         ]
+
+
+
+def test_verified_travel_omission_keeps_an_eastbound_boundary_occurrence(
+    client: TestClient, household: dict[str, Any]
+) -> None:
+    """A contiguous eastbound transition retains only its provable boundary dose."""
+
+    from sqlalchemy import select
+
+    from dosehearth.models import Account, Regimen, TravelContext
+    from dosehearth.schedule_context import _verified_travel_occurrences
+
+    created = _create_travel_local_regimen(client, household)
+    boundary = datetime(2026, 1, 2, tzinfo=UTC)
+    window_start = boundary + timedelta(hours=12)
+    window_end = boundary + timedelta(hours=20)
+    with db.session_scope() as session:
+        regimen = session.get(Regimen, UUID(created["id"]))
+        assert regimen is not None
+        # Keep home distinct from both verified zones.  A normal home-zone
+        # fallback would produce 17:00 UTC and must not leak into omit mode.
+        regimen.home_timezone = "America/Anchorage"
+        regimen.start_at = boundary - timedelta(days=2)
+        rule = regimen.schedule_rule["rules"][0]
+        rule["local_times"] = ["08:00"]
+        # The regimen was created "yesterday", so its daily recurrence is
+        # anchored there. Without moving the anchor onto the backdated start
+        # the rule generates no dates at all near the boundary, and every
+        # assertion below passes or fails for the wrong reason.
+        rule["recurrence"]["anchor_date"] = (boundary - timedelta(days=2)).date().isoformat()
+        account_id = session.scalar(select(Account.id))
+        assert account_id is not None
+        session.add_all([
+            TravelContext(
+                household_id=regimen.household_id, profile_id=regimen.profile_id,
+                timezone="America/Los_Angeles",
+                effective_from=boundary - timedelta(days=2),
+                effective_until=boundary, verified_by=account_id,
+            ),
+            TravelContext(
+                household_id=regimen.household_id, profile_id=regimen.profile_id,
+                timezone="Asia/Tokyo", effective_from=boundary,
+                effective_until=None, verified_by=account_id,
+            ),
+        ])
+        session.flush()
+        occurrences = _verified_travel_occurrences(
+            session, regimen, window_start, window_end, now=boundary
+        )
+
+    assert len(occurrences) == 1
+    assert occurrences[0].scheduled_at == boundary + timedelta(hours=16)
+    assert occurrences[0].timezone == "America/Los_Angeles"

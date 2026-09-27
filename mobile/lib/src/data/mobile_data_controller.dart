@@ -732,6 +732,7 @@ class MobileDataController extends ChangeNotifier {
     try {
       final PushTokenGateway? gateway = _pushTokenGateway;
       final DeviceIdentityStore? identity = _deviceIdentity;
+      final ReminderGateway? reminderGateway = _reminderGateway;
       final String? platform = gateway?.platform;
       if (gateway == null || identity == null || platform == null) return;
       final String deviceId = await identity.deviceId();
@@ -743,6 +744,14 @@ class MobileDataController extends ChangeNotifier {
         ),
       );
       if (!registration.enabled || !_valid) {
+        _pushRegistered = false;
+        return;
+      }
+      if (reminderGateway != null &&
+          !await reminderGateway.notificationAuthorizationGranted) {
+        await _requestForSync<void>(
+          api.disablePushSubscription(accessToken, deviceId: deviceId),
+        );
         _pushRegistered = false;
         return;
       }
@@ -867,6 +876,11 @@ class MobileDataController extends ChangeNotifier {
     required Map<String, Object?> rule,
   }) async {
     if (!canResolveDoses || !_valid) return false;
+    if (!regimen.canRecordPrnAt(DateTime.now().toUtc())) {
+      _message = 'This as-needed regimen is not currently active.';
+      _notify();
+      return false;
+    }
     final EncryptedOfflineOutbox? outbox = _doseOutbox;
     final DeviceIdentityStore? identity = _deviceIdentity;
     if (outbox == null || identity == null) {
@@ -910,6 +924,11 @@ class MobileDataController extends ChangeNotifier {
     String? sourceActionId,
     bool synchronize = true,
   }) async {
+    if (!dose.canSnooze) {
+      _message = 'Only a due or overdue dose can be snoozed.';
+      _notify();
+      return false;
+    }
     final DateTime moment = occurredAt?.toUtc() ?? DateTime.now().toUtc();
     final DateTime until = snoozeUntil?.toUtc() ?? moment.add(duration);
     final bool saved = await _queueReminderInteraction(

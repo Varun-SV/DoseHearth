@@ -83,8 +83,17 @@ def _notification_tick() -> None:
     process_notification_deliveries()
 
 
-async def _notification_worker() -> None:
-    interval = max(10, int(os.getenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "30")))
+def _notification_worker_interval_seconds() -> int:
+    configured = os.getenv("DOSEHEARTH_REMINDER_WORKER_SECONDS", "30")
+    try:
+        return max(10, int(configured))
+    except ValueError as error:
+        raise RuntimeError(
+            "DOSEHEARTH_REMINDER_WORKER_SECONDS must be an integer number of seconds"
+        ) from error
+
+
+async def _notification_worker(interval: int) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
@@ -108,7 +117,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         verify_current()
     worker: asyncio.Task[None] | None = None
     if os.getenv("DOSEHEARTH_REMINDER_WORKER", "true").lower() != "false":
-        worker = asyncio.create_task(_notification_worker())
+        worker = asyncio.create_task(
+            _notification_worker(_notification_worker_interval_seconds())
+        )
     try:
         yield
     finally:

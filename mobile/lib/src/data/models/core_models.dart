@@ -101,6 +101,17 @@ class MobileRegimen {
   final DateTime? endAt;
   final DateTime? stoppedAt;
 
+  bool canRecordPrnAt(DateTime instant) {
+    final DateTime moment = instant.toUtc();
+    final DateTime? starts = startAt?.toUtc();
+    return status == 'active' &&
+        allowsDoseAction('taken') &&
+        starts != null &&
+        !moment.isBefore(starts) &&
+        (endAt == null || moment.isBefore(endAt!.toUtc())) &&
+        (stoppedAt == null || moment.isBefore(stoppedAt!.toUtc()));
+  }
+
   Map<String, Object?>? get firstPrnRule {
     final List<Map<String, Object?>> rules = prnRules;
     return rules.isNotEmpty ? rules.first : null;
