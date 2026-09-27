@@ -79,11 +79,11 @@ _MAX_LEGACY_TRAVEL_ZONE_CANDIDATES = 1_000_000
 # made the previous two-day horizon look correct while it silently quarantined
 # every dose given more than two days early.
 #
-# The budget is expressed in days for the calendar sweep and in indices for the
-# interval sweep, so a short interval does not shrink the reach into
-# uselessness. ~110 years of daily slots costs 40k hashes for a one-slot-a-day
-# regimen and under a million for a 24-slot one, comparable to the travel-zone
-# budget above.
+# The budget is expressed in days for the calendar sweep and divided fairly
+# among fixed regimens that need mapping, so a short interval does not shrink
+# the reach into uselessness and an early regimen cannot starve a later one.
+# ~110 years of daily slots costs 40k hashes for one one-slot-a-day regimen;
+# the total across all fixed regimens remains bounded by this same budget.
 _MAX_LEGACY_SWEEP_DAYS = 40_000
 _LEGACY_EARLY_RESOLUTION_WINDOW = timedelta(days=62)
 
@@ -106,6 +106,33 @@ class _LegacyRegimen:
     # last slot for which a legacy occurrence_id can exist. None means the
     # regimen was open-ended and no exact bound is available.
     projection_bound: datetime | None
+
+
+def _allocate_legacy_reach_budgets(
+    legacy_regimens: dict[uuid.UUID, _LegacyRegimen],
+    targets_by_regimen: dict[uuid.UUID, set[uuid.UUID]],
+) -> dict[uuid.UUID, list[int]]:
+    """Reserve a deterministic part of the total work budget per fixed plan."""
+
+    regimen_ids = sorted(
+        (
+            regimen_id
+            for regimen_id in targets_by_regimen
+            if legacy_regimens[regimen_id].schedule_rule.get("kind") == "fixed"
+            and not legacy_regimens[regimen_id].timezone_untrusted
+        ),
+        key=str,
+    )
+    if len(regimen_ids) > _MAX_LEGACY_SWEEP_DAYS:
+        raise RuntimeError(
+            "cannot migrate legacy schedules: there are more fixed regimens than "
+            "the bounded occurrence-mapping work budget can safely allocate"
+        )
+    base, extra = divmod(_MAX_LEGACY_SWEEP_DAYS, max(1, len(regimen_ids)))
+    return {
+        regimen_id: [base + int(index < extra)]
+        for index, regimen_id in enumerate(regimen_ids)
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,9 +310,11 @@ def _map_legacy_fixed_occurrences(
     # The home timezone is the regimen's actual projection, so the days that
     # cover its own history are always scanned in full. Two budgets bound the
     # speculative work on top of that: travel_budget for the other-zone sweep
-    # (see _MAX_LEGACY_TRAVEL_ZONE_CANDIDATES) and reach_budget for days past
-    # the newest event (see _MAX_LEGACY_SWEEP_DAYS). Both are shared across the
-    # whole upgrade so a household with many regimens cannot multiply them.
+    # (see _MAX_LEGACY_TRAVEL_ZONE_CANDIDATES) and this regimen's allocated
+    # reach_budget for days past the newest event (see
+    # _MAX_LEGACY_SWEEP_DAYS). Reach is allocated before processing any rows,
+    # so an earlier regimen with an unmappable ID cannot consume the later
+    # regimens' search allowance.
     event_horizon_utc = event_horizon.astimezone(UTC)
     for zone_name in zone_names:
         if not unresolved:
@@ -350,6 +379,23 @@ def _map_legacy_fixed_occurrences(
                     )
                     unresolved.remove(legacy_id)
             current += timedelta(days=1)
+
+    if (
+        unresolved
+        and reach_budget[0] <= 0
+        and horizon_utc > event_horizon_utc
+    ):
+        # A row whose identity may be a legitimate far-future V1 slot must not
+        # be quarantined just because this regimen exhausted its fair share of
+        # the bounded search. The canonical V2 occurrence could otherwise be
+        # exposed as unresolved while its old event already consumed stock.
+        # Abort the transaction so the operator can raise the work budget or
+        # otherwise resolve this installation before upgrading.
+        raise RuntimeError(
+            f"cannot migrate regimen {regimen.regimen_id}: legacy occurrence mapping "
+            "exhausted its bounded work allocation while IDs remain unresolved; "
+            "the upgrade was aborted instead of quarantining a possibly valid dose"
+        )
 
     # A V1 dose event's occurrence_id was client-supplied and never verified
     # against the regimen's actual projection, so a row can exist whose ID
@@ -645,7 +691,13 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             )
         if regimen.schedule_rule.get("kind") == "prn":
             continue
-        targets_by_regimen[regimen_id].add(_uuid(row["occurrence_id"]))
+        legacy_occurrence_id = _uuid(row["occurrence_id"])
+        # V1 scheduled IDs were generated with UUIDv5. Other versions cannot
+        # be a schedule projection identity, so leave those client-supplied
+        # values for the normal quarantine path instead of spending speculative
+        # search work trying to prove an impossible match.
+        if legacy_occurrence_id.version == 5:
+            targets_by_regimen[regimen_id].add(legacy_occurrence_id)
         horizon = max(
             migration_now,
             _aware_datetime(row["occurred_at"]),
@@ -660,7 +712,15 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
         uuid.UUID, dict[uuid.UUID, _MigratedOccurrence]
     ] = {}
     travel_budget = [_MAX_LEGACY_TRAVEL_ZONE_CANDIDATES]
-    reach_budget = [_MAX_LEGACY_SWEEP_DAYS]
+    # Keep the total speculative home-zone search bounded while reserving a
+    # deterministic share for every regimen. A single open-ended regimen with
+    # an unmatchable UUIDv5 ID must not starve a later regimen whose legitimate
+    # V1 slot is close to its own event horizon. Exhaustion with a plausible ID
+    # still unresolved aborts the migration instead of creating an ambiguous
+    # event that could leave its canonical V2 occurrence independently open.
+    reach_budgets = _allocate_legacy_reach_budgets(
+        legacy_regimens, targets_by_regimen
+    )
     for regimen_id, target_ids in targets_by_regimen.items():
         regimen = legacy_regimens[regimen_id]
         if regimen.timezone_untrusted:
@@ -676,7 +736,7 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             target_ids,
             horizon_by_regimen[regimen_id],
             travel_budget,
-            reach_budget,
+            reach_budgets.get(regimen_id, [_MAX_LEGACY_SWEEP_DAYS]),
         )
 
     # occurrence_id on a V1 dose event was client-supplied and never
@@ -711,7 +771,7 @@ def _upgrade_dose_rows(legacy_regimens: dict[uuid.UUID, _LegacyRegimen]) -> None
             nominal_slot = f"prn:{legacy_occurrence_id}"
         else:
             occurrence_kind = "scheduled"
-            migrated = mappings_by_regimen[regimen_id].get(legacy_occurrence_id)
+            migrated = mappings_by_regimen.get(regimen_id, {}).get(legacy_occurrence_id)
             if migrated is None:
                 quarantined_row_ids.add(_uuid(row["id"]))
                 # The raw legacy_occurrence_id was client-supplied and only

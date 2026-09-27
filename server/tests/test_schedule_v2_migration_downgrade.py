@@ -2578,6 +2578,64 @@ def test_a_dose_resolved_far_beyond_the_v1_window_width_still_maps(
         engine.dispose()
 
 
+def test_an_untrusted_legacy_id_cannot_spend_another_regimens_reach(
+    pre_v2_db: tuple[str, dict[str, sa.TableClause]],
+) -> None:
+    """A bad UUIDv4 row must not consume the bounded search for valid slots.
+
+    V1 scheduled occurrence IDs were UUIDv5 values. An arbitrary UUIDv4 in a
+    scheduled row cannot match a generated V1 slot, so the migration should
+    quarantine that row directly and preserve its search allocation for later
+    regimens. Otherwise one early row can use the household-wide budget and
+    leave a valid future dose under a second regimen unmapped.
+    """
+
+    url, tables = pre_v2_db
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as connection:
+            _first_regimen, invalid_event_id, _ = _seed_early_resolution(
+                connection, tables, days_early=0
+            )
+            untrusted_id = uuid.uuid4()
+            connection.execute(
+                tables["dose_events"]
+                .update()
+                .where(tables["dose_events"].c.id == invalid_event_id)
+                .values(occurrence_id=untrusted_id)
+            )
+            _second_regimen, valid_event_id, valid_nominal = _seed_early_resolution(
+                connection, tables, days_early=70
+            )
+
+        command.upgrade(migrate.alembic_config(url), "f6c2d8a9b410")
+
+        v2_events = sa.table(
+            "dose_events",
+            sa.column("id", sa.Uuid()),
+            sa.column("nominal_slot", sa.String()),
+            sa.column("inventory_status", sa.String()),
+        )
+        with engine.begin() as connection:
+            invalid = connection.execute(
+                sa.select(v2_events.c.nominal_slot, v2_events.c.inventory_status).where(
+                    v2_events.c.id == invalid_event_id
+                )
+            ).one()
+            valid = connection.execute(
+                sa.select(v2_events.c.nominal_slot, v2_events.c.inventory_status).where(
+                    v2_events.c.id == valid_event_id
+                )
+            ).one()
+
+        assert invalid.nominal_slot == f"legacy_unmapped:{untrusted_id}"
+        assert invalid.inventory_status == "needs_stock_reconciliation"
+        assert valid.nominal_slot == valid_nominal.isoformat()
+        assert valid.inventory_status == "applied"
+    finally:
+        engine.dispose()
+
+
 def _seed_upgraded_household_with_attention(
     url: str, tables: dict[str, sa.TableClause], engine, *, status: str
 ) -> uuid.UUID:
