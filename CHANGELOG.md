@@ -6,6 +6,8 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.1.7 - 2026-10-01
+
 ### Added
 
 - Schedule Model V2 supports multiple rules and dose variants, weekday and calendar-day
