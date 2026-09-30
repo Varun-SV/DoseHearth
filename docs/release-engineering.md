@@ -10,7 +10,7 @@
 | Developer Docker setup bundles | Build short-lived source archives | No automatic run | Never |
 | Coordinated product release | No build | Runs only when `VERSION` changes on `main`, or on a manual rebuild | Draft first; published only after every required job succeeds |
 
-The tracked version is read from `VERSION` (currently `0.1.6`). A prerelease identifier containing
+The tracked version is read from `VERSION` (currently `0.1.7`). A prerelease identifier containing
 `dev`, `development`, or `snapshot` disables every release job. Other versions create a private
 draft first and publish only after the exact required asset set succeeds.
 
@@ -73,11 +73,13 @@ deliberately local-reminders-only and the early-release notice says so.
 
 ## Cutting a release
 
-The release is driven entirely by the `VERSION` file. Nothing else needs to be
-touched, and no tag is created by hand.
+The release workflow is triggered by the `VERSION` file, and no tag is created by hand.
+The coordinated server, relay, web, lockfile, and mobile manifests must match `VERSION`
+before merge because release preflight validates them as one product version.
 
-1. Open a pull request that changes `VERSION` to the version you intend to ship,
-   for example `0.1.0-alpha.1`.
+1. Open a pull request that changes `VERSION` and the coordinated product manifests to the
+   version you intend to ship, for example `0.1.8-alpha.1`. Run
+   `python scripts/release/versioning.py check` before merging.
 2. Merge it. Pushing `VERSION` to `main` starts the `Coordinated product release`
    workflow.
 3. The workflow validates the version, creates a private draft release, builds
@@ -86,8 +88,8 @@ touched, and no tag is created by hand.
 4. Publishing triggers a documentation rebuild, which regenerates
    [Downloads](downloads.md) from the new release and redeploys the site.
 
-A development version — any prerelease identifier containing `dev`, such as the
-current `0.1.0-dev.0` — classifies as `release_enabled=false`. The workflow runs
+A development version — any prerelease identifier containing `dev`, such as
+`0.1.8-dev.0` — classifies as `release_enabled=false`. The workflow runs
 its checks and stops without creating a tag, release, or asset. That is what
 keeps day-to-day merges from publishing anything.
 
