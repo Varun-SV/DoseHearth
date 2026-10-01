@@ -434,9 +434,10 @@ def test_native_upgrade_from_pre_backup_schema_creates_verified_snapshot_and_mig
 
     snapshots = list((state / "backups" / "pre-upgrade").glob("*.dhbackup"))
     assert len(snapshots) == 1
-    verified = verify_backup(snapshots[0], PASSPHRASE)
-    assert verified.restore_verified_at is not None
-    assert verified.schema_revision == "a82f51c7d300"
+    verified_at = verify_backup(snapshots[0], PASSPHRASE, engine)
+    assert verified_at is not None
+    with opened_backup(snapshots[0], PASSPHRASE) as (_, manifest):
+        assert manifest["schema_revision"] == "a82f51c7d300"
 
     migrate_module.ensure_current(engine)
     assert migrate_module.current_revision(engine) == migrate_module.head_revision()
