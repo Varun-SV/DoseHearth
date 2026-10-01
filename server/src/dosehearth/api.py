@@ -55,7 +55,7 @@ from dosehearth.routers import (
     system,
     travel,
 )
-from dosehearth.secrets import MasterKeyError, decrypt_secret
+from dosehearth.secrets import MasterKeyError, decrypt_secret, native_pre_upgrade_passphrase
 from dosehearth.services import advance_reminders
 from dosehearth.tenancy import verify_runtime_tenant_isolation
 
@@ -150,11 +150,10 @@ def _verified_pre_upgrade_backup() -> None:
         == "single_household"
     )
     if not passphrase and single_household:
-        # Native services do not need a clear recovery secret in a service
-        # definition. Once a manager has configured backups, reuse the
-        # master-key-encrypted setting from the pre-migration schema. Raw SQL
-        # keeps this check tolerant of a very old database that predates the
-        # table; such an installation still fails closed below.
+        # Prefer the household's explicitly retained recovery passphrase when
+        # one already exists. Raw SQL keeps this tolerant of databases from
+        # before backup_settings was introduced.
+        stored: object | None = None
         try:
             with migration_engine.connect() as connection:
                 stored = connection.execute(
@@ -163,10 +162,32 @@ def _verified_pre_upgrade_backup() -> None:
                         "WHERE encryption_passphrase IS NOT NULL LIMIT 1"
                     )
                 ).scalar()
-            if isinstance(stored, str):
+        except SQLAlchemyError:
+            stored = None
+        if isinstance(stored, str):
+            try:
                 passphrase = decrypt_secret(stored)
-        except (SQLAlchemyError, MasterKeyError):
-            passphrase = ""
+            except MasterKeyError as exc:
+                raise RuntimeError(
+                    "the configured backup recovery passphrase cannot be decrypted "
+                    "with this installation's master key"
+                ) from exc
+
+    if (
+        not passphrase
+        and single_household
+        and os.getenv("DOSEHEARTH_NATIVE_RUNTIME", "").lower() == "true"
+    ):
+        # A first native upgrade can precede any manager-configured backup.
+        # Derive a stable, domain-separated local rollback key from master.key
+        # rather than either skipping the snapshot or requiring a clear secret
+        # in the Windows service / launch daemon definition.
+        passphrase = native_pre_upgrade_passphrase()
+        logger.warning(
+            "using host-protected native recovery key for pre-upgrade rollback snapshot; "
+            "configure Backup & recovery for portable disaster recovery"
+        )
+
     if not passphrase:
         raise RuntimeError(
             "database migration requires DOSEHEARTH_BACKUP_PASSPHRASE so DoseHearth "
