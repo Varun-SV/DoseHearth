@@ -6,6 +6,14 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+### Fixed
+
+- Native single-household upgrades can create the required verified encrypted pre-upgrade snapshot
+  before Backup & recovery has ever been configured, using a domain-separated key derived from the
+  retained host master key; Windows service stdout/stderr is also persisted under the retained logs
+  directory so startup failures are diagnosable from the tray controller.
+
+
 ## 0.1.7 - 2026-10-01
 
 ### Added
