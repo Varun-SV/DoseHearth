@@ -132,6 +132,10 @@ def serve(
     import uvicorn
 
     initialize_layout(data_dir)
+    # Marks this process as a Docker-free native runtime. Automatic schema
+    # upgrades may use the host-owned master key to encrypt a local rollback
+    # snapshot when no portable backup passphrase has been configured yet.
+    os.environ["DOSEHEARTH_NATIVE_RUNTIME"] = "true"
     os.environ["DOSEHEARTH_DATA_DIR"] = str(data_dir)
     # dosehearth.db resolves the embedded SQLite path from DOSEHEARTH_STATE_DIR.
     # Without this the database would land in the invoking user's home
