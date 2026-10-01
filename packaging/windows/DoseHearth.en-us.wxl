@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization Culture="en-US" Codepage="1252"
+  xmlns="http://wixtoolset.org/schemas/v4/wxl">
+
+  <!-- DoseHearth keeps the standard Windows Installer interaction model but
+       replaces the generic setup-wizard language with calmer, product-specific
+       copy. These IDs are overridable strings supplied by WixToolset.UI.wixext. -->
+
+  <String Id="WelcomeDlgTitle" Value="{\WixUI_Font_Bigger}Welcome to [ProductName]" />
+  <String Id="WelcomeDlgDescription"
+          Value="DoseHearth runs privately on this computer and keeps household data under your control. Click Next to choose where the local server is installed." />
+
+  <String Id="LicenseAgreementDlgTitle" Value="{\WixUI_Font_Title}License and terms" />
+  <String Id="LicenseAgreementDlgDescription"
+          Value="Please review the terms for using DoseHearth Server." />
+  <String Id="LicenseAgreementDlgLicenseAcceptedCheckBox"
+          Value="I &amp;accept the license terms" />
+
+  <String Id="InstallDirDlgTitle" Value="{\WixUI_Font_Title}Choose install location" />
+  <String Id="InstallDirDlgDescription"
+          Value="Install DoseHearth Server in the default folder, or choose another location." />
+  <String Id="InstallDirDlgFolderLabel" Value="DoseHearth Server will be installed to:" />
+  <String Id="InstallDirDlgChange" Value="&amp;Browse..." />
+
+  <String Id="BrowseDlgTitle" Value="{\WixUI_Font_Title}Choose a folder" />
+  <String Id="BrowseDlgDescription"
+          Value="Select where DoseHearth Server should be installed." />
+
+  <String Id="VerifyReadyDlgInstallTitle"
+          Value="{\WixUI_Font_Title}Ready to install DoseHearth Server" />
+  <String Id="VerifyReadyDlgInstallText"
+          Value="DoseHearth will install the local household service and web interface. Click Install to continue, Back to review your choices, or Cancel to exit." />
+  <String Id="VerifyReadyDlgInstall" Value="&amp;Install" />
+
+  <String Id="ProgressDlgTitleInstalling"
+          Value="{\WixUI_Font_Title}Installing DoseHearth Server" />
+  <String Id="ProgressDlgTextInstalling"
+          Value="Setting up the private household service and web interface. This should only take a moment." />
+  <String Id="ProgressDlgTitleUpdating"
+          Value="{\WixUI_Font_Title}Updating DoseHearth Server" />
+  <String Id="ProgressDlgTextUpdating"
+          Value="Updating DoseHearth while keeping the household data stored on this computer." />
+  <String Id="ProgressDlgTitleRepairing"
+          Value="{\WixUI_Font_Title}Repairing DoseHearth Server" />
+  <String Id="ProgressDlgTextRepairing"
+          Value="Checking the installation and restoring missing or damaged application files." />
+  <String Id="ProgressDlgTitleRemoving"
+          Value="{\WixUI_Font_Title}Removing DoseHearth Server" />
+  <String Id="ProgressDlgTextRemoving"
+          Value="Removing the application. Household data stored under ProgramData is retained." />
+
+  <String Id="ExitDialogTitle" Value="{\WixUI_Font_Bigger}DoseHearth Server is ready" />
+  <String Id="ExitDialogDescription"
+          Value="Installation is complete. DoseHearth runs as a local Windows service; open it from the Start menu or the DoseHearth tray controller." />
+
+  <String Id="MaintenanceWelcomeDlgTitle"
+          Value="{\WixUI_Font_Bigger}DoseHearth Server maintenance" />
+  <String Id="MaintenanceWelcomeDlgDescription"
+          Value="Repair the current installation or remove the application. Your retained household data is not deleted by uninstall." />
+
+  <String Id="MaintenanceTypeDlgTitle"
+          Value="{\WixUI_Font_Title}Repair or remove DoseHearth Server" />
+  <String Id="MaintenanceTypeDlgDescription"
+          Value="Choose what you would like to do with the existing installation." />
+  <String Id="MaintenanceTypeDlgChangeText"
+          Value="DoseHearth Server has no optional installer features in this release." />
+  <String Id="MaintenanceTypeDlgRepairText"
+          Value="Repair missing or damaged application files, shortcuts, and service registration." />
+  <String Id="MaintenanceTypeDlgRemoveText"
+          Value="Remove DoseHearth Server while retaining household data for a future reinstall." />
+
+  <String Id="VerifyReadyDlgRepairTitle"
+          Value="{\WixUI_Font_Title}Ready to repair DoseHearth Server" />
+  <String Id="VerifyReadyDlgRepairText"
+          Value="Click Repair to restore the installed application files and Windows service registration." />
+  <String Id="VerifyReadyDlgRemoveTitle"
+          Value="{\WixUI_Font_Title}Ready to remove DoseHearth Server" />
+  <String Id="VerifyReadyDlgRemoveText"
+          Value="Click Remove to uninstall the application. Household data in ProgramData will be retained." />
+
+  <String Id="PrepareDlgTitle"
+          Value="{\WixUI_Font_Bigger}Preparing DoseHearth Server" />
+  <String Id="PrepareDlgDescription"
+          Value="Checking the installation and preparing the next step." />
+
+  <String Id="CancelDlgText"
+          Value="Cancel DoseHearth Server setup?" />
+
+  <String Id="FatalErrorTitle"
+          Value="{\WixUI_Font_Bigger}DoseHearth Server could not finish setup" />
+  <String Id="FatalErrorDescription1"
+          Value="Setup stopped because of an error. Windows Installer will roll back incomplete installation changes." />
+  <String Id="FatalErrorDescription2"
+          Value="Click Finish to close setup. If the server was installed, diagnostics are kept under ProgramData\DoseHearth\logs." />
+
+  <String Id="UserExitTitle"
+          Value="{\WixUI_Font_Bigger}DoseHearth Server setup was cancelled" />
+  <String Id="UserExitDescription1"
+          Value="Setup was cancelled before it finished. Incomplete installation changes will be rolled back." />
+  <String Id="UserExitDescription2"
+          Value="Click Finish to close setup." />
+
+</WixLocalization>
