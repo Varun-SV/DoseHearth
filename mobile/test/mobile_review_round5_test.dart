@@ -35,7 +35,10 @@ class _FailingRefreshPersistence implements AuthSessionPersistence {
 }
 
 class _RecordDataApi implements DoseHearthDataApi {
-  final DateTime now = DateTime.utc(2026, 8, 14, 4, 0);
+  // Keep server-returned "today" data inside the UI's rolling visibility
+  // window. The nominalLocal value below stays fixed because this test does
+  // not assert wall-clock formatting.
+  final DateTime now = DateTime.now().toUtc();
 
   @override
   Future<int> dataRevision(String accessToken) async => 1;
