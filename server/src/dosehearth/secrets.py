@@ -9,6 +9,8 @@ only inside the separately passphrase-encrypted backup envelope.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import os
 import secrets
 from functools import lru_cache
@@ -170,6 +172,26 @@ class EncryptedText(TypeDecorator[str]):
         if value is None:
             return None
         return decrypt_secret(value)
+
+
+def native_pre_upgrade_passphrase() -> str:
+    """Derive a stable local-only key for automatic native upgrade snapshots.
+
+    Native installers must be able to protect an existing database before the
+    first schema upgrade even when the household has not configured portable
+    backup recovery yet. The derivation is domain-separated from every other
+    use of the application master key and is intentionally limited to local
+    pre-upgrade rollback snapshots. User-configured backup passphrases remain
+    the portable disaster-recovery credential.
+    """
+
+    digest = hmac.new(
+        master_key(),
+        b"DoseHearth native pre-upgrade backup passphrase v1",
+        hashlib.sha256,
+    ).digest()
+    encoded = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return f"dh-native-upgrade-v1-{encoded}"
 
 
 def encode_master_key(key: bytes) -> str:
