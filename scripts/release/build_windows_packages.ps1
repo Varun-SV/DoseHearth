@@ -38,6 +38,7 @@ Copy-Item (Join-Path $RepoRoot 'packaging/windows/Start-DoseHearth.ps1') $Stage
 Copy-Item (Join-Path $RepoRoot 'packaging/README-NATIVE.md') $Stage
 Copy-Item (Join-Path $RepoRoot 'LICENSE.md') $Stage
 Copy-Item (Join-Path $RepoRoot 'packaging/windows/DoseHearth.wxs') $Stage
+Copy-Item (Join-Path $RepoRoot 'packaging/windows/DoseHearth.en-us.wxl') $Stage
 Copy-Item (Join-Path $RepoRoot 'packaging/windows/license.rtf') $Stage
 Copy-Item (Join-Path $RepoRoot 'packaging/branding') $Stage -Recurse
 
@@ -99,7 +100,8 @@ try {
   # Keep the extension cache local to this staging directory so repeated CI
   # builds do not depend on or mutate per-runner global state.
   & $Wix extension add "WixToolset.UI.wixext/$WixVersion"
-  & $Wix build -arch $Architecture -ext WixToolset.UI.wixext -out $Msi DoseHearth.wxs
+  & $Wix build -arch $Architecture -ext WixToolset.UI.wixext `
+    -loc DoseHearth.en-us.wxl -out $Msi DoseHearth.wxs
 } finally {
   Pop-Location
 }
