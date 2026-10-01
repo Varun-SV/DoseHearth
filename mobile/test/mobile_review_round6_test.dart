@@ -181,7 +181,9 @@ class _PresentationApi implements DoseHearthDataApi {
           profileName: 'Member',
           medicationId: 'med-1',
           medicationWording: 'Precision medicine',
-          scheduledAt: DateTime.utc(2026, 8, 14, 2, 30),
+          // scheduledAt drives Today visibility; nominalLocal below is the
+          // intentionally fixed value whose formatting this test verifies.
+          scheduledAt: DateTime.now().toUtc(),
           nominalLocal: '2026-08-14T08:00:00',
           doseQuantity: 0.25,
           doseUnit: 'tablet',

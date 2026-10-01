@@ -250,7 +250,15 @@ void main() {
       regimenList: <MobileRegimen>[regimen],
     );
     final MobileDataController controller = MobileDataController(
-      session: sessionFor(),
+      session: sessionFor(
+        capabilities: const <ProfileCapability>[
+          ProfileCapability(
+            profileId: 'profile-1',
+            actions: <String>['log_dose'],
+            recordCategories: <String>['doses'],
+          ),
+        ],
+      ),
       authorizationGeneration: 1,
       cache: MobileSnapshotCache(store),
       apiFactory: (_) => api,

@@ -18,6 +18,7 @@ class _BlockingPruner implements ProfileCachePruner {
   Future<void> retainProfiles(
     Set<String> profileIds, {
     required bool householdWide,
+    bool preserveAuthorizedCommands = false,
   }) async {}
 }
 
@@ -52,6 +53,7 @@ class _NoopPruner implements ProfileCachePruner {
   Future<void> retainProfiles(
     Set<String> profileIds, {
     required bool householdWide,
+    bool preserveAuthorizedCommands = false,
   }) async {}
 }
 

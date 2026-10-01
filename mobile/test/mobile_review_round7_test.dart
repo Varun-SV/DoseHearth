@@ -85,7 +85,9 @@ class _TravelLocalApi implements DoseHearthDataApi {
         profileName: 'Traveller',
         medicationId: 'med-1',
         medicationWording: 'Travel medicine',
-        scheduledAt: DateTime.utc(2026, 8, 14, 14, 30),
+        // Keep the returned occurrence visible as "Today" regardless of
+        // when the suite runs; nominalLocal remains the fixed display value.
+        scheduledAt: DateTime.now().toUtc(),
         nominalLocal: '2026-08-14T20:00:00',
         doseQuantity: 1,
         doseUnit: 'tablet',
