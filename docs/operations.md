@@ -70,6 +70,15 @@ manager-configured, master-key-encrypted backup passphrase; if the installation 
 settings, it derives a domain-separated local rollback key from the retained host `master.key` so
 the first MSI/PKG/native-package upgrade can still create and verify its snapshot. That local key is
 for same-installation rollback only and does not replace a manager-retained portable recovery
+passphrase. If that automatic native snapshot is needed for same-installation recovery,
+stop the service and use:
+
+```text
+dosehearth-server restore BACKUP.dhbackup --use-native-pre-upgrade-key --confirm-replace RESTORE
+```
+
+The flag derives the key from the retained host `master.key` without printing or storing the
+derived secret and is intentionally not valid for portable backups created with a manager-owned
 passphrase.
 
 Automatic rollback after a failed migration and a qualified live-PostgreSQL replacement restore

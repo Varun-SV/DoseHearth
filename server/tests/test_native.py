@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+import dosehearth.native as native
 from dosehearth.native import doctor, parse_args, serve
 from dosehearth.network import NetworkConfig, save_network_config
 
@@ -84,3 +85,52 @@ def test_serve_points_the_database_at_the_installed_data_directory(
 
     assert recorded["app"] == "dosehearth.api:app"
     assert os.environ["DOSEHEARTH_STATE_DIR"] == str(tmp_path)
+
+
+def test_native_restore_can_use_local_pre_upgrade_recovery_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    backup_file = tmp_path / "backups" / "pre-upgrade" / "before-upgrade.dhbackup"
+    args = parse_args(
+        [
+            "restore",
+            str(backup_file),
+            "--data-dir",
+            str(tmp_path),
+            "--use-native-pre-upgrade-key",
+            "--confirm-replace",
+            "RESTORE",
+        ]
+    )
+    captured: dict[str, object] = {}
+    derived = "dh-native-upgrade-v1-test-recovery-material"
+
+    def fake_restore(
+        source: Path,
+        passphrase: str,
+        *,
+        target_database: Path,
+        target_documents: Path,
+        target_master_key: Path,
+    ) -> Path:
+        captured.update(
+            source=source,
+            passphrase=passphrase,
+            target_database=target_database,
+            target_documents=target_documents,
+            target_master_key=target_master_key,
+        )
+        return tmp_path / "dosehearth.pre-restore.sqlite3"
+
+    monkeypatch.setattr(native, "native_pre_upgrade_passphrase", lambda: derived)
+    monkeypatch.setattr("dosehearth.backup.restore_sqlite_backup", fake_restore)
+
+    result = native._restore(args)
+
+    assert captured["source"] == backup_file
+    assert captured["passphrase"] == derived
+    assert captured["target_database"] == tmp_path / "dosehearth.sqlite3"
+    assert captured["target_documents"] == tmp_path / "documents"
+    assert captured["target_master_key"] == tmp_path / "master.key"
+    assert result["status"] == "restored"
+

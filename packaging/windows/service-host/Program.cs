@@ -70,9 +70,28 @@ internal sealed class DoseHearthService : ServiceBase
             _server.BeginOutputReadLine();
             _server.BeginErrorReadLine();
         }
-        catch
+        catch (Exception error)
         {
-            DisposeLog();
+            WriteLog($"DoseHearth server child failed to start: {error}");
+            _stopping = true;
+            try
+            {
+                if (_server is not null && !_server.HasExited)
+                {
+                    _server.Kill(entireProcessTree: true);
+                    _server.WaitForExit(15_000);
+                }
+            }
+            catch (Exception cleanupError)
+            {
+                WriteLog($"Could not clean up server child after startup failure: {cleanupError}");
+            }
+            finally
+            {
+                _server?.Dispose();
+                _server = null;
+                DisposeLog();
+            }
             throw;
         }
     }

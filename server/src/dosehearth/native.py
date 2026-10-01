@@ -25,7 +25,7 @@ from dosehearth.network import (
     runtime_browser_url,
     save_network_config,
 )
-from dosehearth.secrets import ensure_master_key_file
+from dosehearth.secrets import ensure_master_key_file, native_pre_upgrade_passphrase
 
 
 def default_data_dir() -> Path:
@@ -323,9 +323,14 @@ def _restore(args: argparse.Namespace) -> dict[str, object]:
     _prepare_data_environment(args.data_dir)
     from dosehearth.backup import restore_sqlite_backup
 
+    passphrase = (
+        native_pre_upgrade_passphrase()
+        if args.use_native_pre_upgrade_key
+        else _backup_passphrase(args.passphrase_file)
+    )
     recovery = restore_sqlite_backup(
         args.backup_file,
-        _backup_passphrase(args.passphrase_file),
+        passphrase,
         target_database=args.data_dir / "dosehearth.sqlite3",
         target_documents=args.data_dir / "documents",
         target_master_key=args.data_dir / "master.key",
@@ -511,7 +516,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     restore_parser.add_argument("backup_file", type=Path)
     restore_parser.add_argument("--data-dir", type=Path, default=default_data_dir())
-    restore_parser.add_argument("--passphrase-file", type=Path)
+    restore_recovery = restore_parser.add_mutually_exclusive_group()
+    restore_recovery.add_argument("--passphrase-file", type=Path)
+    restore_recovery.add_argument(
+        "--use-native-pre-upgrade-key",
+        action="store_true",
+        help=(
+            "derive the same local-only key used by automatic native pre-upgrade snapshots; "
+            "valid only on the installation that created the snapshot"
+        ),
+    )
     restore_parser.add_argument("--confirm-replace", required=True)
 
     tenant_parser = subparsers.add_parser(

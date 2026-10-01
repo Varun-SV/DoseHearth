@@ -12,7 +12,8 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 - Supersedes 0.1.7 for native Windows installs: an existing single-household database can create the
   required verified encrypted pre-upgrade snapshot before Backup & recovery has ever been configured,
-  using a domain-separated key derived from the retained host master key.
+  using a domain-separated key derived from the retained host master key; the native restore CLI can
+  explicitly reuse that same local key for same-installation rollback without exposing the secret.
 - The Windows service now persists server stdout/stderr under the retained logs directory and stops
   its SCM-visible service when the real server child exits unexpectedly, so startup failures are
   diagnosable instead of leaving a misleading Running service with an unreachable web API.
