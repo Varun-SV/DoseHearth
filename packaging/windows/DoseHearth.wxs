@@ -80,9 +80,15 @@
     </Feature>
 
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
-    <WixVariable Id="WixUIBannerBmp" Value="branding\windows-banner.bmp" />
+    <!-- Keep WiX's stock banner so its built-in page title/subtitle have
+         the reserved text area they expect. The previous branded banner
+         painted DoseHearth text into that same region, causing maintenance
+         pages such as Change/Repair/Remove to visibly overlap. -->
     <WixVariable Id="WixUIDialogBmp" Value="branding\windows-dialog.bmp" />
     <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />
+    <Property
+      Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+      Value="DoseHearth Server runs as a local Windows service. Open it from the Start menu or the DoseHearth tray controller." />
   </Package>
 
   <Fragment>

@@ -64,10 +64,22 @@ the capability endpoint. Never copy a running PostgreSQL volume as a backup.
 
 The source-evaluation `update` command rebuilds and restarts containers; native packages are
 upgraded through their operating-system package lifecycle. On server startup, a schema change first
-creates and verifies an encrypted pre-upgrade backup. Startup refuses the migration if no recovery
-passphrase is available. Compose supplies `DOSEHEARTH_BACKUP_PASSPHRASE`; a single-household native
-service can reuse the manager-configured, master-key-encrypted backup passphrase. Very old databases
-that predate backup settings require the environment variable for their first upgrade.
+creates and verifies an encrypted pre-upgrade backup. Compose/operator deployments still require an
+explicit `DOSEHEARTH_BACKUP_PASSPHRASE`. A single-household native service first reuses the
+manager-configured, master-key-encrypted backup passphrase; if the installation predates backup
+settings, it derives a domain-separated local rollback key from the retained host `master.key` so
+the first MSI/PKG/native-package upgrade can still create and verify its snapshot. That local key is
+for same-installation rollback only and does not replace a manager-retained portable recovery
+passphrase. If that automatic native snapshot is needed for same-installation recovery,
+stop the service and use:
+
+```text
+dosehearth-server restore BACKUP.dhbackup --use-native-pre-upgrade-key --confirm-replace RESTORE
+```
+
+The flag derives the key from the retained host `master.key` without printing or storing the
+derived secret and is intentionally not valid for portable backups created with a manager-owned
+passphrase.
 
 Automatic rollback after a failed migration and a qualified live-PostgreSQL replacement restore
 are still open. Do not use these pre-alpha paths on irreplaceable data.
