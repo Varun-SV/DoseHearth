@@ -8,6 +8,7 @@ internal sealed class DoseHearthService : ServiceBase
     private Process? _server;
     private StreamWriter? _logWriter;
     private readonly object _logLock = new();
+    private bool _stopping;
 
     public DoseHearthService()
     {
@@ -19,6 +20,7 @@ internal sealed class DoseHearthService : ServiceBase
 
     protected override void OnStart(string[] args)
     {
+        _stopping = false;
         string installDirectory = AppContext.BaseDirectory;
         string executable = Path.Combine(installDirectory, "dosehearth-server.exe");
         string dataDirectory = Path.Combine(
@@ -60,8 +62,7 @@ internal sealed class DoseHearthService : ServiceBase
                 WriteLog(eventArgs.Data, "stdout");
             _server.ErrorDataReceived += (_, eventArgs) =>
                 WriteLog(eventArgs.Data, "stderr");
-            _server.Exited += (_, _) =>
-                WriteLog($"DoseHearth server child exited with code {_server?.ExitCode}.");
+            _server.Exited += (_, _) => HandleUnexpectedServerExit();
             if (!_server.Start())
             {
                 throw new InvalidOperationException("DoseHearth server process did not start.");
@@ -86,6 +87,7 @@ internal sealed class DoseHearthService : ServiceBase
 
     private void StopServer()
     {
+        _stopping = true;
         try
         {
             if (_server is not null && !_server.HasExited)
@@ -99,6 +101,41 @@ internal sealed class DoseHearthService : ServiceBase
         finally
         {
             DisposeLog();
+        }
+    }
+
+    private void HandleUnexpectedServerExit()
+    {
+        int childExitCode = 1;
+        try
+        {
+            if (_server is not null)
+            {
+                childExitCode = _server.ExitCode;
+            }
+        }
+        catch
+        {
+            childExitCode = 1;
+        }
+
+        WriteLog($"DoseHearth server child exited with code {childExitCode}.");
+        if (_stopping)
+        {
+            return;
+        }
+
+        // The SCM-visible service must not remain "Running" after the actual
+        // HTTP server has died. Preserve a non-zero failure code and stop the
+        // wrapper so the tray controller and operators see the real state.
+        ExitCode = childExitCode == 0 ? 1 : childExitCode;
+        try
+        {
+            Stop();
+        }
+        catch (Exception error)
+        {
+            WriteLog($"Could not stop service after child exit: {error.Message}");
         }
     }
 
