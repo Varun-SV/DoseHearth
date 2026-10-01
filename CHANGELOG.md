@@ -16,6 +16,8 @@ The format follows the principles of Keep a Changelog, and release versions use 
 - The Windows service now persists server stdout/stderr under the retained logs directory and stops
   its SCM-visible service when the real server child exits unexpectedly, so startup failures are
   diagnosable instead of leaving a misleading Running service with an unreachable web API.
+- The Windows MSI maintenance UI no longer overlays DoseHearth banner text with WiX's built-in
+  Change/Repair/Remove heading and subtitle.
 
 
 ## 0.1.7 - 2026-10-01
