@@ -405,6 +405,44 @@ def test_native_pre_upgrade_backup_uses_host_key_before_backup_settings_exist(
     assert Path(captured["target"]).parent == tmp_path / "state/backups/pre-upgrade"
 
 
+def test_native_upgrade_from_pre_backup_schema_creates_verified_snapshot_and_migrates(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "native-upgrade.sqlite3"
+    url = f"sqlite+pysqlite:///{database}"
+    # b93d4e5f6a70 is the migration that introduced backup_settings. A native
+    # installation at its direct predecessor reproduces the 0.1.7 first-
+    # upgrade boundary where no manager-configured recovery secret can exist.
+    command.upgrade(migrate_module.alembic_config(url), "a82f51c7d300")
+    engine = create_engine(url, future=True)
+    state = tmp_path / "state"
+
+    monkeypatch.delenv("DOSEHEARTH_BACKUP_PASSPHRASE", raising=False)
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household")
+    monkeypatch.setenv("DOSEHEARTH_NATIVE_RUNTIME", "true")
+    monkeypatch.setenv("DOSEHEARTH_STATE_DIR", str(state))
+    monkeypatch.setenv(
+        "DOSEHEARTH_MASTER_KEY",
+        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    )
+    monkeypatch.setattr(api, "get_migration_engine", lambda: engine)
+    monkeypatch.setattr(api, "get_engine", lambda: engine)
+    monkeypatch.setattr(api, "native_pre_upgrade_passphrase", lambda: PASSPHRASE)
+
+    api._verified_pre_upgrade_backup()
+
+    snapshots = list((state / "backups" / "pre-upgrade").glob("*.dhbackup"))
+    assert len(snapshots) == 1
+    verified = verify_backup(snapshots[0], PASSPHRASE)
+    assert verified.restore_verified_at is not None
+    assert verified.schema_revision == "a82f51c7d300"
+
+    migrate_module.ensure_current(engine)
+    assert migrate_module.current_revision(engine) == migrate_module.head_revision()
+    engine.dispose()
+
+
 def test_non_native_upgrade_still_requires_an_explicit_recovery_passphrase(
     monkeypatch,
     tmp_path: Path,
