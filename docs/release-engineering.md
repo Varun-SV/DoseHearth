@@ -10,7 +10,7 @@
 | Developer Docker setup bundles | Build short-lived source archives | No automatic run | Never |
 | Coordinated product release | No build | Runs only when `VERSION` changes on `main`, or on a manual rebuild | Draft first; published only after every required job succeeds |
 
-The tracked version is read from `VERSION` (currently `0.1.7`). A prerelease identifier containing
+The tracked version is read from `VERSION` (currently `0.1.8`). A prerelease identifier containing
 `dev`, `development`, or `snapshot` disables every release job. Other versions create a private
 draft first and publish only after the exact required asset set succeeds.
 
