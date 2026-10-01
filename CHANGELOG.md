@@ -18,6 +18,9 @@ The format follows the principles of Keep a Changelog, and release versions use 
   diagnosable instead of leaving a misleading Running service with an unreachable web API.
 - The Windows MSI maintenance UI no longer overlays DoseHearth banner text with WiX's built-in
   Change/Repair/Remove heading and subtitle.
+- The Windows MSI now uses DoseHearth-specific setup copy across welcome, license, install
+  location, progress, completion, and maintenance screens, with clearer guidance about the local
+  service and retained household data.
 
 
 ## 0.1.7 - 2026-10-01
