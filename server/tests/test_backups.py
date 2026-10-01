@@ -359,6 +359,74 @@ def test_pre_upgrade_backup_reuses_the_encrypted_configured_passphrase(
     assert Path(captured["target"]).parent == tmp_path / "state/backups/pre-upgrade"
 
 
+def test_native_pre_upgrade_backup_uses_host_key_before_backup_settings_exist(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    migration_engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path / 'pre-backup-settings.sqlite3'}",
+        future=True,
+    )
+    with migration_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE existing_household_data (value TEXT)"))
+        connection.execute(
+            text("INSERT INTO existing_household_data VALUES ('keep me')")
+        )
+
+    captured: dict[str, object] = {}
+
+    def create_backup(engine, target: Path, passphrase: str) -> BackupArtifact:
+        captured.update(engine=engine, target=target, passphrase=passphrase)
+        return BackupArtifact(
+            path=target,
+            sha256="1" * 64,
+            size_bytes=1,
+            schema_revision="old-revision",
+            restore_verified_at=datetime.now(UTC),
+        )
+
+    runtime_engine = object()
+    derived = "dh-native-upgrade-v1-test-recovery-material"
+    monkeypatch.delenv("DOSEHEARTH_BACKUP_PASSPHRASE", raising=False)
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household")
+    monkeypatch.setenv("DOSEHEARTH_NATIVE_RUNTIME", "true")
+    monkeypatch.setenv("DOSEHEARTH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(api, "get_migration_engine", lambda: migration_engine)
+    monkeypatch.setattr(api, "get_engine", lambda: runtime_engine)
+    monkeypatch.setattr(api, "current_revision", lambda _engine: "old-revision")
+    monkeypatch.setattr(api, "head_revision", lambda: "new-revision")
+    monkeypatch.setattr(api, "native_pre_upgrade_passphrase", lambda: derived)
+    monkeypatch.setattr(api, "create_verified_backup", create_backup)
+
+    api._verified_pre_upgrade_backup()
+
+    assert captured["engine"] is runtime_engine
+    assert captured["passphrase"] == derived
+    assert Path(captured["target"]).parent == tmp_path / "state/backups/pre-upgrade"
+
+
+def test_non_native_upgrade_still_requires_an_explicit_recovery_passphrase(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    migration_engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path / 'operator.sqlite3'}",
+        future=True,
+    )
+    with migration_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE existing_household_data (value TEXT)"))
+
+    monkeypatch.delenv("DOSEHEARTH_BACKUP_PASSPHRASE", raising=False)
+    monkeypatch.delenv("DOSEHEARTH_NATIVE_RUNTIME", raising=False)
+    monkeypatch.setenv("DOSEHEARTH_DEPLOYMENT_MODE", "single_household")
+    monkeypatch.setattr(api, "get_migration_engine", lambda: migration_engine)
+    monkeypatch.setattr(api, "current_revision", lambda _engine: "old-revision")
+    monkeypatch.setattr(api, "head_revision", lambda: "new-revision")
+
+    with pytest.raises(RuntimeError, match="DOSEHEARTH_BACKUP_PASSPHRASE"):
+        api._verified_pre_upgrade_backup()
+
+
 def test_pre_upgrade_backup_is_not_skipped_for_a_populated_unversioned_database(
     monkeypatch,
     tmp_path: Path,
