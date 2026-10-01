@@ -64,6 +64,8 @@
           Value="Choose what you would like to do with the existing installation." />
   <String Id="MaintenanceTypeDlgChangeText"
           Value="DoseHearth Server has no optional installer features in this release." />
+  <String Id="MaintenanceTypeDlgChangeDisabledText"
+          Value="DoseHearth Server is installed as one complete local service, so there are no optional features to change." />
   <String Id="MaintenanceTypeDlgRepairText"
           Value="Repair missing or damaged application files, shortcuts, and service registration." />
   <String Id="MaintenanceTypeDlgRemoveText"
