@@ -86,6 +86,9 @@
          pages such as Change/Repair/Remove to visibly overlap. -->
     <WixVariable Id="WixUIDialogBmp" Value="branding\windows-dialog.bmp" />
     <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />
+    <Property
+      Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+      Value="DoseHearth Server runs as a local Windows service. Open it from the Start menu or the DoseHearth tray controller." />
   </Package>
 
   <Fragment>
