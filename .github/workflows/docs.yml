@@ -2,6 +2,7 @@ name: Documentation
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - ".github/workflows/docs.yml"
       - "docs/**"
@@ -32,8 +33,9 @@ jobs:
   build:
     # A failed release publishes nothing, so there is no new page to build.
     if: >-
-      github.event_name != 'workflow_run'
-      || github.event.workflow_run.conclusion == 'success'
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && (github.event_name != 'workflow_run'
+      || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
