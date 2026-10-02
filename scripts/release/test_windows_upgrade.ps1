@@ -70,12 +70,22 @@ if (-not $Status.configured) { throw 'Upgrade lost the configured household' }
 $Login = Invoke-RestMethod http://127.0.0.1:8765/api/v1/auth/login -Method Post `
   -ContentType 'application/json' -Body '{"login_name":"upgrade-probe","password":"disposable-upgrade-probe-password"}'
 $Auth = @{ Authorization = "Bearer $($Login.access_token)" }
-$Profiles = @(Invoke-RestMethod http://127.0.0.1:8765/api/v1/profiles -Headers $Auth)
+# Invoke-RestMethod emits a JSON array as one pipeline object. Wrapping the
+# command in @() nests that array and makes its Count incorrectly equal one.
+$Profiles = Invoke-RestMethod http://127.0.0.1:8765/api/v1/profiles -Headers $Auth
 if ($Profiles.Count -ne 1 -or $Profiles[0].display_name -ne 'Retained profile') {
   throw 'Upgrade lost the retained profile'
 }
-$Schedule = @(Invoke-RestMethod http://127.0.0.1:8765/api/v1/schedule/today -Headers $Auth)
-if ($Schedule.Count -ne 2 -or $Schedule[0].timezone -ne 'Asia/Kolkata') {
+# Today intentionally includes a rolling 36-hour window. Use the fixture's
+# fixed historical day to verify exact dose times and the retained outcome.
+$Schedule = Invoke-RestMethod `
+  'http://127.0.0.1:8765/api/v1/schedule?window_start=2026-08-02T00:00:00Z&window_end=2026-08-03T00:00:00Z' `
+  -Headers $Auth
+if ($Schedule.Count -ne 2 -or $Schedule[0].timezone -ne 'Asia/Kolkata' `
+    -or [DateTimeOffset]$Schedule[0].scheduled_at -ne [DateTimeOffset]'2026-08-02T02:30:00Z' `
+    -or [DateTimeOffset]$Schedule[1].scheduled_at -ne [DateTimeOffset]'2026-08-02T14:30:00Z' `
+    -or $Schedule[0].recorded_action -ne 'skipped') {
+  Write-Host ($Schedule | ConvertTo-Json -Depth 5)
   throw 'Upgrade did not retain the non-UTC schedule'
 }
 $Backups = @(Get-ChildItem (Join-Path $Data 'backups/pre-upgrade/*.dhbackup'))
