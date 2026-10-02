@@ -93,3 +93,40 @@ are still open. Do not use these pre-alpha paths on irreplaceable data.
 5. Confirm the selected database profile is healthy before debugging the API.
 
 When reporting a problem, remove tokens, passwords, hostnames, prescription text, personal details, and document images from logs.
+
+## Windows upgrade recovery
+
+Version 0.2.0 repairs the upgrade path from 0.1.5. It preserves the Windows
+service's state in `%ProgramData%\DoseHearth`, bundles the timezone database,
+and keeps the tray controller registered for sign-in. The interactive installer's
+Finish page offers to start the tray immediately; silent installs start the
+service, and the tray starts from the Start menu or at the next sign-in.
+
+If an earlier upgrade already made profiles or schedules disappear, installing
+new code cannot recreate deleted records. Keep the existing state and backups.
+The native server detects a household whose tenant directory was lost and logs
+an explicit recovery error rather than opening the fresh-setup wizard. Read
+`%ProgramData%\DoseHearth\logs\server.log` for the startup error. Closing the
+tray controller does not stop the Windows service.
+
+Restore the verified snapshot from before the failed upgrade on the same PC,
+using an elevated PowerShell window. Replace the backup filename with the one
+in `%ProgramData%\DoseHearth\backups\pre-upgrade`. Do not delete `master.key`:
+the automatically created snapshot uses that installation's protected key.
+
+```powershell
+Stop-Service DoseHearth
+& "$env:ProgramFiles\DoseHearth Server\dosehearth-server.exe" restore `
+  "$env:ProgramData\DoseHearth\backups\pre-upgrade\YOUR-BACKUP.dhbackup" `
+  --data-dir "$env:ProgramData\DoseHearth" `
+  --use-native-pre-upgrade-key --confirm-replace RESTORE
+# Continue only if restore reports success.
+if ($LASTEXITCODE -ne 0) { throw 'Restore failed; keep the service stopped.' }
+Start-Service DoseHearth
+```
+
+A manager-configured portable snapshot instead requires its original passphrase
+through `--passphrase-file`. Restore keeps a recovery copy of the replaced
+SQLite database. Version 0.2.0 then migrates the restored state through the fixed
+upgrade path. If both the original state and its backups/master key were deleted,
+those records cannot be recovered by an application update.

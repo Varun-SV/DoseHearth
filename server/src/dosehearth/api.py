@@ -33,7 +33,7 @@ from dosehearth.migrate import (
     legacy_baseline_state,
     verify_current,
 )
-from dosehearth.models import TenantDirectory
+from dosehearth.models import Household, TenantDirectory
 from dosehearth.notification_delivery import process_notification_deliveries
 from dosehearth.routers import (
     ai_settings,
@@ -224,6 +224,20 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     else:
         verify_current()
     verify_runtime_tenant_isolation(get_engine(), get_migration_engine())
+    if os.getenv("DOSEHEARTH_NATIVE_RUNTIME", "").lower() == "true":
+        with get_engine().connect() as connection:
+            missing = connection.execute(
+                select(Household.id).outerjoin(
+                    TenantDirectory, Household.id == TenantDirectory.household_id
+                ).where(TenantDirectory.household_id.is_(None)).limit(1)
+            ).first()
+        if missing:
+            raise RuntimeError(
+                "existing household data is missing its tenant directory; an earlier "
+                "upgrade may have removed dependent records. Stop the service and "
+                "restore a verified pre-upgrade backup before restarting. See "
+                "docs/operations.md, Windows upgrade recovery."
+            )
     worker: asyncio.Task[None] | None = None
     if os.getenv("DOSEHEARTH_REMINDER_WORKER", "true").lower() != "false":
         worker = asyncio.create_task(
@@ -286,6 +300,10 @@ async def security_headers(request: FastAPIRequest, call_next):
     )
     if request.url.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
+    elif response.headers.get("content-type", "").startswith("text/html"):
+        # Revalidate the shell on every visit after an in-place upgrade. An
+        # old shell may reference hashed assets absent from the new bundle.
+        response.headers["Cache-Control"] = "no-cache"
     forwarded = request.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip()
     if request.url.scheme == "https" or forwarded.lower() == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")

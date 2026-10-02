@@ -51,6 +51,10 @@ def pyinstaller_command(
             [
                 "--collect-all",
                 "uvicorn",
+                # Windows has no system IANA database. ZoneInfo loads these
+                # files dynamically, including during legacy schedule migration.
+                "--collect-all",
+                "tzdata",
                 "--hidden-import",
                 "dosehearth.api",
                 "--add-data",

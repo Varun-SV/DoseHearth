@@ -41,6 +41,7 @@ import { Records } from "./Records";
 import { Settings } from "./Settings";
 import { Welcome } from "./Welcome";
 import { DoseActions } from "./DoseActions";
+import { connectToServer } from "./startup";
 
 type Boot =
   | "checking"
@@ -172,6 +173,7 @@ export function App() {
         caregiverAlerts,
       });
       setLoadError(null);
+      return true;
     } catch (caught) {
       // 401: the token itself is invalid. 403 here specifically means the
       // household membership backing it lapsed mid-session (get_principal's
@@ -181,17 +183,19 @@ export function App() {
         clearToken();
         setSession(null);
         setBoot("signed-out");
-        return;
+        return false;
       }
       setLoadError(caught instanceof ApiError ? caught.message : "Could not reach the server.");
+      return true;
     }
   }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     void (async () => {
       try {
-        const status = await api.setupStatus();
+        const status = await connectToServer(api.setupStatus, controller.signal);
         if (cancelled) return;
         setDeploymentMode(status.deployment_mode);
         if (!status.configured) {
@@ -211,8 +215,8 @@ export function App() {
           setBoot("must-change-password");
           return;
         }
-        await load(me.role);
-        if (!cancelled) setBoot("ready");
+        const loaded = await load(me.role);
+        if (!cancelled && loaded) setBoot("ready");
       } catch (caught) {
         if (cancelled) return;
         // See load()'s catch: a 403 from /auth/me here means the membership
@@ -228,6 +232,7 @@ export function App() {
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [load]);
 
@@ -247,8 +252,7 @@ export function App() {
       setBoot("must-change-password");
       return;
     }
-    await load(next.role);
-    setBoot("ready");
+    if (await load(next.role)) setBoot("ready");
   }
 
   async function afterPasswordChange() {
@@ -257,8 +261,7 @@ export function App() {
     setAccountId(me.account_id);
     setProfileScope(me.profile_scope);
     setView("overview");
-    await load(me.role);
-    setBoot("ready");
+    if (await load(me.role)) setBoot("ready");
   }
 
   async function signOut() {
@@ -577,7 +580,7 @@ export function App() {
               role === "member" ||
               hasGrantedAction(profileScope, "manage_inventory")
             }
-            onChanged={() => load(role)}
+            onChanged={async () => { await load(role); }}
           />
         ) : view === "records" && canAccessRecords ? (
           <Records
@@ -588,7 +591,7 @@ export function App() {
             canViewDocuments={canViewDocuments}
             documentUploadProfileIds={documentUploadProfileIds}
             canViewRecordExports={canViewRecordExports}
-            onChanged={() => load(role)}
+            onChanged={async () => { await load(role); }}
           />
         ) : view === "settings" && canManage ? (
           <Settings onOpenPeople={() => setView("household")} />

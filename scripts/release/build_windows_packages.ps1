@@ -23,6 +23,7 @@ $Rid = "win-$Architecture"
 dotnet publish (Join-Path $RepoRoot 'packaging/windows/service-host/DoseHearth.Service.csproj') `
   --configuration Release --runtime $Rid `
   --output (Join-Path $Stage 'service-host')
+if ($LASTEXITCODE -ne 0) { throw 'Publishing the Windows service host failed.' }
 Copy-Item (Join-Path $Stage 'service-host/DoseHearth.Service.exe') (Join-Path $Stage 'runtime')
 Remove-Item (Join-Path $Stage 'service-host') -Recurse -Force
 
@@ -31,6 +32,7 @@ Remove-Item (Join-Path $Stage 'service-host') -Recurse -Force
 dotnet publish (Join-Path $RepoRoot 'packaging/windows/controller/DoseHearth.Controller.csproj') `
   --configuration Release --runtime $Rid `
   --output (Join-Path $Stage 'controller')
+if ($LASTEXITCODE -ne 0) { throw 'Publishing the Windows tray controller failed.' }
 Copy-Item (Join-Path $Stage 'controller/DoseHearth.Controller.exe') (Join-Path $Stage 'runtime')
 Remove-Item (Join-Path $Stage 'controller') -Recurse -Force
 
@@ -93,6 +95,7 @@ $Wxs = (Get-Content $WxsPath -Raw).Replace('@@VERSION@@', $MsiVersion)
 # the latest pre-OSMF major that supports this v4 authoring model.
 $WixVersion = '5.0.2'
 dotnet tool install --tool-path (Join-Path $Stage '.wix') wix --version $WixVersion
+if ($LASTEXITCODE -ne 0) { throw 'Installing the WiX build tool failed.' }
 $Wix = Join-Path $Stage '.wix/wix.exe'
 $Msi = Join-Path $OutputDirectory "DoseHearth-Server-$Version-windows-$Architecture$Label.msi"
 Push-Location $Stage
@@ -100,8 +103,10 @@ try {
   # Keep the extension cache local to this staging directory so repeated CI
   # builds do not depend on or mutate per-runner global state.
   & $Wix extension add "WixToolset.UI.wixext/$WixVersion"
+  if ($LASTEXITCODE -ne 0) { throw 'Installing the WiX UI extension failed.' }
   & $Wix build -arch $Architecture -ext WixToolset.UI.wixext `
     -loc DoseHearth.en-us.wxl -out $Msi DoseHearth.wxs
+  if ($LASTEXITCODE -ne 0) { throw 'Building the Windows MSI failed.' }
 } finally {
   Pop-Location
 }

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from alembic import command
@@ -24,6 +25,37 @@ from sqlalchemy import Connection, Engine, inspect
 from dosehearth.db import database_url, get_engine
 
 LOGGER = logging.getLogger("dosehearth.migrate")
+
+
+@contextmanager
+def _native_migration_boundary(connection: Connection):
+    """Allow SQLite table rebuilds without firing parent-delete cascades."""
+    if connection.dialect.name != "sqlite":
+        yield
+        return
+    # This connection is owned by ensure_current, before any migration work.
+    # SQLite ignores foreign_keys changes inside a transaction.
+    enabled = bool(connection.exec_driver_sql("PRAGMA foreign_keys").scalar())
+    connection.commit()
+    connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+    connection.commit()
+    try:
+        if connection.exec_driver_sql("PRAGMA foreign_keys").scalar() != 0:
+            raise RuntimeError("cannot safely disable SQLite foreign keys for schema migration")
+        connection.commit()
+        yield
+        violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchmany(1)
+        if violations:
+            raise RuntimeError("schema migration left invalid SQLite foreign key references")
+        connection.commit()
+    finally:
+        # Roll back failed work before restoring enforcement on this pooled
+        # connection. Revisions with explicit commit boundaries still have
+        # the verified pre-upgrade snapshot for recovery.
+        connection.rollback()
+        connection.exec_driver_sql(f"PRAGMA foreign_keys={int(enabled)}")
+        connection.commit()
+
 
 # The revision matching the schema every pre-Alembic install already has,
 # built by Base.metadata.create_all() before this migration history existed.
@@ -162,7 +194,7 @@ def ensure_current(engine: Engine | None = None) -> str | None:
     # A shared connection, not a URL, is what makes this migrate the engine
     # it was actually given rather than whatever DOSEHEARTH_DATABASE_URL
     # resolves to — see alembic_config()'s connection parameter.
-    with target.connect() as connection:
+    with target.connect() as connection, _native_migration_boundary(connection):
         if before is None:
             state = legacy_baseline_state(target)
             if state == "partial":

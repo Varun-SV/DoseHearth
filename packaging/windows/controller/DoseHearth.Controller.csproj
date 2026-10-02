@@ -8,6 +8,7 @@
     <AssemblyName>DoseHearth.Controller</AssemblyName>
     <RootNamespace>DoseHearth.Controller</RootNamespace>
     <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <SelfContained>true</SelfContained>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
