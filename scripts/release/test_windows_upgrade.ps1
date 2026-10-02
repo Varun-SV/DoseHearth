@@ -4,12 +4,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $Data = Join-Path $env:ProgramData 'DoseHearth'
 
 function Invoke-Msi([string]$Action, [string]$Path, [string]$Log) {
-  $Process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+  Write-Host "MSI $Action $Path"
+  $Process = Start-Process msiexec.exe -PassThru -ArgumentList @(
     $Action, "`"$Path`"", '/qn', '/norestart', '/l*v', "`"$Log`""
   )
+  if (-not $Process.WaitForExit(180000)) {
+    Get-Content $Log -Tail 80 -ErrorAction SilentlyContinue
+    Stop-Process -Id $Process.Id -Force
+    throw "MSI $Action did not finish within three minutes"
+  }
   if ($Process.ExitCode -notin @(0, 3010)) {
     Get-Content $Log -Tail 80
     throw "MSI $Action failed with $($Process.ExitCode)"
@@ -39,13 +46,18 @@ $Assets = @($Release.assets | Where-Object { $_.name -match "windows-$Architectu
 if ($Assets.Count -ne 1) { throw 'Expected one published 0.1.5 MSI for this architecture' }
 $OldMsi = Join-Path $env:RUNNER_TEMP 'dosehearth-0.1.5.msi'
 $Headers.Accept = 'application/octet-stream'
-Invoke-WebRequest $Assets[0].url -Headers $Headers -OutFile $OldMsi -TimeoutSec 120
+Write-Host "Downloading published 0.1.5 $Architecture installer"
+& curl.exe --fail --location --max-time 120 --silent --show-error `
+  -H "Authorization: Bearer $env:GITHUB_TOKEN" -H 'Accept: application/octet-stream' `
+  --output $OldMsi $Assets[0].url
+if ($LASTEXITCODE -ne 0) { throw 'Could not download the published 0.1.5 MSI' }
 Invoke-Msi '/i' $OldMsi (Join-Path $env:RUNNER_TEMP 'dosehearth-old-install.log')
 # An older package may itself have broken runtime dependencies; its successful
 # installation still exercises the actual MSI upgrade registration. Seed its
 # historical database with the source fixture after stopping any running child.
 if ((Get-Service DoseHearth).Status -eq 'Running') { Stop-Service DoseHearth }
 $env:PYTHONPATH = Join-Path (Get-Location) 'server/src'
+Write-Host 'Seeding the populated 0.1.5 household'
 python server/tests/test_native_upgrade.py $Data
 if ($LASTEXITCODE -ne 0) { throw 'Could not seed populated 0.1.5 state' }
 New-Item -ItemType File (Join-Path $Data 'upgrade-retention-probe') | Out-Null

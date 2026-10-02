@@ -8,7 +8,6 @@ from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 from zoneinfo import TZPATH, ZoneInfo, reset_tzpath
 
-import pytest
 from alembic import command
 from fastapi.testclient import TestClient
 from sqlalchemy import MetaData, create_engine, text
@@ -210,6 +209,8 @@ def test_populated_015_native_upgrade_preserves_household_and_schedule(tmp_path,
 
 
 def test_native_migration_failure_restores_foreign_key_enforcement(tmp_path, monkeypatch):
+    import pytest
+
     seed_015(tmp_path)
     engine = db.create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'dosehearth.sqlite3'}")
 
@@ -228,6 +229,8 @@ def test_native_migration_failure_restores_foreign_key_enforcement(tmp_path, mon
 
 
 def test_native_damaged_upgrade_refuses_to_offer_a_second_household(tmp_path, monkeypatch):
+    import pytest
+
     seed_015(tmp_path)
     engine = db.create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'dosehearth.sqlite3'}")
     migrate.ensure_current(engine)
