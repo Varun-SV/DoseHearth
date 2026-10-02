@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
   workflow_dispatch:
@@ -15,6 +16,7 @@ permissions:
 
 jobs:
   server:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -36,6 +38,7 @@ jobs:
         working-directory: server
 
   relay:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -57,6 +60,7 @@ jobs:
       - name: Lint opaque relay
         run: ruff check src tests
   web:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -79,6 +83,7 @@ jobs:
         run: npm run build
 
   mobile:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -99,6 +104,7 @@ jobs:
         run: flutter test
 
   mobile-android:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: Android APK/AAB build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -146,6 +152,7 @@ jobs:
           retention-days: 14
 
   mobile-ios:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: iOS standard-notification build
     runs-on: macos-15
     timeout-minutes: 40
@@ -167,6 +174,7 @@ jobs:
         run: test -d build/ios/iphoneos/Runner.app
 
   containers:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -191,6 +199,7 @@ jobs:
         run: docker build -t dosehearth-relay:test relay
 
   release-engineering:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -219,6 +228,7 @@ jobs:
           python -m json.tool packaging/release/asset-policy.json >/dev/null
 
   linux-installer-packaging:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: Linux installer lifecycle (${{ matrix.architecture }})
     strategy:
       fail-fast: false
@@ -375,6 +385,7 @@ jobs:
           fi
 
   macos-installer-packaging:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: macOS installer lifecycle (${{ matrix.architecture }})
     strategy:
       fail-fast: false
@@ -472,6 +483,7 @@ jobs:
           test -f '/Library/Application Support/DoseHearth/data/ci-lifecycle-probe'
 
   windows-installer-packaging:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: Windows installer lifecycle (${{ matrix.architecture }})
     strategy:
       fail-fast: false
@@ -570,6 +582,7 @@ jobs:
           }
 
   postgres-tenant-isolation:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: PostgreSQL forced tenant isolation
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -630,7 +643,7 @@ jobs:
 
   required:
     name: CI required
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     needs:
       - server
       - relay
