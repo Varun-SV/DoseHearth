@@ -581,6 +581,14 @@ jobs:
             throw 'MSI uninstall removed household data.'
           }
 
+      - name: Upgrade the published 0.1.5 MSI with retained non-UTC household data
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $Msi = Get-ChildItem "dist/ci-windows-${{ matrix.architecture }}/*.msi" | Select-Object -First 1
+          ./scripts/release/test_windows_upgrade.ps1 -MsiPath $Msi.FullName -Architecture '${{ matrix.architecture }}'
+
   postgres-tenant-isolation:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: PostgreSQL forced tenant isolation

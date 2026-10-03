@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dosehearth-server"
-version = "0.1.8"
+version = "0.2.0"
 description = "Self-hosted DoseHearth API and deterministic medication domain engine"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
   "httpx==0.28.1",
   "pydantic==2.13.4",
   "sqlalchemy==2.0.44",
+  "tzdata==2026.4",
   "uvicorn[standard]==0.52.0",
 ]
 

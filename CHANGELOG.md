@@ -6,6 +6,27 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
+## 0.2.0 - Unreleased
+
+### Fixed
+- Native SQLite upgrades preserve dependent household records while rebuilding
+  parent tables, check foreign-key integrity, and restore enforcement on failure.
+- Windows and frozen native runtimes include IANA timezone data for fresh setup,
+  legacy schedule migration, India aliases, and daylight-saving schedules.
+- The Windows service and tray executables include their native .NET libraries;
+  installer completion offers to start the tray immediately.
+- The web administration shell revalidates after upgrades, initial connections
+  retry while the service starts, and expired sessions remain on the sign-in page.
+- Native startup refuses an already damaged household directory with explicit
+  pre-upgrade backup recovery guidance instead of offering a second setup.
+
+### Validation
+- Native smoke checks load the bundled JavaScript/CSS and perform non-UTC setup
+  with no system timezone database. Regression coverage upgrades a populated
+  0.1.5 schema and retains its profile, stock, schedules, and historical dose action.
+- Ready PR Windows CI additionally upgrades the published 0.1.5 MSI on x64 and
+  arm64 and checks service restart, retained data, tray startup, and uninstall.
+
 ## 0.1.8 - 2026-10-01
 
 ### Fixed

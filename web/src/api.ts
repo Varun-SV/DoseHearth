@@ -841,7 +841,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (response.status === 204) return undefined as T;
 
   const text = await response.text();
-  const body = text ? JSON.parse(text) : null;
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    throw new ApiError(response.ok ? 502 : response.status,
+      "The server returned an unexpected response. Try again after startup completes.");
+  }
 
   if (!response.ok) {
     if (response.status === 401) clearToken();
@@ -875,9 +881,10 @@ function detailOf(body: unknown): string | null {
 }
 
 export const api = {
-  setupStatus: () =>
+  setupStatus: (signal?: AbortSignal) =>
     request<{ configured: boolean; deployment_mode: "single_household" | "multi_household" }>(
       "/api/v1/setup/status",
+      { signal },
     ),
 
   runSetup: (payload: {
