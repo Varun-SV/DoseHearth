@@ -1,7 +1,23 @@
+---
+template: home.html
+---
+
 <div class="dh-home">
 
-<section class="dh-hero" aria-labelledby="dh-hero-title">
-  <div class="dh-hero__copy">
+<div class="dh-flow" id="dh-flow">
+
+<nav class="dh-flow-nav" aria-label="Story progress">
+  <ol>
+    <li><a href="#station-1" aria-label="Your household server"><span></span></a></li>
+    <li><a href="#station-2" aria-label="Phones get reminders, even offline"><span></span></a></li>
+    <li><a href="#station-3" aria-label="Reviewed prescriptions and inventory"><span></span></a></li>
+    <li><a href="#station-4" aria-label="Get started"><span></span></a></li>
+  </ol>
+</nav>
+
+<section class="dh-station" id="station-1" aria-labelledby="dh-hero-title">
+  <div class="dh-card dh-card--hero">
+    <span class="dh-step"><b>1</b> Your household server</span>
     <span class="dh-eyebrow">Private care coordination, kept close to home</span>
     <h1 id="dh-hero-title">Medication care for everyone <em>under your roof.</em></h1>
     <p class="dh-hero__lead">DoseHearth is being built as one calm, household-controlled place for prescriptions, reminders, medicine stock, records, and the people who help care happen.</p>
@@ -14,17 +30,55 @@
       <li>Offline-ready</li>
       <li>Local-only AI</li>
     </ul>
+    <span class="dh-pill">Pre-alpha &middot; not medical advice</span>
+    <p class="dh-scroll-cue" aria-hidden="true">Scroll to follow the flow &darr;</p>
   </div>
-  <div class="dh-hero__visual">
-    <div class="dh-hero__glow" aria-hidden="true"></div>
-    <img src="assets/images/household-care.svg" alt="A warm household connected to prescription review, reminders, and medicine stock" width="760" height="560">
+</section>
+
+<section class="dh-station dh-station--right" id="station-2" aria-labelledby="station-2-title">
+  <div class="dh-card">
+    <span class="dh-step"><b>2</b> Phones get reminders</span>
+    <h2 id="station-2-title">Reminders that work <em>even offline.</em></h2>
+    <p>Keep reminders and dose logging on the device, then synchronize safely when the household server becomes reachable again.</p>
+    <p>If a reminder goes unanswered, DoseHearth re-alerts the member, preserves permitted actions, and notifies an authorized manager after the configured grace period.</p>
+  </div>
+</section>
+
+<section class="dh-station" id="station-3" aria-labelledby="station-3-title">
+  <div class="dh-card">
+    <span class="dh-step"><b>3</b> Reviewed prescriptions &amp; inventory</span>
+    <h2 id="station-3-title">A human reviews every prescription.</h2>
+    <p>Scan a photo or PDF locally. DoseHearth keeps uncertain fields visible and creates a reviewable draft&mdash;never an automatic regimen.</p>
+    <p>Connect confirmed doses to flexible stock units so the household can see projected run-out and expiry before they become surprises.</p>
     <div class="dh-stock-note" aria-label="Example stock forecast">
       <span>Stock forecast</span>
       <strong>6 days remaining</strong>
-      <small>12 tablets · 2 per day</small>
+      <small>12 tablets &middot; 2 per day</small>
     </div>
   </div>
 </section>
+
+<section class="dh-station dh-station--right" id="station-4" aria-labelledby="station-4-title">
+  <div class="dh-card">
+    <span class="dh-step"><b>4</b> Get started</span>
+    <h2 id="station-4-title">Bring it home.</h2>
+    <p>The complete vision is documented, but many release gates remain. Download the latest pre-alpha build, or read how to set up your own household server.</p>
+    <div class="dh-hero__actions">
+      <a class="dh-button dh-button--primary" href="downloads/">Downloads</a>
+      <a class="dh-button dh-button--quiet" href="getting-started/">Getting started</a>
+      <a class="dh-button dh-button--quiet" href="installation/">Installation</a>
+    </div>
+    <ul class="dh-link-list" aria-label="More to read">
+      <li><a href="operations/">Operate your server <span aria-hidden="true">&rarr;</span></a></li>
+      <li><a href="architecture/">Explore the architecture <span aria-hidden="true">&rarr;</span></a></li>
+    </ul>
+    <p class="dh-notice"><strong>Pre-alpha software, not medical advice.</strong> DoseHearth is not ready for production health data or real medication decisions.</p>
+  </div>
+</section>
+
+</div>
+
+<div class="dh-home-rest">
 
 <aside class="dh-status-note" aria-label="Project status">
   <span class="dh-status-note__badge">Pre-alpha</span>
@@ -156,5 +210,7 @@
     <a class="dh-button dh-button--quiet" href="product-requirements/">Read the requirements</a>
   </div>
 </section>
+
+</div>
 
 </div>
