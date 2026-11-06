@@ -43,7 +43,7 @@ Every release includes an SPDX manifest and an in-toto/SLSA provenance statement
 
 Where an operating system does not officially support both CPU families, that operating system's official architecture is the release-blocking target.
 
-`VERSION` accepts Semantic Versioning without build metadata. GitHub's monotonically increasing run number becomes the numeric Windows and macOS installer revision, so prerelease upgrades remain ordered even where a platform cannot represent `alpha` or `beta` in its native version field.
+`VERSION` accepts Semantic Versioning without build metadata. A shared build number — `1000 +` the commit count of the built commit, from `python scripts/release/versioning.py build-number` (requires full history, `fetch-depth: 0`) — becomes the numeric Windows and macOS installer revision and the Android versionCode. The release workflow and the manual **Family build** workflow both use it, so their builds form one rising sequence: prerelease upgrades stay ordered even where a platform cannot represent `alpha` or `beta` in its native version field, and a family build never blocks a later official release as a downgrade. The base of 1000 keeps every new build above the earlier per-run numbers.
 
 NAS packages, a registry-published server container, and mobile store submissions are not part of
 this pre-alpha matrix. The Android artifact is installable for controlled testing but may use the

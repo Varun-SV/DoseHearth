@@ -44,5 +44,40 @@ class VersioningTests(unittest.TestCase):
             self.assertEqual(versioning.read_version(path).value, "0.9.0-alpha.2")
 
 
+
+
+class SharedBuildNumberTests(unittest.TestCase):
+    def test_build_number_is_base_plus_commit_count(self) -> None:
+        self.assertEqual(versioning.shared_build_number(321), 1321)
+
+    def test_build_number_rises_with_history(self) -> None:
+        self.assertLess(
+            versioning.shared_build_number(10), versioning.shared_build_number(11)
+        )
+
+    def test_build_number_rejects_empty_history(self) -> None:
+        with self.assertRaises(ValueError):
+            versioning.shared_build_number(0)
+
+    def test_build_number_respects_msi_limit(self) -> None:
+        with self.assertRaises(ValueError):
+            versioning.shared_build_number(65535)
+
+    def test_git_build_number_counts_checked_out_history(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            for index in range(3):
+                subprocess.run(
+                    [*git, "commit", "-q", "--allow-empty", "-m", str(index)],
+                    cwd=root,
+                    check=True,
+                )
+            self.assertEqual(versioning.git_build_number(root), 1003)
+
+
 if __name__ == "__main__":
     unittest.main()

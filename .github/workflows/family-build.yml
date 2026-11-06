@@ -21,10 +21,9 @@ on:
         default: true
 
 # MSI ProductVersion is major.minor.<build number> and the Android versionCode
-# is the build number, so a family build must out-number earlier release runs
-# or Windows refuses it as a downgrade and Android refuses the update.
-env:
-  FAMILY_BUILD_OFFSET: "1000"
+# is the build number. Both this workflow and release.yml take it from
+# `versioning.py build-number` (1000 + commit count, needs full history), so
+# family and official builds share one rising sequence and always upgrade.
 
 concurrency:
   group: family-build-${{ github.ref }}
@@ -44,6 +43,8 @@ jobs:
         working-directory: mobile
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -57,7 +58,7 @@ jobs:
           channel: stable
           cache: true
       - name: Apply VERSION and build number
-        run: python ../scripts/release/versioning.py apply --build-number "$((FAMILY_BUILD_OFFSET + GITHUB_RUN_NUMBER))"
+        run: python ../scripts/release/versioning.py apply --build-number "$(python ../scripts/release/versioning.py build-number)"
       - name: Configure Android release signing
         id: signing
         shell: bash
@@ -144,6 +145,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -156,7 +159,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Apply VERSION and build number
         shell: bash
-        run: python scripts/release/versioning.py apply --build-number "$((FAMILY_BUILD_OFFSET + GITHUB_RUN_NUMBER))"
+        run: python scripts/release/versioning.py apply --build-number "$(python scripts/release/versioning.py build-number)"
       - name: Build embedded web administration interface
         working-directory: web
         run: |
@@ -201,7 +204,7 @@ jobs:
           $Version = (Get-Content VERSION -Raw).Trim()
           ./scripts/release/build_windows_packages.ps1 `
             -Version $Version `
-            -BuildNumber ([int]$env:FAMILY_BUILD_OFFSET + [int]$env:GITHUB_RUN_NUMBER) `
+            -BuildNumber ([int](python scripts/release/versioning.py build-number)) `
             -Architecture x64 `
             -RuntimeDirectory dist/runtime `
             -OutputDirectory dist/release-target
