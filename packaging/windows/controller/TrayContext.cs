@@ -90,6 +90,21 @@ internal sealed class TrayContext : ApplicationContext
     {
         _addresses.DropDownItems.Clear();
         StoredNetworkConfig config = StoredNetworkConfig.Load();
+        bool hasAdvertisedUrl = !string.IsNullOrWhiteSpace(config.AdvertisedUrl);
+        if (config.ListenMode == "local" && hasAdvertisedUrl)
+        {
+            // Loopback bind behind a reverse proxy: the advertised URL is the
+            // reachable endpoint, so offer it instead of the loopback warning.
+            string advertised = config.AdvertisedUrl!.TrimEnd('/');
+            _addresses.DropDownItems.Add(new ToolStripMenuItem("Click the address to copy it for the phone app")
+            {
+                Enabled = false,
+            });
+            ToolStripMenuItem proxied = new($"{advertised}   (Advertised)");
+            proxied.Click += (_, _) => CopyAddress(advertised);
+            _addresses.DropDownItems.Add(proxied);
+            return;
+        }
         if (config.ListenMode == "local")
         {
             _addresses.DropDownItems.Add(new ToolStripMenuItem(
@@ -151,19 +166,21 @@ internal sealed class TrayContext : ApplicationContext
         foreach ((string label, string url) in entries)
         {
             ToolStripMenuItem item = new($"{url}   ({label})");
-            item.Click += (_, _) =>
-            {
-                try
-                {
-                    Clipboard.SetText(url);
-                    _icon.ShowBalloonTip(1800, "DoseHearth", $"Copied {url}", ToolTipIcon.Info);
-                }
-                catch
-                {
-                    // Clipboard access is best-effort; the address remains visible in the menu.
-                }
-            };
+            item.Click += (_, _) => CopyAddress(url);
             _addresses.DropDownItems.Add(item);
+        }
+    }
+
+    private void CopyAddress(string url)
+    {
+        try
+        {
+            Clipboard.SetText(url);
+            _icon.ShowBalloonTip(1800, "DoseHearth", $"Copied {url}", ToolTipIcon.Info);
+        }
+        catch
+        {
+            // Clipboard access is best-effort; the address remains visible in the menu.
         }
     }
 
