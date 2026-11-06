@@ -269,6 +269,13 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
     pills.update(time, snap ? 0 : dt, mood.ringMix, mood.pillSpeed, camera.position);
   }
 
+  /** Put the camera straight on its station, e.g. before the first frame. */
+  function snapCamera() {
+    const station = STAGE_RIGS[stage];
+    rig.target.set(...station.target);
+    rig.position.set(...station.position).sub(rig.target).multiplyScalar(distanceScale).add(rig.target);
+  }
+
   /* --- sizing --------------------------------------------------------- */
   let pixelRatioCeiling = Infinity;
 
@@ -306,10 +313,11 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
   let lastFrame = 0;
   let time = 0;
 
-  // Frame-rate governor.
+  // Frame-rate governor: if the machine cannot sustain the scene, first render
+  // fewer pixels, then give up animating and keep a still picture.
   let governorFrames = 0;
-  let governorStart = 0;
-  let governorSkip = 24; // ignore shader-compile hitches at start
+  let governorStart = 0; // 0 = not started; restarts after every resume
+  let governorGraceEnd = 0; // ignore shader-compile hitches right after starting
   let governorLevel = 0;
 
   const animating = () => !reduced && !frozen && !hidden && !contextLost && !disposed;
@@ -342,8 +350,12 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
   }
 
   function govern(now: number) {
-    if (governorSkip > 0) {
-      governorSkip -= 1;
+    if (governorStart === 0) {
+      governorStart = now;
+      governorGraceEnd = now + 1200;
+      return;
+    }
+    if (now < governorGraceEnd) {
       governorStart = now;
       governorFrames = 0;
       return;
@@ -355,7 +367,7 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
     governorStart = now;
     governorFrames = 0;
     if (fps >= 24) return;
-    governorLevel += 1;
+    governorLevel += fps < 8 ? 2 : 1; // hopelessly slow: skip a step
     if (governorLevel === 1) {
       pixelRatioCeiling = 1;
       layout();
@@ -374,7 +386,7 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
     if (looping || !ready || !animating()) return;
     looping = true;
     lastFrame = view.performance.now();
-    governorStart = lastFrame;
+    governorStart = 0;
     frameHandle = view.requestAnimationFrame(frame);
   }
 
@@ -413,6 +425,12 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
     pointer.ty = MathUtils.clamp(-((event.clientY / Math.max(1, view.innerHeight)) * 2 - 1), -1, 1);
   };
   view.addEventListener("pointermove", onPointerMove, { passive: true });
+  // Ease back to centre when the pointer leaves the page.
+  const onPointerLeave = () => {
+    pointer.tx = 0;
+    pointer.ty = 0;
+  };
+  host.ownerDocument.documentElement.addEventListener("pointerleave", onPointerLeave);
 
   const onVisibility = () => {
     hidden = host.ownerDocument.hidden;
@@ -457,6 +475,7 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
 
   /* --- go ------------------------------------------------------------- */
   layout();
+  snapCamera(); // start on the station for this screen size instead of gliding in from the default
 
   // Compile shaders off the critical path where the browser supports it, so
   // the first frame does not stall the form the person is already filling in.
@@ -489,6 +508,7 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
       view.clearTimeout(restoreTimer);
       resizeObserver.disconnect();
       view.removeEventListener("pointermove", onPointerMove);
+      host.ownerDocument.documentElement.removeEventListener("pointerleave", onPointerLeave);
       host.ownerDocument.removeEventListener("visibilitychange", onVisibility);
       reducedQuery.removeEventListener("change", onMotionPreference);
       canvas.removeEventListener("webglcontextlost", onContextLost);
