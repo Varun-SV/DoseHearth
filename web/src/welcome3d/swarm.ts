@@ -99,7 +99,7 @@ export function buildPills(own: Own, count = 30): Pills {
     const mesh = tablet
       ? new Mesh(tabletGeometry, tabletMaterials[i % tabletMaterials.length])
       : new Mesh(capsuleGeometries[i % capsuleGeometries.length], capsuleMaterial);
-    const baseScale = 0.8 + random() * 0.55;
+    const baseScale = 0.62 + random() * 0.45;
     mesh.rotation.set(random() * Math.PI, random() * Math.PI, random() * Math.PI);
     group.add(mesh);
     pills.push({
@@ -146,7 +146,7 @@ export function buildPills(own: Own, count = 30): Pills {
         // Capsules that drift close to the lens shrink away rather than
         // swelling into a blur in front of the form.
         const distance = pill.mesh.position.distanceTo(camera);
-        const near = MathUtils.smoothstep(distance, 1.6, 3.6);
+        const near = MathUtils.smoothstep(distance, 2.4, 5.2);
         const scale = pill.baseScale * (0.001 + near * 0.999);
         pill.mesh.scale.set(scale, scale * pill.flat, scale);
       }

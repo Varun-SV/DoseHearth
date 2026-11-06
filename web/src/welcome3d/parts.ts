@@ -36,7 +36,7 @@ import type { Own } from "./own";
 /** Palette taken from the app stylesheet (--violet, --orange, --mint, --blue). */
 export const PALETTE = {
   violet: 0x8572ee,
-  violetDeep: 0x2c2656,
+  violetDeep: 0x251f4c,
   violetRim: 0x8f7bff,
   orange: 0xe67c3c,
   orangeSoft: 0xf2a270,
@@ -85,7 +85,7 @@ export function buildPlatform(own: Own, glow: Texture): Platform {
   group.add(slab);
 
   const pool = additiveBasic(own, 0xff8a4a, 0.5, glow);
-  const poolMesh = new Mesh(own.add(new CircleGeometry(4.2, 64)), pool);
+  const poolMesh = new Mesh(own.add(new CircleGeometry(3.6, 64)), pool);
   poolMesh.rotation.x = -Math.PI / 2;
   poolMesh.position.y = FLOOR_Y + 0.012;
   group.add(poolMesh);

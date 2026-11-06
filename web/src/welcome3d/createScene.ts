@@ -33,6 +33,7 @@ import {
   damp,
   distanceScaleForAspect,
   pixelRatioFor,
+  sceneLiftPx,
   sceneShiftPx,
   type StageMood,
   type Vec3,
@@ -67,7 +68,7 @@ const FOCUS: Partial<Record<SceneStage, { offset: Vec3; color: number; intensity
 const FIGURE_ANGLES = {
   you: 135,
   lock: 45,
-  family: [180, 0, 250],
+  family: [205, 335, 300],
 } as const;
 
 function polar(angleDegrees: number, radius: number): [number, number] {
@@ -87,7 +88,7 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
   const view = host.ownerDocument.defaultView ?? window;
 
   const renderer = new WebGLRenderer({
-    antialias: view.devicePixelRatio < 2,
+    antialias: true,
     powerPreference: "low-power",
   });
   const canvas = renderer.domElement;
@@ -112,8 +113,8 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
   const keyLight = new DirectionalLight(0xc4b8ff, 1.0);
   keyLight.position.set(-5, 7, 6);
   scene.add(keyLight);
-  const fire = new PointLight(0xff8a45, 30, 15, 2);
-  fire.position.set(0, FLOOR_Y + 0.75, 1.3);
+  const fire = new PointLight(0xff8a45, 22, 15, 2);
+  fire.position.set(0, FLOOR_Y + 1.35, 1.1);
   world.add(fire);
   const focus = new PointLight(0xcfc4ff, 0, 10, 2);
   world.add(focus);
@@ -229,9 +230,9 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
     const intensity = mood.flame * (0.25 + 0.75 * intro) + pulse * 0.35;
     hearth.update(time, Math.max(0.05, intensity));
     const flicker = 1 + 0.07 * Math.sin(time * 11) + 0.04 * Math.sin(time * 17.3 + 1);
-    fire.intensity = 30 * intensity * flicker;
+    fire.intensity = 22 * intensity * flicker;
     halo.material.opacity = 0.18 + 0.32 * Math.min(1.3, intensity);
-    platform.pool.opacity = 0.22 + 0.3 * Math.min(1.3, intensity);
+    platform.pool.opacity = 0.12 + 0.2 * Math.min(1.3, intensity);
     embers.update(time, snap ? 0 : dt, intensity, mouth, chimney);
 
     // Figures.
@@ -282,7 +283,8 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
 
     const card = host.closest(".welcome")?.querySelector(".welcome-panel");
     const shift = sceneShiftPx(width, card ? card.getBoundingClientRect().right : null);
-    if (shift > 0) camera.setViewOffset(width, height, -shift, 0, width, height);
+    const lift = sceneLiftPx(width, height);
+    if (shift > 0 || lift > 0) camera.setViewOffset(width, height, -shift, lift, width, height);
     else camera.clearViewOffset();
     camera.updateProjectionMatrix();
   }

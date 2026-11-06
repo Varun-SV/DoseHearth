@@ -24,6 +24,12 @@
   z-index: 1;
 }
 
+/* styles.css zeroes the brand padding on narrow screens, which leaves the
+   brand touching whatever follows it; keep the same gap at every width. */
+.welcome .welcome-brand {
+  padding: 0 0 22px;
+}
+
 .welcome-sr-only {
   position: absolute;
   width: 1px;
@@ -396,18 +402,27 @@ html:has(.welcome--3d) {
 /* --- Layout: card over a dimmed scene on narrow screens -------------------- */
 
 @media (max-width: 899px) {
-  .welcome-stage::after {
-    background: rgba(18, 20, 27, 0.5);
-  }
-}
-
-@media (max-width: 480px) {
+  /* The card sits low, like a sheet; the scene fills the space above it and
+     is dimmed progressively toward the card so the form stays legible. */
   .welcome.welcome--3d {
+    align-items: end;
     padding: 16px;
   }
 
   .welcome.welcome--3d .welcome-panel {
     padding: 22px 18px;
+    background: rgba(22, 24, 34, 0.72);
+    -webkit-backdrop-filter: blur(10px) saturate(1.15);
+    backdrop-filter: blur(10px) saturate(1.15);
+  }
+
+  .welcome-stage::after {
+    background: linear-gradient(
+      180deg,
+      rgba(18, 20, 27, 0) 0%,
+      rgba(18, 20, 27, 0.2) 40%,
+      rgba(18, 20, 27, 0.6) 100%
+    );
   }
 }
 
@@ -437,6 +452,11 @@ html:has(.welcome--3d) {
 
   .welcome-stage::after {
     background: rgba(12, 13, 19, 0.6);
+  }
+
+  .welcome.welcome--3d .welcome-panel {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
 

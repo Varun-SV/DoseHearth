@@ -24,9 +24,9 @@ export const STAGE_RIGS: Record<SceneStage, StageRig> = {
   // Wide and frontal: the whole hearth and its platform.
   household: { position: [0, 0.9, 10.2], target: [0, 0, 0] },
   // Glide left and in: the first person steps into the light.
-  you: { position: [-2.4, 0.35, 5.9], target: [-1.35, -0.35, 1.5] },
+  you: { position: [-2.3, 0.5, 7.6], target: [-0.9, -0.3, 1.0] },
   // Glide right: the lock that will guard the account.
-  signin: { position: [2.4, 0.35, 5.9], target: [1.35, -0.25, 1.5] },
+  signin: { position: [2.3, 0.5, 7.6], target: [0.9, -0.2, 1.0] },
   // Pull back and rise: everyone gathered, medicines circling the hearth.
   review: { position: [0, 2.5, 11.6], target: [0, -0.2, 0] },
   // Calm frontal view for the sign-in form.
@@ -72,7 +72,7 @@ export function damp(current: number, target: number, lambda: number, dt: number
  */
 export function distanceScaleForAspect(aspect: number): number {
   if (!Number.isFinite(aspect) || aspect <= 0) return 1;
-  const scale = Math.pow(1.15 / aspect, 0.75);
+  const scale = Math.pow(1.15 / aspect, 0.65);
   return Math.min(2.2, Math.max(1, scale));
 }
 
@@ -88,6 +88,15 @@ export function sceneShiftPx(viewportWidth: number, cardRight: number | null): n
   const freeCentre = (cardRight + viewportWidth) / 2;
   const shift = freeCentre - viewportWidth / 2;
   return Math.min(Math.max(shift, 0), viewportWidth * 0.3);
+}
+
+/**
+ * On narrow screens the card sits at the bottom, so the scene is lifted into
+ * the space above it. Returns how many pixels to move the picture up.
+ */
+export function sceneLiftPx(viewportWidth: number, viewportHeight: number): number {
+  if (viewportWidth >= SIDE_BY_SIDE_MIN_WIDTH) return 0;
+  return Math.round(viewportHeight * 0.22);
 }
 
 /** Device pixel ratio actually used: capped at 2, lower on phones to save battery. */
