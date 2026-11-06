@@ -479,20 +479,38 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
 
   // Compile shaders off the critical path where the browser supports it, so
   // the first frame does not stall the form the person is already filling in.
-  const compiled = renderer.compileAsync(scene, camera).catch(() => undefined);
-  void compiled.then(() => {
-    if (disposed) return;
-    try {
-      update(0, reduced ? STILL_TIME : 0, reduced);
-      draw();
-    } catch (error) {
-      fail(error);
-      return;
-    }
-    ready = true;
-    options.onReady();
-    if (animating()) startLoop();
-  });
+  // three.js polls the programs from timers while this runs, so the GPU
+  // resources must not be released until it has settled.
+  let compileSettled = false;
+  let releaseWhenSettled = false;
+
+  function releaseGpu() {
+    own.dispose();
+    scene.clear();
+    renderer.dispose();
+    renderer.forceContextLoss();
+  }
+
+  void renderer
+    .compileAsync(scene, camera)
+    .catch(() => undefined)
+    .then(() => {
+      compileSettled = true;
+      if (disposed) {
+        if (releaseWhenSettled) releaseGpu();
+        return;
+      }
+      try {
+        update(0, reduced ? STILL_TIME : 0, reduced);
+        draw();
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      ready = true;
+      options.onReady();
+      if (animating()) startLoop();
+    });
 
   return {
     setStage(next) {
@@ -514,11 +532,9 @@ export function createWelcomeScene(host: HTMLElement, options: WelcomeSceneOptio
       canvas.removeEventListener("webglcontextlost", onContextLost);
       canvas.removeEventListener("webglcontextrestored", onContextRestored);
       offPulse();
-      own.dispose();
-      scene.clear();
-      renderer.dispose();
-      renderer.forceContextLoss();
       canvas.remove();
+      if (compileSettled) releaseGpu();
+      else releaseWhenSettled = true;
     },
   };
 }
