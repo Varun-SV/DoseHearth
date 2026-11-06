@@ -9,6 +9,10 @@ internal sealed class DoseHearthService : ServiceBase
     private StreamWriter? _logWriter;
     private readonly object _logLock = new();
     private bool _stopping;
+    // Serializes shutdown with delayed restarts so no child can be launched
+    // after StopServer has finished (it would outlive the service and hold
+    // the port, breaking the next start).
+    private readonly object _lifecycleLock = new();
     private string _installDirectory = AppContext.BaseDirectory;
     private string _dataDirectory = "";
     private readonly Queue<DateTimeOffset> _recentRestarts = new();
@@ -120,16 +124,19 @@ internal sealed class DoseHearthService : ServiceBase
 
     private void StopServer()
     {
-        _stopping = true;
         try
         {
-            if (_server is not null && !_server.HasExited)
+            lock (_lifecycleLock)
             {
-                _server.Kill(entireProcessTree: true);
-                _server.WaitForExit(15_000);
+                _stopping = true;
+                if (_server is not null && !_server.HasExited)
+                {
+                    _server.Kill(entireProcessTree: true);
+                    _server.WaitForExit(15_000);
+                }
+                _server?.Dispose();
+                _server = null;
             }
-            _server?.Dispose();
-            _server = null;
         }
         finally
         {
@@ -172,18 +179,31 @@ internal sealed class DoseHearthService : ServiceBase
             WriteLog($"Restarting DoseHearth server in {delay.TotalSeconds:0} s (attempt {attempt} of {MaxRestartsPerWindow}).");
             Task.Delay(delay).ContinueWith(_ =>
             {
-                if (_stopping)
+                bool failed = false;
+                lock (_lifecycleLock)
                 {
-                    return;
+                    // Re-checked under the lock: StopServer sets _stopping and
+                    // tears down while holding it, so a restart either runs
+                    // fully before shutdown (and is then killed by it) or not
+                    // at all.
+                    if (_stopping)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        exited.Dispose();
+                        StartServerProcess();
+                    }
+                    catch (Exception error)
+                    {
+                        WriteLog($"Restarting the DoseHearth server failed: {error.Message}");
+                        failed = true;
+                    }
                 }
-                try
+                if (failed)
                 {
-                    exited.Dispose();
-                    StartServerProcess();
-                }
-                catch (Exception error)
-                {
-                    WriteLog($"Restarting the DoseHearth server failed: {error.Message}");
+                    // Stop() re-enters StopServer, which takes the lock.
                     StopAfterFailure(childExitCode);
                 }
             });

@@ -73,12 +73,16 @@ internal static class FirewallRules
             log("Could not start netsh to configure Windows Firewall.");
             return;
         }
-        string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+        // Drain both pipes asynchronously so a stalled netsh cannot block a
+        // synchronous read past the timeout (the MSI runs removal as a
+        // synchronous deferred action, so a hang here would hang uninstall).
+        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderr = process.StandardError.ReadToEndAsync();
         if (!process.WaitForExit(20_000))
         {
             try
             {
-                process.Kill();
+                process.Kill(entireProcessTree: true);
             }
             catch
             {
@@ -87,8 +91,11 @@ internal static class FirewallRules
             log($"netsh timed out: {arguments}");
             return;
         }
+        Task.WaitAll(new Task[] { stdout, stderr }, 5_000);
         if (process.ExitCode != 0 && reportFailure)
         {
+            string output = (stdout.IsCompletedSuccessfully ? stdout.Result : "") +
+                (stderr.IsCompletedSuccessfully ? stderr.Result : "");
             log($"netsh failed ({process.ExitCode}): {output.Trim()}");
         }
     }

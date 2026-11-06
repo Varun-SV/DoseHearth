@@ -111,6 +111,14 @@ internal sealed class TrayContext : ApplicationContext
         {
             entries.Add(("Advertised", config.AdvertisedUrl!.TrimEnd('/')));
         }
+        else if (config.ListenMode == "address" &&
+                 !string.IsNullOrWhiteSpace(config.ListenAddress) &&
+                 !IPAddress.TryParse(config.ListenAddress, out _))
+        {
+            // A hostname bind target never equals a detected IP literal, so
+            // offer the configured hostname itself as the phone address.
+            entries.Add(("Configured hostname", $"{scheme}://{config.ListenAddress}:{config.Port}"));
+        }
         foreach ((string name, string address) in NetworkAddresses.Detect())
         {
             if (!IPAddress.TryParse(address, out IPAddress? ip) ||

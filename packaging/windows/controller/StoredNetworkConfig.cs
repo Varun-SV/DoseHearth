@@ -10,10 +10,10 @@ internal sealed class StoredNetworkConfig
     [JsonPropertyName("schema_version")]
     public int SchemaVersion { get; set; } = 1;
 
-    // Matches the Windows server default: listen on the network so phones can
-    // connect (firewall rules limit this to Private networks and Tailscale).
+    // Must match the server schema default for an omitted field ("local").
+    // The fresh-install phone-access default is handled in Load() instead.
     [JsonPropertyName("listen_mode")]
-    public string ListenMode { get; set; } = "all";
+    public string ListenMode { get; set; } = "local";
 
     [JsonPropertyName("listen_address")]
     public string? ListenAddress { get; set; }
@@ -37,7 +37,10 @@ internal sealed class StoredNetworkConfig
             string path = Paths.NetworkConfig;
             if (!File.Exists(path))
             {
-                return new StoredNetworkConfig();
+                // The Windows server writes network.json on first start with
+                // listen_mode "all" (phone access default), so describe that
+                // until the file exists.
+                return new StoredNetworkConfig { ListenMode = "all" };
             }
 
             return JsonSerializer.Deserialize<StoredNetworkConfig>(File.ReadAllText(path))
