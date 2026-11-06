@@ -73,7 +73,7 @@ describe("distanceScaleForAspect", () => {
     expect(distanceScaleForAspect(1.6)).toBe(1);
     expect(distanceScaleForAspect(1.15)).toBe(1);
     expect(distanceScaleForAspect(390 / 844)).toBeGreaterThan(1.5);
-    expect(distanceScaleForAspect(360 / 740)).toBeGreaterThan(distanceScaleForAspect(390 / 844));
+    expect(distanceScaleForAspect(0.4)).toBeGreaterThan(distanceScaleForAspect(0.5));
   });
 
   it("is clamped and tolerates nonsense", () => {

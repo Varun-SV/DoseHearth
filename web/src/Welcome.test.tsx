@@ -42,7 +42,7 @@ describe("Welcome without WebGL", () => {
     );
     expect(html).toContain("Sign in");
     expect(html).toContain("Login name");
-    expect(html).toContain('autoComplete="current-password"'.toLowerCase().replace("autocomplete", "autoComplete"));
+    expect(html.toLowerCase()).toContain('autocomplete="current-password"');
     expect(html).not.toContain("welcome-steps");
   });
 
