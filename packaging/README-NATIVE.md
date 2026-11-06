@@ -2,7 +2,7 @@
 
 This package includes the DoseHearth server runtime and local web administration interface. Docker is not required. The server stores a single household's records in an embedded SQLite database and creates it on first start, so there is no separate database to install.
 
-DoseHearth starts **local-only** on `http://127.0.0.1:8765`. Network exposure is an explicit host-operator choice; DoseHearth does not assume that a LAN or a particular VPN product is trusted.
+On Linux and macOS DoseHearth starts **local-only** on `http://127.0.0.1:8765`; network exposure is an explicit host-operator choice. The Windows MSI exists so household phones can connect, so a fresh Windows install (or one still on the untouched old loopback default) listens on all interfaces once, and the service adds program-scoped Windows Firewall rules that allow only Private/Domain networks and Tailscale addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Choosing **Local** afterwards is respected across restarts and upgrades. Set `DOSEHEARTH_PHONE_ACCESS_DEFAULT=true|false` to override this default on any platform.
 
 ## Network model
 
@@ -41,7 +41,7 @@ Binding externally does **not** make the network trusted. DoseHearth authenticat
 
 ## Package controls
 
-- Windows MSI: the **DoseHearth Server** Windows service starts at boot. A per-user **DoseHearth Server** tray controller starts at sign-in and appears in the Windows notification area / **Show hidden icons**. It can open DoseHearth, show detected adapter addresses, edit network settings with UAC, restart the service, and open logs.
+- Windows MSI: the **DoseHearth Server** Windows service starts at boot. A per-user **DoseHearth Server** tray controller starts at sign-in and appears in the Windows notification area / **Show hidden icons**. It opens DoseHearth once the server answers (instead of showing a browser error during the first start), lists copyable phone addresses such as `http://192.168.1.20:8765` with Tailscale addresses marked, edit network settings with UAC, restart the service, and open logs.
 - Linux DEB/RPM: run `dosehearth status`, `dosehearth logs`, `dosehearth open`, or use `dosehearth network ...` for host networking; host-level configuration changes require `sudo`.
 - macOS PKG: a launch daemon starts at boot; run `dosehearth status`, `dosehearth logs`, `dosehearth open`, or use `dosehearth network ...`; host-level configuration changes require administrator privileges.
 - Portable archives: run the included launcher from an unprivileged account. The Windows service tray controller is intentionally not included in portable archives.

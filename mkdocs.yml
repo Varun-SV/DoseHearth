@@ -10,6 +10,7 @@ strict: true
 
 theme:
   name: material
+  custom_dir: overrides
   language: en
   font: false
   logo: assets/images/dosehearth-mark.svg
@@ -42,6 +43,7 @@ nav:
   - Home: index.md
   - Downloads: downloads.md
   - Start here:
+      - Family setup (Windows + Android): family-setup.md
       - Getting started: getting-started.md
       - Installation: installation.md
       - Operations: operations.md

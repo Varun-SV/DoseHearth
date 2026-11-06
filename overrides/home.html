@@ -1,0 +1,29 @@
+{#-
+  Home page template: Material's standard layout plus a fixed 3D "stage"
+  behind the scroll story. Used only by docs/index.md (`template: home.html`).
+  Without JavaScript, WebGL, or the three.js CDN, the stage stays a static
+  gradient with the household illustration.
+-#}
+{% extends "main.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  <link rel="stylesheet" href="{{ 'assets/stylesheets/home3d.css' | url }}">
+{% endblock %}
+
+{# A landing page needs no sidebars. #}
+{% block site_nav %}{% endblock %}
+
+{% block content %}
+  <div class="dh-stage" id="dh-stage" aria-hidden="true">
+    <div class="dh-stage__glow"></div>
+    <img class="dh-stage__art" src="{{ 'assets/images/household-care.svg' | url }}" alt="" width="760" height="560">
+    <canvas class="dh-stage__canvas" id="dh-canvas"></canvas>
+  </div>
+  {{ super() }}
+{% endblock %}
+
+{% block scripts %}
+  {{ super() }}
+  <script type="module" src="{{ 'assets/javascripts/home3d.js' | url }}"></script>
+{% endblock %}

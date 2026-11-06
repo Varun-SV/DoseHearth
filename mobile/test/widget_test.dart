@@ -32,6 +32,37 @@ void main() {
     expect(find.byKey(const Key('preview-data-warning')), findsNothing);
   });
 
+  testWidgets('server URL starts empty with an HTTP example and setup help', (WidgetTester tester) async {
+    await _pumpAuthApp(tester);
+
+    final TextField serverField = tester.widget<TextField>(find.byKey(const Key('server-url')));
+    expect(serverField.controller!.text, isEmpty);
+    expect(serverField.decoration!.hintText, 'http://192.168.1.20:8765');
+    expect(
+      serverField.decoration!.helperText,
+      'The address shown in the DoseHearth tray menu on the server PC. Away from home, use its Tailscale address.',
+    );
+  });
+
+  testWidgets('scheme-less server address hits the HTTP consent gate before login', (WidgetTester tester) async {
+    final (_, ScriptedAuthApi api) = await _pumpAuthApp(tester);
+
+    await tester.enterText(find.byKey(const Key('server-url')), '192.168.1.20:8765');
+    await tester.enterText(find.byKey(const Key('login-name')), 'member');
+    await tester.enterText(find.byKey(const Key('login-password')), 'password');
+    await tester.tap(find.byKey(const Key('sign-in')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Unencrypted connection'), findsOneWidget);
+    expect(api.loginCalls, 0);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Unencrypted connection'), findsNothing);
+    expect(api.loginCalls, 0);
+  });
+
   testWidgets('unlinked member fails closed without opening a data surface', (WidgetTester tester) async {
     await _pumpAuthApp(tester);
     await _signIn(tester, 'unlinked');

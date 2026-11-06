@@ -17,6 +17,7 @@ from dosehearth import __version__, runtime_state
 from dosehearth.network import (
     NetworkConfig,
     NetworkConfigurationError,
+    apply_phone_access_default,
     detected_addresses,
     ensure_network_config,
     load_network_config,
@@ -39,12 +40,29 @@ def default_data_dir() -> Path:
     return Path("/var/lib/dosehearth")
 
 
+def _phone_access_by_default() -> bool:
+    """Whether this runtime should open itself to household phones by default.
+
+    The Windows MSI ships firewall rules limited to Private networks and
+    Tailscale, so listening on all interfaces there is what makes phones work
+    out of the box. Other platforms keep the loopback default unless an
+    operator opts in with DOSEHEARTH_PHONE_ACCESS_DEFAULT=true.
+    """
+
+    configured = os.getenv("DOSEHEARTH_PHONE_ACCESS_DEFAULT")
+    if configured is not None:
+        return configured.strip().lower() in {"1", "true", "yes", "on"}
+    return os.name == "nt"
+
+
 def initialize_layout(data_dir: Path) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     for child in ("backups", "documents", "logs", "models"):
         (data_dir / child).mkdir(exist_ok=True)
     key_path = ensure_master_key_file(data_dir)
     os.environ.setdefault("DOSEHEARTH_MASTER_KEY_FILE", str(key_path))
+    if _phone_access_by_default():
+        apply_phone_access_default(data_dir)
     ensure_network_config(data_dir)
     marker = data_dir / "runtime.json"
     if not marker.exists():

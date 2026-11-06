@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -17,44 +16,29 @@ internal static class Program
         {
             return PrivilegedActions.RestartServiceCommand();
         }
+
+        ApplicationConfiguration.Initialize();
         if (args.Length == 1 && args[0] == "--open")
         {
-            Process.Start(
-                new ProcessStartInfo(StoredNetworkConfig.Load().BrowserUrl())
-                {
-                    UseShellExecute = true,
-                }
-            );
+            Launcher.OpenWhenReadyAsync().GetAwaiter().GetResult();
             return 0;
         }
 
+        // --background: start the tray only (sign-in autostart).
+        // no arguments or --show: start the tray if needed and open the app
+        // once the server answers (Start menu shortcut and installer finish).
         bool background = args.Length == 1 && args[0] == "--background";
-        ApplicationConfiguration.Initialize();
         using Mutex mutex = new(true, @"Local\DoseHearth.Controller", out bool createdNew);
         if (!createdNew)
         {
             if (!background)
             {
-                Process.Start(
-                    new ProcessStartInfo(StoredNetworkConfig.Load().BrowserUrl())
-                    {
-                        UseShellExecute = true,
-                    }
-                );
+                Launcher.OpenWhenReadyAsync().GetAwaiter().GetResult();
             }
             return 0;
         }
 
-        if (!background)
-        {
-            Process.Start(
-                new ProcessStartInfo(StoredNetworkConfig.Load().BrowserUrl())
-                {
-                    UseShellExecute = true,
-                }
-            );
-        }
-        Application.Run(new TrayContext());
+        Application.Run(new TrayContext(openOnStart: !background));
         return 0;
     }
 }

@@ -145,7 +145,7 @@ class _LoginPageState extends State<_LoginPage> {
   @override
   void initState() {
     super.initState();
-    _server = TextEditingController(text: widget.controller.serverUrl ?? 'https://');
+    _server = TextEditingController(text: widget.controller.serverUrl ?? '');
   }
 
   @override
@@ -160,9 +160,12 @@ class _LoginPageState extends State<_LoginPage> {
   Future<void> _submit() async {
     if (_login.text.trim().isEmpty || _password.text.isEmpty) return;
     bool allowInsecureHttp = false;
+    // Addresses typed without a scheme (e.g. 192.168.1.20:8765) get http://;
+    // the consent dialog below still gates that connection.
+    final String serverInput = withDefaultScheme(_server.text);
     try {
       final String normalized = normalizeDoseHearthServerUrl(
-        _server.text,
+        serverInput,
         allowInsecureHttp: true,
       );
       allowInsecureHttp = Uri.parse(normalized).scheme == 'http';
@@ -205,7 +208,7 @@ class _LoginPageState extends State<_LoginPage> {
       return;
     }
     await widget.controller.login(
-      serverUrl: _server.text,
+      serverUrl: serverInput,
       loginName: _login.text,
       password: _password.text,
       householdSlug: _household.text,
@@ -227,7 +230,19 @@ class _LoginPageState extends State<_LoginPage> {
               const SizedBox(height: 18),
               SoftCard(
                 child: Column(children: <Widget>[
-                  TextField(key: const Key('server-url'), controller: _server, keyboardType: TextInputType.url, autocorrect: false, decoration: const InputDecoration(labelText: 'Server URL', prefixIcon: Icon(Icons.lock_outline_rounded))),
+                  TextField(
+                    key: const Key('server-url'),
+                    controller: _server,
+                    keyboardType: TextInputType.url,
+                    autocorrect: false,
+                    decoration: const InputDecoration(
+                      labelText: 'Server URL',
+                      hintText: 'http://192.168.1.20:8765',
+                      helperText: 'The address shown in the DoseHearth tray menu on the server PC. Away from home, use its Tailscale address.',
+                      helperMaxLines: 3,
+                      prefixIcon: Icon(Icons.lock_outline_rounded),
+                    ),
+                  ),
                   const SizedBox(height: 10),
                   TextField(key: const Key('login-name'), controller: _login, autocorrect: false, decoration: const InputDecoration(labelText: 'Login name', prefixIcon: Icon(Icons.person_outline_rounded))),
                   const SizedBox(height: 10),

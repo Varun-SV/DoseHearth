@@ -32,6 +32,10 @@ jobs:
       firebase_configured: ${{ steps.credentials.outputs.firebase_configured }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history: the shared build number is derived from the commit
+          # count so release and family builds share one rising sequence.
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -40,7 +44,7 @@ jobs:
         run: |
           python scripts/release/versioning.py check
           python scripts/release/versioning.py emit \
-            --build-number "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            --build-number "$(python scripts/release/versioning.py build-number)" >> "$GITHUB_OUTPUT"
       - name: Validate credential groups without exposing them
         id: credentials
         env:

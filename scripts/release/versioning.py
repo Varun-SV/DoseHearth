@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -175,6 +176,42 @@ def apply(version: VersionInfo, build_number: int, root: Path = REPO_ROOT) -> No
     )
 
 
+# Every build workflow (release and family) derives its build number from the
+# same rule so Windows MSI ProductVersion and Android versionCode always rise
+# across workflows. The base sits above every historical per-workflow run
+# number, so builds made with this rule upgrade earlier releases in place.
+BUILD_NUMBER_BASE = 1000
+
+
+def shared_build_number(commit_count: int) -> int:
+    if commit_count < 1:
+        raise ValueError("commit count must be positive")
+    number = BUILD_NUMBER_BASE + commit_count
+    if number > 65535:
+        raise ValueError("build number exceeds the MSI and Apple limit of 65535")
+    return number
+
+
+def git_build_number(root: Path = REPO_ROOT) -> int:
+    """Return the shared build number for the checked-out commit.
+
+    Requires full history (actions/checkout with fetch-depth: 0); a shallow
+    clone would count only the fetched commits and break monotonicity.
+    """
+
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=root, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if shallow == "true":
+        raise RuntimeError("build numbers need full git history; use fetch-depth: 0")
+    count = subprocess.run(
+        ["git", "rev-list", "--count", "HEAD"],
+        cwd=root, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    return shared_build_number(int(count))
+
+
 def emit_github_output(info: VersionInfo, build_number: int) -> None:
     payload = {
         "version": info.value,
@@ -195,6 +232,10 @@ def parse_args() -> argparse.Namespace:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("check", help="verify that tracked manifests match VERSION")
+    subparsers.add_parser(
+        "build-number",
+        help="print the shared monotonic build number for the checked-out commit",
+    )
 
     apply_parser = subparsers.add_parser("apply", help="apply a version to build manifests")
     apply_parser.add_argument("--version", help="version override; defaults to VERSION")
@@ -211,6 +252,9 @@ def main() -> int:
     if args.command == "check":
         info = check()
         print(info.value)
+        return 0
+    if args.command == "build-number":
+        print(git_build_number())
         return 0
 
     info = parse_version(args.version) if args.version else read_version()

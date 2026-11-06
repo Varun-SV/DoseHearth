@@ -88,14 +88,25 @@
     <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />
     <Property
       Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-      Value="DoseHearth Server runs as a local Windows service. Open it from the Start menu or the DoseHearth tray controller." />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start the DoseHearth tray controller" />
+      Value="DoseHearth Server runs as a Windows service. Your browser opens DoseHearth as soon as the server is ready; the first start can take a minute. Phone addresses are in the DoseHearth tray icon menu." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open DoseHearth now" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <!-- Launch in the installing user's interactive session, never from the
-         LocalSystem service. HKLM Run still starts it at future sign-ins. -->
+         LocalSystem service. HKLM Run still starts it at future sign-ins.
+         "show" starts the tray and opens the browser once the server answers. -->
     <CustomAction Id="LaunchDoseHearthController"
-                  FileRef="DoseHearthControllerExe" ExeCommand="--background"
+                  FileRef="DoseHearthControllerExe" ExeCommand="--show"
                   Execute="immediate" Impersonate="yes" Return="asyncNoWait" />
+    <!-- The service host adds program-scoped firewall rules (Private networks
+         and Tailscale addresses) each time it starts; remove them on a real
+         uninstall, not when a major upgrade removes the previous version. -->
+    <CustomAction Id="RemoveDoseHearthFirewallRules"
+                  FileRef="DoseHearthServiceHost" ExeCommand="--remove-firewall-rules"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveDoseHearthFirewallRules" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <UI>
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction"
                Value="LaunchDoseHearthController" Order="1"

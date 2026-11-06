@@ -8,6 +8,15 @@ import 'auth_storage.dart';
 
 enum AuthPhase { booting, signedOut, passwordChangeRequired, signedIn }
 
+/// User-facing sign-in message for a server that could not be reached. The
+/// technical detail from the transport layer is kept at the end when present.
+String unreachableDoseHearthServerMessage(String technicalDetail) {
+  const String guidance =
+      'Could not reach the DoseHearth server. Check that the phone is on the same Wi-Fi (or Tailscale is connected), the address and port are right, and the server PC is on.';
+  final String detail = technicalDetail.trim();
+  return detail.isEmpty ? guidance : '$guidance Technical detail: $detail';
+}
+
 class AuthController extends ChangeNotifier {
   AuthController({
     required AuthSessionPersistence persistence,
@@ -148,7 +157,7 @@ class AuthController extends ChangeNotifier {
       _message = error.message;
       _phase = AuthPhase.signedOut;
     } on AuthApiNetworkException catch (error) {
-      _message = 'Could not reach the DoseHearth server. ${error.message}';
+      _message = unreachableDoseHearthServerMessage(error.message);
       _phase = AuthPhase.signedOut;
     } finally {
       _busy = false;

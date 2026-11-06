@@ -10,6 +10,8 @@ internal sealed class StoredNetworkConfig
     [JsonPropertyName("schema_version")]
     public int SchemaVersion { get; set; } = 1;
 
+    // Must match the server schema default for an omitted field ("local").
+    // The fresh-install phone-access default is handled in Load() instead.
     [JsonPropertyName("listen_mode")]
     public string ListenMode { get; set; } = "local";
 
@@ -35,7 +37,10 @@ internal sealed class StoredNetworkConfig
             string path = Paths.NetworkConfig;
             if (!File.Exists(path))
             {
-                return new StoredNetworkConfig();
+                // The Windows server writes network.json on first start with
+                // listen_mode "all" (phone access default), so describe that
+                // until the file exists.
+                return new StoredNetworkConfig { ListenMode = "all" };
             }
 
             return JsonSerializer.Deserialize<StoredNetworkConfig>(File.ReadAllText(path))
@@ -47,6 +52,10 @@ internal sealed class StoredNetworkConfig
         }
     }
 
+    [JsonIgnore]
+    public bool TlsEnabled =>
+        !string.IsNullOrWhiteSpace(TlsCertificate) && !string.IsNullOrWhiteSpace(TlsPrivateKey);
+
     public string BrowserUrl()
     {
         if (!string.IsNullOrWhiteSpace(AdvertisedUrl))
@@ -54,10 +63,7 @@ internal sealed class StoredNetworkConfig
             return AdvertisedUrl!;
         }
 
-        string scheme =
-            !string.IsNullOrWhiteSpace(TlsCertificate) && !string.IsNullOrWhiteSpace(TlsPrivateKey)
-                ? "https"
-                : "http";
+        string scheme = TlsEnabled ? "https" : "http";
         string target = ListenMode == "address" && !string.IsNullOrWhiteSpace(ListenAddress)
             ? ListenAddress!
             : "127.0.0.1";

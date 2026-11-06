@@ -51,7 +51,7 @@
 
   <String Id="ExitDialogTitle" Value="{\WixUI_Font_Bigger}DoseHearth Server is ready" />
   <String Id="ExitDialogDescription"
-          Value="Installation is complete. DoseHearth runs as a local Windows service; open it from the Start menu or the DoseHearth tray controller." />
+          Value="Installation is complete. DoseHearth runs as a Windows service and is reachable from household phones on Private networks and Tailscale. Find phone addresses in the DoseHearth tray icon menu." />
 
   <String Id="MaintenanceWelcomeDlgTitle"
           Value="{\WixUI_Font_Bigger}DoseHearth Server maintenance" />

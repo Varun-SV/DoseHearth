@@ -43,7 +43,7 @@ To inspect or rebuild the package, extract the matching `DoseHearth-Server-<vers
 
 - Installs the DoseHearth server runtime and embedded web administration assets.
 - Registers a Windows service, Linux systemd service, or macOS launch daemon as appropriate. Arch/pacman packages install the unit but leave enablement to the operator.
-- Starts with the administration service bound to `127.0.0.1:8765`.
+- Starts with the administration service bound to `127.0.0.1:8765` on Linux and macOS. On Windows it listens on port 8765 on all interfaces so household phones can connect, with firewall rules limited to Private networks and Tailscale (see below).
 - Persists host networking in the retained DoseHearth data directory.
 - Keeps the household data directory when the application is uninstalled.
 - Displays a clear early-release warning when the platform publisher certificate is not yet configured.
@@ -125,15 +125,15 @@ A hostname is a first-class **advertised** endpoint and may also be used as an a
 
 VPN or LAN reachability is not authentication. DoseHearth's own session and profile authorization still apply after a client reaches the service. Do not expose port 8765 directly to the public internet. Authenticated mobile access should use HTTPS, either with DoseHearth's native certificate/key settings or through a trusted reverse proxy.
 
-Operating-system firewall and routing policy remain under the host operator's control. A successful bind does not guarantee that another device can cross the host firewall. DoseHearth does not silently create broad inbound firewall rules when a listen policy is changed.
+Operating-system firewall and routing policy remain under the host operator's control. A successful bind does not guarantee that another device can cross the host firewall. DoseHearth does not silently create broad inbound firewall rules when a listen policy is changed. The one exception is the Windows MSI: its service keeps two program-scoped inbound rules for `dosehearth-server.exe` — **DoseHearth Server (Private network)** (Private and Domain profiles) and **DoseHearth Server (Tailscale)** (any profile, remote addresses `100.64.0.0/10` and `fd7a:115c:a1e0::/48` only) — and uninstall removes them. Mark your home Wi-Fi as a Private network in Windows settings.
 
 ### Windows notification-area controller
 
 The Windows MSI installs a **DoseHearth Server** tray controller that starts when a user signs in and appears in the notification area / **Show hidden icons**. It can:
 
 - show whether the Windows service is running;
-- open the configured DoseHearth endpoint;
-- display active addresses reported by Windows, including VPN adapters without vendor-specific logic;
+- open the configured DoseHearth endpoint once the server answers, explaining the problem (and offering to start the service or open logs) if it does not;
+- list copyable **Phone addresses** (for example `http://192.168.1.20:8765`) from the active adapters, marking Tailscale addresses that work away from home;
 - edit Local / All interfaces / Specific address-or-hostname networking;
 - configure the advertised URL and optional TLS certificate/key paths;
 - save host-level changes through a UAC-elevated helper and restart the service;
