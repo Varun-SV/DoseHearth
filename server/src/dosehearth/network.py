@@ -234,6 +234,42 @@ def ensure_network_config(data_dir: Path) -> NetworkConfig:
     return config
 
 
+PHONE_ACCESS_DEFAULT_MARKER = "network-phone-access-default.v1"
+
+
+def apply_phone_access_default(data_dir: Path) -> bool:
+    """Open a fresh or untouched install to household phones, exactly once.
+
+    Desktop installers exist so phones can reach the household server, yet the
+    historical default only listened on loopback, which left every Android
+    client unable to connect until someone found the network settings. This
+    one-shot step switches a missing configuration, or one still byte-for-byte
+    at the old loopback default, to listen on all interfaces. A marker records
+    that the step ran, so a household that later chooses loopback-only again
+    keeps that choice across restarts and upgrades. Returns True when the
+    stored configuration changed.
+    """
+
+    marker = data_dir / PHONE_ACCESS_DEFAULT_MARKER
+    if marker.exists():
+        return False
+
+    path = network_config_path(data_dir)
+    changed = False
+    if not path.exists():
+        save_network_config(data_dir, NetworkConfig(listen_mode="all"))
+        changed = True
+    else:
+        config = load_network_config(data_dir)
+        if config == NetworkConfig():
+            save_network_config(data_dir, config.model_copy(update={"listen_mode": "all"}))
+            changed = True
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    marker.write_text("applied\n", encoding="utf-8")
+    return changed
+
+
 def detected_addresses() -> list[str]:
     """Best-effort address discovery without assuming a VPN vendor.
 

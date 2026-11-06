@@ -9,10 +9,12 @@ import pytest
 from pydantic import ValidationError
 
 import dosehearth.runtime_state as runtime_state
-from dosehearth.native import main, serve
+from dosehearth.native import initialize_layout, main, serve
 from dosehearth.network import (
+    PHONE_ACCESS_DEFAULT_MARKER,
     NetworkConfig,
     NetworkConfigurationError,
+    apply_phone_access_default,
     load_network_config,
     publish_admin_url,
     save_network_config,
@@ -405,3 +407,47 @@ def test_launcher_network_url_never_falls_back_to_protected_config(tmp_path: Pat
     assert result.returncode == 1
     assert "preferred URL is not available yet" in result.stderr
     assert "unexpected-runtime-call" not in result.stderr
+
+
+def test_phone_access_default_opens_fresh_install(tmp_path: Path) -> None:
+    assert apply_phone_access_default(tmp_path) is True
+    assert load_network_config(tmp_path).listen_mode == "all"
+    assert (tmp_path / PHONE_ACCESS_DEFAULT_MARKER).is_file()
+
+
+def test_phone_access_default_upgrades_untouched_loopback_default(tmp_path: Path) -> None:
+    save_network_config(tmp_path, NetworkConfig())
+    assert apply_phone_access_default(tmp_path) is True
+    config = load_network_config(tmp_path)
+    assert config.listen_mode == "all"
+    assert config.port == 8765
+
+
+def test_phone_access_default_keeps_customized_configuration(tmp_path: Path) -> None:
+    save_network_config(tmp_path, NetworkConfig(listen_mode="local", port=9000))
+    assert apply_phone_access_default(tmp_path) is False
+    assert load_network_config(tmp_path).listen_mode == "local"
+
+
+def test_phone_access_default_runs_only_once(tmp_path: Path) -> None:
+    apply_phone_access_default(tmp_path)
+    # The household deliberately returns to loopback-only afterwards.
+    save_network_config(tmp_path, NetworkConfig())
+    assert apply_phone_access_default(tmp_path) is False
+    assert load_network_config(tmp_path).listen_mode == "local"
+
+
+def test_native_layout_applies_phone_access_default_when_enabled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DOSEHEARTH_PHONE_ACCESS_DEFAULT", "true")
+    initialize_layout(tmp_path)
+    assert load_network_config(tmp_path).listen_mode == "all"
+
+
+def test_native_layout_keeps_loopback_when_phone_access_default_disabled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DOSEHEARTH_PHONE_ACCESS_DEFAULT", "false")
+    initialize_layout(tmp_path)
+    assert load_network_config(tmp_path).listen_mode == "local"

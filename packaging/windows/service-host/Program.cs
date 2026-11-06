@@ -9,6 +9,11 @@ internal sealed class DoseHearthService : ServiceBase
     private StreamWriter? _logWriter;
     private readonly object _logLock = new();
     private bool _stopping;
+    private string _installDirectory = AppContext.BaseDirectory;
+    private string _dataDirectory = "";
+    private readonly Queue<DateTimeOffset> _recentRestarts = new();
+    private const int MaxRestartsPerWindow = 5;
+    private static readonly TimeSpan RestartWindow = TimeSpan.FromMinutes(10);
 
     public DoseHearthService()
     {
@@ -21,14 +26,13 @@ internal sealed class DoseHearthService : ServiceBase
     protected override void OnStart(string[] args)
     {
         _stopping = false;
-        string installDirectory = AppContext.BaseDirectory;
-        string executable = Path.Combine(installDirectory, "dosehearth-server.exe");
-        string dataDirectory = Path.Combine(
+        _installDirectory = AppContext.BaseDirectory;
+        _dataDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "DoseHearth"
         );
-        Directory.CreateDirectory(dataDirectory);
-        string logDirectory = Path.Combine(dataDirectory, "logs");
+        Directory.CreateDirectory(_dataDirectory);
+        string logDirectory = Path.Combine(_dataDirectory, "logs");
         Directory.CreateDirectory(logDirectory);
         string logPath = Path.Combine(logDirectory, "server.log");
         _logWriter = new StreamWriter(
@@ -37,38 +41,16 @@ internal sealed class DoseHearthService : ServiceBase
         {
             AutoFlush = true,
         };
-        WriteLog($"DoseHearth service starting child process from {installDirectory}");
+        WriteLog($"DoseHearth service starting child process from {_installDirectory}");
 
-        ProcessStartInfo startInfo = new()
-        {
-            FileName = executable,
-            Arguments = $"serve --data-dir \"{dataDirectory}\"",
-            WorkingDirectory = installDirectory,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        startInfo.Environment["DOSEHEARTH_DATA_DIR"] = dataDirectory;
+        // Firewall rules are refreshed off the SCM start path: netsh is quick,
+        // but a slow policy store must never make Windows time out the start.
+        string executable = Path.Combine(_installDirectory, "dosehearth-server.exe");
+        Task.Run(() => FirewallRules.Ensure(executable, message => WriteLog(message, "firewall")));
 
         try
         {
-            _server = new Process
-            {
-                StartInfo = startInfo,
-                EnableRaisingEvents = true,
-            };
-            _server.OutputDataReceived += (_, eventArgs) =>
-                WriteLog(eventArgs.Data, "stdout");
-            _server.ErrorDataReceived += (_, eventArgs) =>
-                WriteLog(eventArgs.Data, "stderr");
-            _server.Exited += (_, _) => HandleUnexpectedServerExit();
-            if (!_server.Start())
-            {
-                throw new InvalidOperationException("DoseHearth server process did not start.");
-            }
-            _server.BeginOutputReadLine();
-            _server.BeginErrorReadLine();
+            StartServerProcess();
         }
         catch (Exception error)
         {
@@ -94,6 +76,38 @@ internal sealed class DoseHearthService : ServiceBase
             }
             throw;
         }
+    }
+
+    private void StartServerProcess()
+    {
+        string executable = Path.Combine(_installDirectory, "dosehearth-server.exe");
+        ProcessStartInfo startInfo = new()
+        {
+            FileName = executable,
+            Arguments = $"serve --data-dir \"{_dataDirectory}\"",
+            WorkingDirectory = _installDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        startInfo.Environment["DOSEHEARTH_DATA_DIR"] = _dataDirectory;
+
+        Process server = new()
+        {
+            StartInfo = startInfo,
+            EnableRaisingEvents = true,
+        };
+        server.OutputDataReceived += (_, eventArgs) => WriteLog(eventArgs.Data, "stdout");
+        server.ErrorDataReceived += (_, eventArgs) => WriteLog(eventArgs.Data, "stderr");
+        server.Exited += (_, _) => HandleUnexpectedServerExit(server);
+        _server = server;
+        if (!server.Start())
+        {
+            throw new InvalidOperationException("DoseHearth server process did not start.");
+        }
+        server.BeginOutputReadLine();
+        server.BeginErrorReadLine();
     }
 
     protected override void OnStop() => StopServer();
@@ -123,15 +137,12 @@ internal sealed class DoseHearthService : ServiceBase
         }
     }
 
-    private void HandleUnexpectedServerExit()
+    private void HandleUnexpectedServerExit(Process exited)
     {
         int childExitCode = 1;
         try
         {
-            if (_server is not null)
-            {
-                childExitCode = _server.ExitCode;
-            }
+            childExitCode = exited.ExitCode;
         }
         catch
         {
@@ -139,11 +150,52 @@ internal sealed class DoseHearthService : ServiceBase
         }
 
         WriteLog($"DoseHearth server child exited with code {childExitCode}.");
-        if (_stopping)
+        if (_stopping || !ReferenceEquals(exited, _server))
         {
             return;
         }
 
+        // A crash (for example a transient port or file lock conflict at boot)
+        // should not leave the family without a server until someone notices.
+        // Restart a bounded number of times with backoff; only a persistent
+        // failure stops the service so the tray shows the real state.
+        DateTimeOffset now = DateTimeOffset.Now;
+        while (_recentRestarts.Count > 0 && now - _recentRestarts.Peek() > RestartWindow)
+        {
+            _recentRestarts.Dequeue();
+        }
+        if (_recentRestarts.Count < MaxRestartsPerWindow)
+        {
+            _recentRestarts.Enqueue(now);
+            int attempt = _recentRestarts.Count;
+            TimeSpan delay = TimeSpan.FromSeconds(Math.Min(60, 5 * attempt));
+            WriteLog($"Restarting DoseHearth server in {delay.TotalSeconds:0} s (attempt {attempt} of {MaxRestartsPerWindow}).");
+            Task.Delay(delay).ContinueWith(_ =>
+            {
+                if (_stopping)
+                {
+                    return;
+                }
+                try
+                {
+                    exited.Dispose();
+                    StartServerProcess();
+                }
+                catch (Exception error)
+                {
+                    WriteLog($"Restarting the DoseHearth server failed: {error.Message}");
+                    StopAfterFailure(childExitCode);
+                }
+            });
+            return;
+        }
+
+        WriteLog("DoseHearth server keeps exiting; stopping the service. See the lines above for the cause.");
+        StopAfterFailure(childExitCode);
+    }
+
+    private void StopAfterFailure(int childExitCode)
+    {
         // The SCM-visible service must not remain "Running" after the actual
         // HTTP server has died. Preserve a non-zero failure code and stop the
         // wrapper so the tray controller and operators see the real state.
@@ -186,14 +238,23 @@ internal sealed class DoseHearthService : ServiceBase
 
 internal static class Program
 {
-    private static void Main()
+    private static int Main(string[] args)
     {
+        // Invoked by the MSI (deferred, as LocalSystem) during uninstall. That
+        // context is not interactive, so check arguments before SCM dispatch.
+        if (args.Length == 1 && args[0] == "--remove-firewall-rules")
+        {
+            FirewallRules.Remove(message => Console.Error.WriteLine(message));
+            return 0;
+        }
+
         if (Environment.UserInteractive)
         {
             Console.Error.WriteLine("DoseHearth.Service is installed and controlled by Windows SCM.");
-            return;
+            return 0;
         }
 
         ServiceBase.Run(new DoseHearthService());
+        return 0;
     }
 }

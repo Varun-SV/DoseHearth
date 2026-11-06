@@ -65,6 +65,21 @@ String normalizeDoseHearthServerUrl(
   return uri.replace(path: path).toString().replaceFirst(RegExp(r'/+$'), '');
 }
 
+// Matches an explicit "scheme://" prefix. Uri parsing is not used here because
+// "my-pc.ts.net:8765" parses as scheme "my-pc.ts.net" with path "8765".
+final RegExp _explicitSchemePrefix = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://');
+
+/// Prepends `http://` when a server address was typed without a scheme, such
+/// as `192.168.1.20:8765` or `my-pc.tailnet.ts.net`. No port is invented.
+///
+/// The result still goes through [normalizeDoseHearthServerUrl], and an
+/// `http://` result still requires the explicit insecure-HTTP consent.
+String withDefaultScheme(String value) {
+  final String trimmed = value.trim();
+  if (trimmed.isEmpty || _explicitSchemePrefix.hasMatch(trimmed)) return trimmed;
+  return 'http://$trimmed';
+}
+
 class IoDoseHearthAuthApi implements DoseHearthAuthApi {
   IoDoseHearthAuthApi(
     String serverUrl, {

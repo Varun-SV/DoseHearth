@@ -10,8 +10,10 @@ internal sealed class StoredNetworkConfig
     [JsonPropertyName("schema_version")]
     public int SchemaVersion { get; set; } = 1;
 
+    // Matches the Windows server default: listen on the network so phones can
+    // connect (firewall rules limit this to Private networks and Tailscale).
     [JsonPropertyName("listen_mode")]
-    public string ListenMode { get; set; } = "local";
+    public string ListenMode { get; set; } = "all";
 
     [JsonPropertyName("listen_address")]
     public string? ListenAddress { get; set; }
@@ -47,6 +49,10 @@ internal sealed class StoredNetworkConfig
         }
     }
 
+    [JsonIgnore]
+    public bool TlsEnabled =>
+        !string.IsNullOrWhiteSpace(TlsCertificate) && !string.IsNullOrWhiteSpace(TlsPrivateKey);
+
     public string BrowserUrl()
     {
         if (!string.IsNullOrWhiteSpace(AdvertisedUrl))
@@ -54,10 +60,7 @@ internal sealed class StoredNetworkConfig
             return AdvertisedUrl!;
         }
 
-        string scheme =
-            !string.IsNullOrWhiteSpace(TlsCertificate) && !string.IsNullOrWhiteSpace(TlsPrivateKey)
-                ? "https"
-                : "http";
+        string scheme = TlsEnabled ? "https" : "http";
         string target = ListenMode == "address" && !string.IsNullOrWhiteSpace(ListenAddress)
             ? ListenAddress!
             : "127.0.0.1";

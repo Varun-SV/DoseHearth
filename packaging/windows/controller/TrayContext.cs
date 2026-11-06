@@ -1,5 +1,6 @@
-using System.Diagnostics;
 using System.Drawing;
+using System.Net;
+using System.Net.Sockets;
 using System.ServiceProcess;
 using System.Windows.Forms;
 
@@ -11,21 +12,22 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _status;
     private readonly ToolStripMenuItem _addresses;
     private readonly System.Windows.Forms.Timer _timer;
+    private bool _probing;
 
-    public TrayContext()
+    public TrayContext(bool openOnStart)
     {
         _status = new ToolStripMenuItem("Server: checking…") { Enabled = false };
-        _addresses = new ToolStripMenuItem("Detected network addresses");
+        _addresses = new ToolStripMenuItem("Phone addresses");
 
         ContextMenuStrip menu = new();
         menu.Items.Add(_status);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Open DoseHearth", null, (_, _) => OpenDoseHearth());
-        menu.Items.Add("Network settings…", null, (_, _) => ShowNetworkSettings());
         menu.Items.Add(_addresses);
+        menu.Items.Add("Network settings…", null, (_, _) => ShowNetworkSettings());
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Restart server", null, (_, _) => LaunchElevated("--restart-service"));
-        menu.Items.Add("View logs", null, (_, _) => OpenLogs());
+        menu.Items.Add("Restart server", null, (_, _) => Launcher.LaunchElevated("--restart-service"));
+        menu.Items.Add("View logs", null, (_, _) => Launcher.OpenLogs());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit controller", null, (_, _) => ExitThread());
         menu.Opening += (_, _) => RefreshAddressMenu();
@@ -44,49 +46,109 @@ internal sealed class TrayContext : ApplicationContext
         _timer.Start();
         RefreshStatus();
         RefreshAddressMenu();
+
+        if (openOnStart)
+        {
+            OpenDoseHearth();
+        }
     }
 
-    private void RefreshStatus()
+    private async void RefreshStatus()
     {
+        if (_probing)
+        {
+            return;
+        }
+        _probing = true;
         try
         {
-            using ServiceController service = new("DoseHearth");
-            service.Refresh();
-            _status.Text = $"Server: {service.Status}";
+            ServiceControllerStatus? status = Launcher.ServiceStatus();
+            if (status is null)
+            {
+                _status.Text = "Server: unavailable";
+                return;
+            }
+            if (status != ServiceControllerStatus.Running)
+            {
+                _status.Text = $"Server: {status}";
+                return;
+            }
+            bool ready = await Readiness.IsReadyAsync(StoredNetworkConfig.Load().BrowserUrl());
+            _status.Text = ready ? "Server: running" : "Server: starting…";
         }
         catch
         {
             _status.Text = "Server: unavailable";
+        }
+        finally
+        {
+            _probing = false;
         }
     }
 
     private void RefreshAddressMenu()
     {
         _addresses.DropDownItems.Clear();
-        List<(string Name, string Address)> entries = NetworkAddresses.Detect();
+        StoredNetworkConfig config = StoredNetworkConfig.Load();
+        if (config.ListenMode == "local")
+        {
+            _addresses.DropDownItems.Add(new ToolStripMenuItem(
+                "Phones cannot connect: the server only accepts this PC")
+            {
+                Enabled = false,
+            });
+            _addresses.DropDownItems.Add(
+                "Change in Network settings…",
+                null,
+                (_, _) => ShowNetworkSettings()
+            );
+            return;
+        }
+
+        string scheme = config.TlsEnabled ? "https" : "http";
+        List<(string Label, string Url)> entries = new();
+        if (!string.IsNullOrWhiteSpace(config.AdvertisedUrl))
+        {
+            entries.Add(("Advertised", config.AdvertisedUrl!.TrimEnd('/')));
+        }
+        foreach ((string name, string address) in NetworkAddresses.Detect())
+        {
+            if (!IPAddress.TryParse(address, out IPAddress? ip) ||
+                ip.AddressFamily != AddressFamily.InterNetwork)
+            {
+                // IPv6 addresses are long and rarely what a phone needs.
+                continue;
+            }
+            if (config.ListenMode == "address" && address != config.ListenAddress)
+            {
+                continue;
+            }
+            string label = NetworkAddresses.IsTailscale(name, ip) ? "Tailscale (works away from home)" : name;
+            entries.Add((label, $"{scheme}://{address}:{config.Port}"));
+        }
+
         if (entries.Count == 0)
         {
-            _addresses.DropDownItems.Add(new ToolStripMenuItem("No active non-loopback addresses")
+            _addresses.DropDownItems.Add(new ToolStripMenuItem("No network connection found")
             {
                 Enabled = false,
             });
             return;
         }
 
-        foreach ((string name, string address) in entries)
+        _addresses.DropDownItems.Add(new ToolStripMenuItem("Click an address to copy it for the phone app")
         {
-            ToolStripMenuItem item = new($"{name} — {address}");
+            Enabled = false,
+        });
+        foreach ((string label, string url) in entries)
+        {
+            ToolStripMenuItem item = new($"{url}   ({label})");
             item.Click += (_, _) =>
             {
                 try
                 {
-                    Clipboard.SetText(address);
-                    _icon.ShowBalloonTip(
-                        1800,
-                        "DoseHearth",
-                        $"Copied {address}",
-                        ToolTipIcon.Info
-                    );
+                    Clipboard.SetText(url);
+                    _icon.ShowBalloonTip(1800, "DoseHearth", $"Copied {url}", ToolTipIcon.Info);
                 }
                 catch
                 {
@@ -97,56 +159,16 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
-    private static void OpenDoseHearth()
+    private async void OpenDoseHearth()
     {
-        OpenUrl(StoredNetworkConfig.Load().BrowserUrl());
+        await Launcher.OpenWhenReadyAsync(message =>
+            _icon.ShowBalloonTip(4000, "DoseHearth", message, ToolTipIcon.Info));
     }
 
     private static void ShowNetworkSettings()
     {
         using NetworkSettingsForm form = new();
         form.ShowDialog();
-    }
-
-    private static void OpenLogs()
-    {
-        Directory.CreateDirectory(Paths.LogsDirectory);
-        Process.Start(new ProcessStartInfo(Paths.LogsDirectory) { UseShellExecute = true });
-    }
-
-    private static void OpenUrl(string url)
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-        }
-        catch (Exception error)
-        {
-            MessageBox.Show(
-                $"Could not open {url}.{Environment.NewLine}{Environment.NewLine}{error.Message}",
-                "DoseHearth",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error
-            );
-        }
-    }
-
-    private static void LaunchElevated(string arguments)
-    {
-        try
-        {
-            Process.Start(
-                new ProcessStartInfo(Application.ExecutablePath, arguments)
-                {
-                    UseShellExecute = true,
-                    Verb = "runas",
-                }
-            );
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            // UAC was cancelled.
-        }
     }
 
     protected override void ExitThreadCore()
