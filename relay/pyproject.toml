@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dosehearth-push-relay"
-version = "0.2.0"
+version = "0.3.0"
 description = "Opaque Android/iOS wake relay for DoseHearth"
 requires-python = ">=3.12"
 dependencies = [

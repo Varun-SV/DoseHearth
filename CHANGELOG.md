@@ -6,9 +6,49 @@ The format follows the principles of Keep a Changelog, and release versions use 
 
 ## Unreleased
 
-## 0.2.0 - Unreleased
+## 0.3.0 - 2026-11-07
+
+Version 0.2.0 was prepared but never published (its release run could not
+start), so 0.3.0 ships both the 0.2.0 fixes below and the changes that followed.
+
+### Added
+- 3D interactive welcome flow in the web app: household setup is a guided
+  four-step flow (Household, You, Sign-in, Review) and sign-in shares the same
+  lazily loaded three.js scene, with flat fallbacks for missing WebGL and
+  reduced motion.
+- Scroll-driven 3D landing page for the documentation site, with a static
+  fallback.
+- Family setup guide (Windows server, Android phones, Tailscale for away from
+  home).
+- Manual "Family build" workflow that builds only the Android APK and the
+  Windows x64 MSI.
+
+### Changed
+- Windows installs listen on the network by default, once, so household phones
+  can connect. The service maintains program-scoped firewall rules limited to
+  Private/Domain networks and Tailscale addresses; uninstall removes them, and a
+  later local-only choice is kept.
+- The Windows tray lists copyable phone addresses (`http://IP:port`), marks the
+  Tailscale address, and offers the advertised or hostname address where set.
+- The Android server field starts empty with a LAN/Tailscale hint, accepts
+  addresses typed without `http://` (insecure-HTTP consent still required), and
+  explains how to fix an unreachable server.
+- Release and family builds share one rising build number
+  (`1000 + commit count`), so Windows and Android upgrades always apply.
 
 ### Fixed
+- The Windows tray waits for the server before opening the browser, offers to
+  start a stopped service, and explains timeouts with a link to the logs. The
+  installer's finish step opens DoseHearth once it is ready.
+- The Windows service restarts a crashed server with bounded backoff instead of
+  stopping at the first exit, and never leaves a server running after the
+  service stops.
+
+### Security
+- Web toolchain updated (vite 8.3.5, vitest 4.1.12, patched source-map-js) to
+  clear high and moderate advisories.
+
+### Fixed (prepared for 0.2.0)
 - Native SQLite upgrades preserve dependent household records while rebuilding
   parent tables, check foreign-key integrity, and restore enforcement on failure.
 - Windows and frozen native runtimes include IANA timezone data for fresh setup,
@@ -20,7 +60,7 @@ The format follows the principles of Keep a Changelog, and release versions use 
 - Native startup refuses an already damaged household directory with explicit
   pre-upgrade backup recovery guidance instead of offering a second setup.
 
-### Validation
+### Validation (prepared for 0.2.0)
 - Native smoke checks load the bundled JavaScript/CSS and perform non-UTC setup
   with no system timezone database. Regression coverage upgrades a populated
   0.1.5 schema and retains its profile, stock, schedules, and historical dose action.
