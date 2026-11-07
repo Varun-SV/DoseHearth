@@ -96,11 +96,12 @@ When reporting a problem, remove tokens, passwords, hostnames, prescription text
 
 ## Windows upgrade recovery
 
-Version 0.2.0 repairs the upgrade path from 0.1.5. It preserves the Windows
-service's state in `%ProgramData%\DoseHearth`, bundles the timezone database,
-and keeps the tray controller registered for sign-in. The interactive installer's
-Finish page offers to start the tray immediately; silent installs start the
-service, and the tray starts from the Start menu or at the next sign-in.
+Version 0.3.0 repairs the upgrade path from 0.1.5 (these fixes were prepared as
+0.2.0, which was never published). It preserves the Windows service's state in
+`%ProgramData%\DoseHearth`, bundles the timezone database, and keeps the tray
+controller registered for sign-in. The interactive installer's Finish page opens
+DoseHearth once the server answers; silent installs start the service, and the
+tray starts from the Start menu or at the next sign-in.
 
 If an earlier upgrade already made profiles or schedules disappear, installing
 new code cannot recreate deleted records. Keep the existing state and backups.
@@ -127,6 +128,6 @@ Start-Service DoseHearth
 
 A manager-configured portable snapshot instead requires its original passphrase
 through `--passphrase-file`. Restore keeps a recovery copy of the replaced
-SQLite database. Version 0.2.0 then migrates the restored state through the fixed
+SQLite database. Version 0.3.0 then migrates the restored state through the fixed
 upgrade path. If both the original state and its backups/master key were deleted,
 those records cannot be recovered by an application update.
