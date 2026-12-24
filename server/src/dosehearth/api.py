@@ -273,6 +273,7 @@ app.add_middleware(
         "X-CSRF-Token",
         "X-DoseHearth-Client",
         "X-DoseHearth-Filename",
+        "X-DoseHearth-Filename-UTF8",
         "X-DoseHearth-Document-Type",
     ],
 )

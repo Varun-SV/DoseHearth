@@ -23,28 +23,28 @@ type TaskKey = "ocr_model" | "vision_model" | "text_model";
 const TASKS: { key: TaskKey; title: string; description: string; placeholder: string }[] = [
   {
     key: "ocr_model",
-    title: "OCR assistance",
+    title: "Image transcription",
     description:
-      "Optional AI second pass for difficult text. Conventional/local OCR remains the first fallback.",
+      "Choose an image-capable model to copy visible text from a JPEG or PNG.",
     placeholder: "Optional OCR-capable model",
   },
   {
     key: "vision_model",
-    title: "Vision / document model",
+    title: "Image to fields",
     description:
-      "For difficult layouts, handwriting, tables, and document regions that need visual context.",
+      "Choose a vision model with structured JSON output to propose fields directly from a JPEG or PNG.",
     placeholder: "Vision-language model id",
   },
   {
     key: "text_model",
-    title: "Text / normalization model",
+    title: "Text to fields",
     description:
-      "For structured extraction and normalization after source text has been captured.",
+      "Use a text model with structured JSON output for phone text, server OCR or text files.",
     placeholder: "Text model id",
   },
 ];
 
-export function AiProviderSection() {
+export function AiProviderSection({ onSaved }: { onSaved?: (value: AiSettings) => void }) {
   const [settings, setSettings] = useState<AiSettings | null>(null);
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -87,7 +87,7 @@ export function AiProviderSection() {
     };
   }, []);
 
-  const modelOptions = useMemo(() => catalogue?.models ?? [], [catalogue]);
+  const modelOptions = catalogue?.base_url === baseUrl.trim() ? catalogue.models : [];
   const hasUnsavedChanges = useMemo(
     () =>
       settings
@@ -129,7 +129,7 @@ export function AiProviderSection() {
     else setTextModel(value);
   }
 
-  async function save() {
+  async function save(discover = false) {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -144,9 +144,11 @@ export function AiProviderSection() {
         request_timeout_seconds: timeoutSeconds,
       });
       apply(next);
-      setCatalogue(null);
+      onSaved?.(next);
+      if (next.base_url !== settings?.base_url || apiKey.trim() || clearApiKey) setCatalogue(null);
       setConnection("Not tested after the latest save");
       setNotice("AI settings saved on the household server.");
+      if (discover && next.configured) await discoverModels(next);
     } catch (caught) {
       setError(messageOf(caught));
     } finally {
@@ -173,20 +175,24 @@ export function AiProviderSection() {
     }
   }
 
-  async function discoverModels() {
-    if (!canProbeSavedConfiguration) return;
+  async function discoverModels(saved = settings) {
+    if (!saved?.configured) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       const next = await api.discoverAiModels();
+      if (next.base_url !== saved.base_url) throw new Error("The saved endpoint changed. Refresh settings and try again.");
       setCatalogue(next);
+      setConnection("Connected · " + next.models.length + " models");
       setNotice(
         next.models.length
           ? `Discovered ${next.models.length} model${next.models.length === 1 ? "" : "s"}.`
-          : "The endpoint responded successfully but returned no model ids. You can still enter model ids manually.",
+          : "No local models found. Install or load a model on the provider, then refresh. You can also enter a model ID manually.",
       );
     } catch (caught) {
+      setCatalogue(null);
+      setConnection("Discovery failed");
       setError(messageOf(caught));
     } finally {
       setBusy(false);
@@ -199,6 +205,10 @@ export function AiProviderSection() {
         <p className="set-loading">{error ?? "Loading AI provider settings…"}</p>
       </div>
     );
+  }
+
+  if (!settings.provider_allowed) {
+    return <p className="set-alert notice">Multi-household servers restrict model endpoints. You can use server OCR, phone OCR and manual review in Records.</p>;
   }
 
   const connectionStatus =
@@ -229,7 +239,7 @@ export function AiProviderSection() {
       <div className="set-split">
         <SettingsCard
           title="OpenAI-compatible endpoint"
-          description="Any endpoint implementing the conventional /models route — a local runner such as Ollama, LM Studio, or vLLM, or a hosted provider."
+          description="The server connects to a private network or loopback address. Use a trusted runner with cloud forwarding turned off."
           capability="configurable"
           aside={
             <span className="set-chip violet">
@@ -237,6 +247,14 @@ export function AiProviderSection() {
             </span>
           }
         >
+          <div className="set-actions tight">
+            {([["Ollama", 11434], ["LM Studio", 1234]] as const).map(([name, port]) => (
+              <button type="button" className="set-button" key={port} disabled={busy}
+                onClick={() => { setBaseUrl("http://127.0.0.1:" + port + "/v1"); setTimeoutSeconds(90); }}>
+                {name} on this server
+              </button>
+            ))}
+          </div>
           <label className="set-field">
             <span>Base URL</span>
             <input
@@ -249,8 +267,8 @@ export function AiProviderSection() {
               spellCheck={false}
             />
             <small>
-              Use the API root that exposes <code>/models</code>. Credentials, query strings,
-              and fragments in the URL are rejected.
+              Use the API root ending in <code>/v1</code>. In Docker, use the host address
+              reachable from the container, such as <code>host.docker.internal</code> on Docker Desktop.
             </small>
           </label>
 
@@ -374,11 +392,15 @@ export function AiProviderSection() {
             <button
               className="set-button primary"
               type="button"
-              disabled={busy}
+              disabled={busy || (!baseUrl.trim() && !settings.configured)}
               onClick={() => void save()}
             >
               Save configuration
             </button>
+            {hasUnsavedChanges && baseUrl.trim() && (
+              <button type="button" className="set-button" disabled={busy}
+                onClick={() => void save(true)}>Save &amp; discover models</button>
+            )}
             <button
               className="set-button"
               type="button"
@@ -396,7 +418,7 @@ export function AiProviderSection() {
               Refresh models
             </button>
           </div>
-          <p className="set-inline-status">
+          <p className="set-inline-status" role="status">
             <strong>Status:</strong> {connectionStatus}
           </p>
         </SettingsCard>
@@ -424,22 +446,26 @@ export function AiProviderSection() {
 
       <SettingsCard
         title="Task model profiles"
-        description="Use a different model per stage, or reuse one model id where that is appropriate."
+        description="Assign only the tasks you need. Discovery lists IDs. Check image support in your runner before assigning a model."
         capability="configurable"
         aside={catalogue ? <span className="set-chip violet">{catalogue.models.length} discovered</span> : undefined}
       >
-        <datalist id="ai-model-options">
-          {modelOptions.map((model) => (
-            <option key={model} value={model} />
-          ))}
-        </datalist>
         <div className="set-model-grid">
           {TASKS.map((task) => (
-            <label className="set-model" key={task.key}>
+            <div className="set-model" key={task.key}>
               <strong>{task.title}</strong>
               <span>{task.description}</span>
+              {modelOptions.length > 0 && (
+                <select aria-label={task.title + " discovered models"} disabled={busy}
+                  value={modelOptions.includes(modelValue(task.key)) ? modelValue(task.key) : ""}
+                  onChange={event => setModelValue(task.key, event.target.value)}>
+                  <option value="">Choose a model</option>
+                  {modelOptions.map(model => <option key={model} value={model}>{model}</option>)}
+                </select>
+              )}
               <input
-                list="ai-model-options"
+                aria-label={task.title + " model ID"}
+                disabled={busy}
                 value={modelValue(task.key)}
                 onChange={(event) => setModelValue(task.key, event.target.value)}
                 placeholder={task.placeholder}
@@ -447,20 +473,27 @@ export function AiProviderSection() {
                 autoCorrect="off"
                 spellCheck={false}
               />
-            </label>
+              {modelOptions.length > 0 && modelValue(task.key) && !modelOptions.includes(modelValue(task.key)) &&
+                <small className="field-warning">This ID was not in the last discovery result. Check it before saving.</small>}
+            </div>
           ))}
+        </div>
+        <div className="set-actions">
+          <button type="button" className="set-button primary"
+            disabled={busy || !baseUrl.trim() || !hasUnsavedChanges} onClick={() => void save()}>
+            Save model assignments
+          </button>
         </div>
       </SettingsCard>
 
       <SettingsCard
         title="Document capture and extraction"
         capability="configurable"
-        description="The document workstation uses local OCR first and can optionally request structured proposals here."
+        description="Managers choose how to process each document in Records."
       >
         <p className="set-prose">
-          Upload encrypted originals from Records & sharing. Local OCR records source regions,
-          engine provenance, and warnings. When a structured model is enabled, only document text
-          and the configured request are sent to that operator-selected endpoint.
+          Image transcription and image extraction send the original JPEG or PNG to this endpoint.
+          Text extraction sends only the selected text. Server OCR alone makes no model request.
         </p>
         <p className="set-prose">
           Provider failure falls back to conventional/local OCR wherever it can safely continue.

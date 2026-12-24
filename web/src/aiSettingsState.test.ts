@@ -4,6 +4,8 @@ import type { AiSettings } from "./api";
 import { hasUnsavedAiSettings, type AiSettingsDraft } from "./aiSettingsState";
 
 const SETTINGS: AiSettings = {
+  provider_allowed: true,
+  local_ocr_media_types: ["text/plain"],
   provider: "openai_compatible",
   configured: true,
   base_url: "http://127.0.0.1:11434/v1",

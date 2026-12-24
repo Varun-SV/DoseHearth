@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   ApiError,
   api,
+  type AiSettings,
+  type ExtractionOptions,
   type DocumentRecord,
   type ExtractedField,
   type FhirImport,
@@ -15,9 +17,14 @@ import {
   type ShareCreated,
   type ShareSummary,
 } from "./api";
-import { Dialog } from "./forms";
+import { AddMedicationDialog, Dialog } from "./forms";
+import { AiProviderSection } from "./SettingsAi";
+import { ScanControls } from "./ScanControls";
+import { PrescriptionTiming } from "./PrescriptionTiming";
+import { reviewedSchedule, scheduleSummary } from "./prescription";
 import { canLoadDocumentCollections } from "./domain";
 import { AddRegimenDialog } from "./RegimenForm";
+import "./records.css";
 
 type RecordsTab = "documents" | "sharing" | "fhir";
 
@@ -33,16 +40,6 @@ function profileName(profiles: Profile[], id: string): string {
 function displayValue(value: unknown): string {
   if (typeof value === "string") return value;
   return JSON.stringify(value, null, 2);
-}
-
-function parseReviewedValue(value: string): unknown {
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  try {
-    return JSON.parse(trimmed) as unknown;
-  } catch {
-    return value;
-  }
 }
 
 export function Records({
@@ -72,7 +69,7 @@ export function Records({
         Imports and extraction create review drafts. Nothing changes an active regimen until a
         manager approves the source and activates a previewed schedule.
       </div>
-      <div className="records-tabs" role="tablist" aria-label="Records workspace">
+      <div className="records-tabs" role="group" aria-label="Records workspace">
         <button type="button" className={tab === "documents" ? "active" : ""} onClick={() => setTab("documents")}>Documents & prescriptions</button>
         {canManage && (
           <button type="button" className={tab === "sharing" ? "active" : ""} onClick={() => setTab("sharing")}>Emergency sharing</button>
@@ -126,6 +123,9 @@ function DocumentsPanel({
   const [prescriptions, setPrescriptions] = useState<PrescriptionVersion[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [fields, setFields] = useState<ExtractedField[]>([]);
+  const [ai, setAi] = useState<AiSettings | null>(null);
+  const [configure, setConfigure] = useState(false);
+  const [loadingFields, setLoadingFields] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [working, setWorking] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -135,8 +135,16 @@ function DocumentsPanel({
     documentUploadProfileIds.includes(profile.id),
   );
   const canUpload = uploadProfiles.length > 0;
+  useEffect(() => {
+    if (!canManage || configure) return;
+    let current = true;
+    void api.aiSettings()
+      .then(value => { if (current) setAi(value); })
+      .catch(caught => { if (current) setError(messageOf(caught)); });
+    return () => { current = false; };
+  }, [canManage, configure]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (preferredId?: string) => {
     if (!canLoadDocumentCollections(canView, canManage)) {
       setDocuments([]);
       setPrescriptions([]);
@@ -149,7 +157,10 @@ function DocumentsPanel({
     ]);
     setDocuments(nextDocuments);
     setPrescriptions(nextPrescriptions);
-    setSelectedId((current) => current ?? nextDocuments[0]?.id ?? null);
+    setSelectedId(current => {
+      if (preferredId && nextDocuments.some(doc => doc.id === preferredId)) return preferredId;
+      return nextDocuments.some(doc => doc.id === current) ? current : nextDocuments[0]?.id ?? null;
+    });
   }, [canView, canManage]);
 
   useEffect(() => {
@@ -157,16 +168,28 @@ function DocumentsPanel({
   }, [load]);
 
   useEffect(() => {
+    let current = true;
+    setFields([]);
     if (!selectedId) {
-      setFields([]);
+      setLoadingFields(false);
       return;
     }
+    setLoadingFields(true);
     void api.documentFields(selectedId)
-      .then(setFields)
-      .catch((caught) => setError(messageOf(caught)));
+      .then(next => { if (current) setFields(next); })
+      .catch(caught => { if (current) setError(messageOf(caught)); })
+      .finally(() => { if (current) setLoadingFields(false); });
+    return () => { current = false; };
   }, [selectedId]);
 
   const selected = documents.find((document) => document.id === selectedId) ?? null;
+  const selectedFields = fields.filter(field => field.document_id === selectedId);
+  const reviewed = selectedFields.filter(field => ["confirmed", "corrected"].includes(field.review_status));
+  const missing = REQUIRED_FIELDS.filter(([key]) => !reviewed.some(field => field.field_key === key));
+  const pending = selectedFields.filter(field => field.review_status === "pending" && field.field_key !== "document_text");
+  const wrongSubject = selected && reviewed.some(field => field.field_key === "subject" &&
+    String(field.reviewed_value).trim().toLowerCase() !== profileName(profiles, selected.profile_id).trim().toLowerCase());
+  const approvedSchedule = reviewedSchedule(activation?.reviewed_fields.schedule);
 
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -186,9 +209,8 @@ function DocumentsPanel({
         String(form.get("locale") || "").trim() || null,
         file,
       );
-      await load();
-      setSelectedId(document.id);
-      setNotice("Encrypted original stored. Run local OCR or enter reviewed fields manually.");
+      await load(document.id);
+      setNotice(canManage ? "Original stored. Choose a scan method or enter fields below." : "Original stored for manager review.");
       formElement.reset();
     } catch (caught) {
       setError(messageOf(caught));
@@ -197,19 +219,21 @@ function DocumentsPanel({
     }
   }
 
-  async function extract(document: DocumentRecord) {
+  async function extract(document: DocumentRecord, options: ExtractionOptions | null) {
     setWorking(document.id);
     setError(null);
-    setNotice("Running local OCR and creating review proposals…");
+    setNotice("Processing the document for review…");
     try {
-      const run = await api.extractDocument(document.id, true, document.locale);
+      const run = await api.extractDocument(document.id, options);
       await load();
       setFields(await api.documentFields(document.id));
-      setNotice(
-        run.status === "succeeded"
-          ? `Extraction completed with ${run.engine}. Review every field below.`
-          : `Extraction failed: ${run.error_detail ?? run.error_code ?? "unknown error"}`,
-      );
+      if (run.status === "succeeded") {
+        setNotice(run.error_detail ? run.error_detail + " OCR text is available below." :
+          "Scan completed with " + (run.model_id ?? run.engine) + ". Check the original and review each field.");
+      } else {
+        setNotice(null);
+        setError(run.error_detail ?? "Scan failed. Check your settings or enter the fields manually.");
+      }
     } catch (caught) {
       setError(messageOf(caught));
       setNotice(null);
@@ -259,7 +283,28 @@ function DocumentsPanel({
 
   return (
     <div className="records-stack">
-      {(canUpload || canManage) && (
+      {canManage && (
+        <section className="panel padded scan-settings">
+          <div className="panel-heading">
+            <div>
+              <h2>Prescription scanning</h2>
+              <p className="section-copy">{!ai ? "Checking the server…" :
+                !ai.provider_allowed ? "Multi-household mode supports local OCR and manual review." :
+                !ai.configured ? "No model provider configured. You can still upload and review documents." :
+                [ai.vision_model && "Image · " + ai.vision_model, ai.ocr_model && "Transcription · " + ai.ocr_model,
+                  ai.text_model && "Text · " + ai.text_model].filter(Boolean).join("  /  ") ||
+                  "Provider saved. Choose a model for a scanning task."}</p>
+            </div>
+            {ai?.provider_allowed !== false && <button type="button" aria-expanded={configure}
+              className="primary-button small" disabled={working != null} onClick={() => setConfigure(!configure)}>
+              {configure ? "Back to documents" : "Configure models"}
+            </button>}
+          </div>
+          {configure && <AiProviderSection onSaved={setAi} />}
+        </section>
+      )}
+      {canManage && !canUpload && <p className="empty-state">Open Profiles to add a profile before uploading a prescription.</p>}
+      {canUpload && (
         <section className="panel padded">
           <div className="panel-heading"><div><p className="eyebrow">Immutable source</p><h2>Upload a document</h2><p className="section-copy">PDF, image, HEIC, or UTF-8 text is encrypted before it reaches disk. The source digest is bound to every review version.</p></div></div>
           <form className="dialog-form records-upload" onSubmit={(event) => void upload(event)}>
@@ -271,7 +316,7 @@ function DocumentsPanel({
               <label>Locale (optional)<input name="locale" placeholder="en-IN" /></label>
               <label>Original file<input name="document" type="file" accept="application/pdf,image/png,image/jpeg,image/tiff,image/heic,image/heif,text/plain" required /></label>
             </div>
-            <div className="dialog-actions"><button className="primary-button" disabled={uploading}>{uploading ? "Encrypting and uploading…" : "Upload encrypted original"}</button></div>
+            <div className="dialog-actions"><button className="primary-button" disabled={uploading || working != null}>{uploading ? "Encrypting and uploading…" : "Upload encrypted original"}</button></div>
           </form>
         </section>
       )}
@@ -284,9 +329,10 @@ function DocumentsPanel({
           <div className="panel-heading"><div><p className="eyebrow">Human review queue</p><h2>Documents</h2></div></div>
           {documents.length === 0 ? <p className="empty-state">No documents uploaded yet.</p> : (
             <div className="document-layout">
-              <div className="document-list" role="list">
+              <div className="document-list" role="group" aria-label="Uploaded documents">
                 {documents.map((document) => (
-                  <button key={document.id} type="button" className={selectedId === document.id ? "active" : ""} onClick={() => setSelectedId(document.id)}>
+                  <button key={document.id} type="button" disabled={working != null || uploading} aria-pressed={selectedId === document.id}
+                    className={selectedId === document.id ? "active" : ""} onClick={() => { setSelectedId(document.id); setError(null); setNotice(null); }}>
                     <strong>{document.original_filename}</strong>
                     <small>{profileName(profiles, document.profile_id)} · {document.document_type.replaceAll("_", " ")} · {document.status}</small>
                   </button>
@@ -298,14 +344,28 @@ function DocumentsPanel({
                     <div><strong>{selected.original_filename}</strong><small>{selected.media_type} · {(selected.size_bytes / 1024).toFixed(1)} KiB · SHA-256 {selected.sha256.slice(0, 12)}…</small></div>
                     <span className="panel-actions">
                       <a href={api.documentContentUrl(selected.id)} target="_blank" rel="noreferrer">Open original</a>
-                      {canManage && (
-                        <button type="button" disabled={working != null} onClick={() => void extract(selected)}>{working === selected.id ? "Working…" : "Run local OCR"}</button>
-                      )}
                     </span>
                   </div>
-                  <FieldReviewList document={selected} fields={fields} onChanged={setFields} onError={setError} canManage={canManage} canUpload={documentUploadProfileIds.includes(selected.profile_id)} />
+                  {["image/jpeg", "image/png"].includes(selected.media_type) &&
+                    <details className="source-preview"><summary>View original image here</summary>
+                      <img src={api.documentContentUrl(selected.id)} alt={"Original for " + profileName(profiles, selected.profile_id)} />
+                    </details>}
+                  {canManage && ai && !configure && <ScanControls key={selected.id + ai.updated_at}
+                    document={selected} settings={ai} fields={selectedFields} busy={working != null || uploading || loadingFields}
+                    onScan={options => void extract(selected, options)} />}
+                  {canManage && selected.document_type === "prescription" && !loadingFields &&
+                    <p className="review-progress" role="status">{missing.length ?
+                      "Still to review · " + missing.map(([, label]) => label).join(", ") + "." :
+                      pending.length ? "Review or reject the remaining proposals before creating a draft." : "All five required fields reviewed."}
+                      {wrongSubject && " The reviewed subject differs from the profile. Verify the original and filing profile."}
+                      {" "}Check that the subject matches {profileName(profiles, selected.profile_id)}.</p>}
+                  {loadingFields ? <p role="status">Loading fields…</p> :
+                    <FieldReviewList key={selected.id} document={selected} fields={selectedFields}
+                      disabled={working != null || uploading} busy={working} setBusy={setWorking}
+                      onChanged={setFields} onError={setError}
+                      canManage={canManage} canUpload={documentUploadProfileIds.includes(selected.profile_id)} />}
                   {canManage && selected.document_type === "prescription" && (
-                    <div className="dialog-actions"><button className="primary-button" type="button" disabled={working != null} onClick={() => void createDraft(selected.id)}>Create prescription draft from reviewed fields</button></div>
+                    <div className="dialog-actions"><button className="primary-button" type="button" disabled={uploading || loadingFields || working != null || missing.length > 0 || pending.length > 0 || !!wrongSubject} onClick={() => void createDraft(selected.id)}>Create prescription draft from reviewed fields</button></div>
                   )}
                 </div>
               )}
@@ -323,11 +383,17 @@ function DocumentsPanel({
                 <tr key={item.id}>
                   <td>{profileName(profiles, item.profile_id)}</td>
                   <td>v{item.version_number}</td>
-                  <td><strong>{String(item.reviewed_fields.medication_exact_wording ?? "—")}</strong><small>{String(item.reviewed_fields.dose_quantity ?? "—")} {String(item.reviewed_fields.dose_unit ?? "")}</small></td>
+                  <td><strong>{String(item.reviewed_fields.medication_exact_wording ?? "—")}</strong>
+                    <small>{String(item.reviewed_fields.dose_quantity ?? "—")} {String(item.reviewed_fields.dose_unit ?? "")}</small>
+                    <small>{timingLabel(item.reviewed_fields.schedule)}</small>
+                    <small>Subject · {String(item.reviewed_fields.subject ?? "")}</small>
+                    {item.reviewed_fields.instructions_as_written != null && <small>{String(item.reviewed_fields.instructions_as_written)}</small>}
+                    <a href={api.documentContentUrl(item.document_id)} target="_blank" rel="noreferrer">Check original</a>
+                  </td>
                   <td>{item.status}</td>
                   <td className="row-actions">
                     {item.status === "draft" && <button type="button" disabled={working != null} onClick={() => void approve(item.id)}>Approve</button>}
-                    {item.status === "approved" && <button className="primary-button small" type="button" onClick={() => setActivation(item)}>Build & activate</button>}
+                    {item.status === "approved" && <button className="primary-button small" type="button" disabled={working != null || uploading} onClick={() => setActivation(item)}>Build & activate</button>}
                   </td>
                 </tr>
               ))}
@@ -336,8 +402,12 @@ function DocumentsPanel({
         </section>
       )}
 
-      {activation && matchingMedication && (
+      {activation && !approvedSchedule && <Dialog title="Review the schedule again" onClose={() => setActivation(null)}>
+        This version has no usable timing rule. Save a reviewed schedule on the source document and create a new version.
+      </Dialog>}
+      {activation && approvedSchedule && matchingMedication && (
         <AddRegimenDialog
+          approvedSchedule={approvedSchedule}
           profiles={profiles}
           medications={medications}
           anchors={anchors}
@@ -357,14 +427,17 @@ function DocumentsPanel({
           }}
         />
       )}
-      {activation && !matchingMedication && (
-        <Dialog title="Medication record required" onClose={() => setActivation(null)}>
-          <p>The approved wording is <strong>{String(activation.reviewed_fields.medication_exact_wording ?? "")}</strong>. Add a medication with that exact wording first; DoseHearth will not silently bind an approval to a different medicine.</p>
-          <div className="dialog-actions"><button type="button" onClick={() => setActivation(null)}>Close</button></div>
-        </Dialog>
+      {activation && approvedSchedule && !matchingMedication && (
+        <AddMedicationDialog approvedWording={String(activation.reviewed_fields.medication_exact_wording)}
+          onClose={() => setActivation(null)} onDone={() => void onChanged()} />
       )}
     </div>
   );
+}
+
+function timingLabel(value: unknown) {
+  const schedule = reviewedSchedule(value);
+  return schedule ? scheduleSummary(schedule) : "Review timing again before activation";
 }
 
 const REQUIRED_FIELDS = [
@@ -378,6 +451,9 @@ const REQUIRED_FIELDS = [
 function FieldReviewList({
   document,
   fields,
+  disabled,
+  busy,
+  setBusy,
   onChanged,
   onError,
   canManage,
@@ -385,6 +461,9 @@ function FieldReviewList({
 }: {
   document: DocumentRecord;
   fields: ExtractedField[];
+  disabled: boolean;
+  busy: string | null;
+  setBusy: (id: string | null) => void;
   onChanged: (fields: ExtractedField[]) => void;
   onError: (error: string | null) => void;
   canManage: boolean;
@@ -392,7 +471,6 @@ function FieldReviewList({
 }) {
   const [addingKey, setAddingKey] = useState("");
   const [addingValue, setAddingValue] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
 
   async function reload() {
     onChanged(await api.documentFields(document.id));
@@ -406,7 +484,7 @@ function FieldReviewList({
       await api.addDocumentField(document.id, {
         field_key: addingKey,
         raw_text: addingValue,
-        candidate: parseReviewedValue(addingValue),
+        candidate: addingValue.trim(),
       });
       setAddingKey("");
       setAddingValue("");
@@ -421,19 +499,22 @@ function FieldReviewList({
   return (
     <div className="field-review-list">
       {fields.map((field) => (
-        <FieldReviewRow key={field.id} documentId={document.id} field={field} disabled={busy != null} onBusy={setBusy} onChanged={reload} onError={onError} canManage={canManage} />
+        <FieldReviewRow key={field.id + field.reviewed_at} documentId={document.id} field={field}
+          prescription={document.document_type === "prescription"} disabled={disabled}
+          onBusy={setBusy} onChanged={reload} onError={onError} canManage={canManage} />
       ))}
       {(canUpload || canManage) && (
-        <form className="manual-field" onSubmit={(event) => void add(event)}>
-          <label>Reviewed field
-            <select value={addingKey} onChange={(event) => setAddingKey(event.target.value)} required>
+        <form className="manual-field dialog-form" onSubmit={(event) => void add(event)}>
+          <strong>Enter a missing field</strong>
+          <label>Field
+            <select disabled={disabled} value={addingKey} onChange={(event) => setAddingKey(event.target.value)} required>
               <option value="">Choose a field</option>
               {REQUIRED_FIELDS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
               <option value="instructions_as_written">Instructions exactly as written</option>
             </select>
           </label>
-          <label>Value<textarea value={addingValue} onChange={(event) => setAddingValue(event.target.value)} required /></label>
-          <button type="submit" disabled={busy != null}>{busy === "add" ? "Adding…" : "Add proposal"}</button>
+          <label>Value as written<textarea disabled={disabled} value={addingValue} maxLength={20000} onChange={(event) => setAddingValue(event.target.value)} required /></label>
+          <button className="primary-button" type="submit" disabled={disabled || !addingValue.trim()}>{busy === "add" ? "Adding…" : "Add proposal"}</button>
         </form>
       )}
     </div>
@@ -443,6 +524,7 @@ function FieldReviewList({
 function FieldReviewRow({
   documentId,
   field,
+  prescription,
   disabled,
   onBusy,
   onChanged,
@@ -451,6 +533,7 @@ function FieldReviewRow({
 }: {
   documentId: string;
   field: ExtractedField;
+  prescription: boolean;
   disabled: boolean;
   onBusy: (id: string | null) => void;
   onChanged: () => Promise<void>;
@@ -458,7 +541,8 @@ function FieldReviewRow({
   canManage: boolean;
 }) {
   const [corrected, setCorrected] = useState(displayValue(field.reviewed_value ?? field.candidate));
-  async function review(decision: "confirmed" | "corrected" | "rejected") {
+  const timing = prescription && field.field_key === "schedule";
+  async function review(decision: "confirmed" | "corrected" | "rejected", value?: unknown) {
     onBusy(field.id);
     onError(null);
     try {
@@ -466,7 +550,7 @@ function FieldReviewRow({
         documentId,
         field.id,
         decision,
-        decision === "corrected" ? parseReviewedValue(corrected) : undefined,
+        decision === "corrected" ? value ?? corrected.trim() : undefined,
       );
       await onChanged();
     } catch (caught) {
@@ -476,15 +560,19 @@ function FieldReviewRow({
     }
   }
   return (
-    <article className="review-field">
-      <div><strong>{field.field_key.replaceAll("_", " ")}</strong><small>Page {field.page_number}{field.confidence ? ` · confidence ${field.confidence}` : ""} · {field.review_status}</small></div>
-      <details><summary>Source and proposal</summary><pre>{field.raw_text}</pre></details>
-      <label>Reviewed value<textarea value={corrected} onChange={(event) => setCorrected(event.target.value)} /></label>
-      {field.warnings.map((warning) => <small className="field-warning" key={warning}>{warning}</small>)}
+    <article className="review-field" aria-label={field.field_key.replaceAll("_", " ")}>
+      <div><strong>{field.field_key.replaceAll("_", " ")}</strong><small>Page {field.page_number}{field.model_id && " · " + field.model_id}{field.confidence ? ` · confidence ${field.confidence}` : ""} · {field.review_status}</small></div>
+      <details><summary>Source and proposal</summary><pre>{field.raw_text}</pre><pre>{displayValue(field.candidate)}</pre></details>
+      {timing && canManage ?
+        <PrescriptionTiming value={field.reviewed_value ?? field.candidate} disabled={disabled}
+          onReview={rule => void review("corrected", rule)} /> :
+        <label>Reviewed value<textarea readOnly={!canManage || disabled} value={corrected} onChange={(event) => setCorrected(event.target.value)} /></label>}
+      {field.warnings.map((warning, i) => <small className="field-warning" key={i}>{warning}</small>)}
       {canManage && (
         <div className="row-actions">
-          <button type="button" disabled={disabled} onClick={() => void review("confirmed")}>Confirm proposal</button>
-          <button type="button" disabled={disabled} onClick={() => void review("corrected")}>Save correction</button>
+          {!timing && (corrected === displayValue(field.candidate) ?
+            <button type="button" disabled={disabled} onClick={() => void review("confirmed")}>Confirm proposal</button> :
+            <button type="button" disabled={disabled || !corrected.trim()} onClick={() => void review("corrected")}>Save correction</button>)}
           <button type="button" disabled={disabled} onClick={() => void review("rejected")}>Reject</button>
         </div>
       )}

@@ -5,10 +5,15 @@ from fastapi.testclient import TestClient
 import dosehearth.routers.ai_settings as ai_router
 
 
-def test_manager_sees_safe_defaults(client: TestClient, manager: dict[str, str]) -> None:
+def test_manager_sees_safe_defaults(
+    client: TestClient, manager: dict[str, str], monkeypatch
+) -> None:
+    monkeypatch.setattr("dosehearth.document_extraction.shutil.which", lambda _: None)
     response = client.get("/api/v1/settings/ai", headers=manager)
     assert response.status_code == 200
     assert response.json() == {
+        "provider_allowed": True,
+        "local_ocr_media_types": ["text/plain"],
         "provider": "openai_compatible",
         "configured": False,
         "base_url": None,

@@ -142,9 +142,16 @@ def test_pdf_ocr_refuses_a_document_with_too_many_pages(
     rendered: list[list[str]] = []
 
     def fake_run(
-        command: list[str], *, check: bool, capture_output: bool, text: bool, timeout: int
+        command: list[str],
+        *,
+        check: bool,
+        capture_output: bool,
+        text: bool,
+        encoding: str,
+        timeout: int,
     ) -> subprocess.CompletedProcess[str]:
         del check, capture_output, text, timeout
+        assert encoding == "utf-8"
         if command[0] == "pdfinfo":
             return subprocess.CompletedProcess(
                 command, 0, stdout="Pages:          9999\n", stderr=""

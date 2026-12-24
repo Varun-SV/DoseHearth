@@ -17,8 +17,9 @@ def test_doctor_initializes_private_runtime_layout(tmp_path: Path) -> None:
     assert (tmp_path / "network.json").is_file()
     marker = json.loads((tmp_path / "runtime.json").read_text(encoding="utf-8"))
     assert marker["medical_capability"] == "administrative_only"
-    assert result["network"]["listen_mode"] == "local"
-    assert result["network"]["effective_host"] == "127.0.0.1"
+    # The Windows package enables LAN connections on first run.
+    assert result["network"]["listen_mode"] == ("all" if os.name == "nt" else "local")
+    assert result["network"]["effective_host"] == ("0.0.0.0" if os.name == "nt" else "127.0.0.1")
 
 
 def test_native_cli_defers_network_defaults_to_stored_configuration() -> None:

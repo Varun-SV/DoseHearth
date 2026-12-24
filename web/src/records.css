@@ -1,0 +1,70 @@
+.records-workspace, .records-stack, .document-layout, .document-list, .document-review,
+.field-review-list, .review-field, .scan-controls, .manual-field, .source-preview, .scan-settings {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.records-workspace, .records-stack, .field-review-list, .document-review {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.records-workspace .panel-heading {
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 0 0 14px;
+}
+
+.records-workspace .panel-heading > div { min-width: 0; }
+.records-workspace .panel-heading small, .records-workspace td small { display: block; margin: 4px 0; }
+.records-workspace .panel-heading h2 { margin: 0; font-size: 17px; }
+.records-workspace .section-copy, .records-workspace .document-review small,
+.records-workspace .document-list small, .records-workspace .review-progress {
+  color: #53576b;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.records-workspace .primary-button, .records-workspace .row-actions button,
+.records-workspace .document-list button, .records-workspace .records-tabs button {
+  min-height: 38px;
+  font-size: 13px !important;
+  cursor: pointer;
+}
+.records-workspace .primary-button { border: 0; }
+.records-workspace button:disabled { cursor: not-allowed; opacity: .6; }
+.records-workspace .row-actions, .records-workspace .dialog-actions { flex-wrap: wrap; }
+.records-workspace :focus-visible { outline: 3px solid #6953d8; outline-offset: 3px; }
+.document-review .panel-heading { padding-bottom: 0; }
+.document-review .review-field strong { text-transform: capitalize; }
+.source-preview summary, .review-field summary { cursor: pointer; color: var(--violet-dark); font-weight: 600; }
+.source-preview img { width: 100%; max-height: 55vh; object-fit: contain; margin-top: 10px; }
+.scan-controls, .review-progress {
+  border-radius: 12px;
+  margin: 0;
+  padding: 14px;
+  background: var(--violet-soft);
+}
+.records-workspace .scan-controls { gap: 10px; }
+.scan-controls button, .manual-field button, .review-field .primary-button { align-self: flex-start; }
+.records-workspace .review-progress { background: #f2f4f8; }
+.records-workspace .document-review .dialog-form label, .review-field label { font-size: 13px; }
+.review-field textarea { display: block; padding: 10px; border: 1px solid #bec0cd; border-radius: 8px; font: inherit; }
+.document-review .dialog-form select, .document-review .dialog-form input, .review-field textarea { min-width: 0; max-width: 100%; }
+.records-workspace .review-field textarea { min-height: 3.25rem; }
+.set-model select {
+  background: white;
+  width: 100%;
+  padding: 9px;
+  border: 1px solid #bec0cd;
+  border-radius: 8px;
+  color: var(--ink);
+}
+.set-section .set-model { min-width: 0; }
+.set-section .set-model span, .set-section .set-model input, .set-section .set-model strong,
+.set-section .set-field small, .set-section .set-model select { font-size: 13px; line-height: 1.5; }
+.scan-settings .set-section { padding-top: 1rem; border-top: 1px solid var(--line); }
+@media (max-width: 940px) {
+  .records-workspace .document-layout { grid-template-columns: minmax(0, 1fr); }
+  .records-workspace .document-list { max-height: 16rem; overflow: auto; }
+  .records-workspace .primary-button, .records-workspace .review-field button,
+  .records-workspace .set-button, .records-workspace .set-model select { min-height: 44px; }
+}

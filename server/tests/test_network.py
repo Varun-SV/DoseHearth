@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -378,26 +379,35 @@ def test_serve_exposes_effective_runtime_endpoint_only_while_running(
     assert runtime_state.current_runtime_tls_enabled() is None
 
 
-@pytest.mark.skipif(os.name == "nt", reason="native launcher is a POSIX shell script")
 def test_launcher_network_url_never_falls_back_to_protected_config(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     launcher = repo_root / "packaging" / "native" / "dosehearth"
+    command = [str(launcher)]
+    if os.name == "nt":
+        git = shutil.which("git")
+        bash = Path(git).parents[1] / "bin/bash.exe" if git else None
+        if not bash or not bash.is_file():
+            pytest.skip("the native launcher test needs Git Bash on Windows")
+        script = tmp_path / "dosehearth"
+        script.write_text(launcher.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        command = [str(bash), script.as_posix()]
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir()
     fake_server = runtime_dir / "dosehearth-server"
     fake_server.write_text(
         "#!/bin/sh\necho unexpected-runtime-call >&2\nexit 99\n",
         encoding="utf-8",
+        newline="\n",
     )
     fake_server.chmod(0o755)
 
     env = os.environ.copy()
     env.pop("DOSEHEARTH_ADMIN_URL", None)
-    env["DOSEHEARTH_RUNTIME_DIR"] = str(runtime_dir)
-    env["DOSEHEARTH_DATA_DIR"] = str(tmp_path / "protected-data")
-    env["DOSEHEARTH_ADMIN_URL_FILE"] = str(tmp_path / "missing-admin-url")
+    env["DOSEHEARTH_RUNTIME_DIR"] = runtime_dir.as_posix()
+    env["DOSEHEARTH_DATA_DIR"] = (tmp_path / "protected-data").as_posix()
+    env["DOSEHEARTH_ADMIN_URL_FILE"] = (tmp_path / "missing-admin-url").as_posix()
     result = subprocess.run(
-        [str(launcher), "network", "url"],
+        [*command, "network", "url"],
         check=False,
         capture_output=True,
         text=True,

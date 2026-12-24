@@ -437,10 +437,26 @@ input:focus-visible, select:focus-visible { outline: 3px solid rgba(105, 83, 216
   .dashboard-grid { grid-template-columns: 1fr; }
 }
 
+.menu-toggle { display: none; }
+.sidebar { overflow-y: auto; }
+.sidebar :focus-visible { outline: 2px solid #cdc3ff; outline-offset: 2px; }
 @media (max-width: 760px) {
-  .app-shell { grid-template-columns: 1fr; }
+  .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .sidebar { position: static; height: auto; padding: 14px; }
-  .sidebar nav, .sidebar-bottom { display: none; }
+  .sidebar[data-open="false"] nav, .sidebar[data-open="false"] .sidebar-bottom, .server-card { display: none; }
+  .sidebar .nav-item { min-height: 44px; color: #e0e1ef; font-size: 15px; }
+  .sidebar .nav-heading { color: #b5b7c9; }
+  .menu-toggle {
+    display: block;
+    margin-left: auto;
+    color: white;
+    border: 1px solid #65647d;
+    background: #292b3b;
+    border-radius: 10px;
+    min-height: 44px;
+    padding: 0 16px;
+    cursor: pointer;
+  }
   .brand { padding: 0; }
   .topbar { height: auto; padding: 18px 20px; top: 0; }
   .content { padding: 18px 16px 30px; }

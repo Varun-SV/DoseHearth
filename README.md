@@ -13,7 +13,7 @@ DoseHearth is a self-hosted household medication and health-record platform in a
 - Deterministic calendar, elapsed, PRN, cycle, alternating, taper, and routine-relative schedule rules with stable logical occurrence identity.
 - Append-only dose revisions with cross-device conflicts and compensating inventory corrections.
 - Offline native reminders and writes, re-alert/escalation, an in-app caregiver inbox, SMTP, and signed generic webhooks.
-- Encrypted immutable documents, phone/server OCR proposals, mandatory field review, prescription versions, schedule preview, and explicit activation.
+- Encrypted originals, phone and server OCR, configurable local image and text models, field review, prescription versions, schedule preview, and explicit activation.
 - Encrypted backups with automatic disposable restore verification, scheduled local/WebDAV/S3 delivery, backup-health Attention, and a guarded offline SQLite restore path.
 - Expiring selective emergency summaries and human-reviewed FHIR R4/R5 import/export.
 - No cloud AI dependency and no medical advice, diagnosis, interaction checking, or automated dosage changes.
@@ -59,17 +59,31 @@ mkdocs build --strict
 python scripts/build_setup_bundle.py --all --version 0.1.0-dev.0
 ```
 
+### Run a local evaluation without Docker
+
+Install the server in a Python 3.12 virtual environment and build the web client as described in [Development](docs/development.md). From the repository root with the environment active, run `python scripts/evaluate.py`. Open [the local evaluation server](http://127.0.0.1:8765) and create a test household. Use synthetic data only. This launcher ignores existing DoseHearth environment settings, listens on loopback and keeps its own state and key in `data/evaluation/`. Press Ctrl+C to stop.
+
+If you already run a local model service, configure its address in the app. To start a separate installed Ollama instance with an existing model store instead, add `--ollama-models PATH_TO_MODEL_STORE`. This option requires port 11434 to be free. It makes no model downloads.
+
+## Try a prescription scan
+
+Use a synthetic JPEG or PNG. Sign in as a household manager, create the matching profile, then open **Records & sharing → Configure models**. Choose the server running your model, click **Save & discover models**, select a vision model for **Image to fields**, and save the assignments. Upload the original, choose the scan method and check its destination before you click **Run scan**.
+
+Compare every proposal with the original. Review the subject, exact medication wording, quantity, unit and schedule. Creating a draft, approving it and activating a previewed regimen are separate steps. You can also enter missing fields manually and finish review without a model.
+
+See [local model setup and troubleshooting](docs/local-ai.md) and [the synthetic browser test](docs/development.md#prescription-browser-test).
+
 ## Non-negotiable safety rules
 
 1. Extracted data is always a draft until a human confirms every clinically relevant field.
 2. A new prescription never silently stops or replaces an active regimen.
 3. Inventory is decremented by confirmed events, never merely because a reminder was scheduled.
 4. Uncertain text is visibly uncertain; the system must not invent a confident value.
-5. AI processing stays on the phone or household server.
+5. Use phone OCR, household server OCR or a trusted model service on the household network. Verify where that service processes and retains data.
 6. DoseHearth remains administrative and must not provide medical advice.
 
 See [the product requirements](docs/product-requirements.md), [safety model](docs/safety-model.md), [threat model](docs/threat-model.md), [local AI plan](docs/local-ai.md), and [competitive landscape](docs/competitive-landscape.md) before contributing.
 
 ## Licensing direction
 
-The intended public release is source-available for noncommercial use, with a separate commercial license. Because this repository is private and the final legal text has not been reviewed, all rights are currently reserved. See [LICENSE.md](LICENSE.md).
+The repository is public. [LICENSE.md](LICENSE.md) contains the current all-rights-reserved notice. The planned noncommercial and commercial license terms still need owner and legal review.

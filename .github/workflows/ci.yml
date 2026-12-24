@@ -81,6 +81,17 @@ jobs:
         run: npm run test
       - name: Build web application
         run: npm run build
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/pyproject.toml
+      - name: Test prescription review in Chromium with a local fixture
+        working-directory: .
+        run: |
+          python -m pip install ./server playwright==1.66.1
+          python -m playwright install --with-deps chromium
+          python scripts/smoke_prescription.py
 
   mobile:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}

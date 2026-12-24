@@ -28,6 +28,20 @@ npm run test
 npm run build
 ```
 
+## Prescription browser test
+
+After building the web client, run these commands from the repository root in the server virtual environment.
+
+```bash
+python -m pip install playwright==1.66.1
+python -m playwright install chromium
+python scripts/smoke_prescription.py
+```
+
+If Chrome is installed, skip the Chromium download and pass `--channel chrome`. The test uses temporary household storage, a loopback provider fixture and a synthetic image. It exercises first-run setup, keyboard navigation at phone width, model discovery, upload, correction, approval without activation, medication creation, preview invalidation and a single activated schedule. It then adds stock, records a dose and checks the balance after a correction.
+
+To try a real local model, add `--provider http://127.0.0.1:11434/v1 --model qwen3-vl:2b-instruct`. This sends the synthetic image to the selected provider. The test expects all five fields and corrects their values during review. Passing verifies the workflow. It does not measure extraction accuracy.
+
 ## Mobile foundation
 
 ```bash
