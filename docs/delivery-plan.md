@@ -1,6 +1,6 @@
 # Delivery plan and release gates
 
-The project remains private until every complete-release gate is met. Milestones are integration checkpoints, not public product releases.
+The repository is public. The software remains pre-alpha and is intended for evaluation with synthetic data. The release gates below still apply.
 
 ## Milestones
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ApiError,
   api,
@@ -97,7 +97,8 @@ function NavItem({
   onClick?: () => void;
 }) {
   return (
-    <button className={`nav-item ${active ? "active" : ""}`} type="button" onClick={onClick}>
+    <button className={`nav-item ${active ? "active" : ""}`} type="button"
+      aria-current={active ? "page" : undefined} onClick={onClick}>
       <Icon>{icon}</Icon>
       <span>{label}</span>
       {count !== undefined && count > 0 && <span className="nav-count">{count}</span>}
@@ -128,6 +129,17 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [view, setView] = useState<View>("overview");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const pageTitle = useRef<HTMLHeadingElement>(null);
+
+  function navigate(next: View) {
+    setView(next);
+    if (menuOpen) {
+      setMenuOpen(false);
+      requestAnimationFrame(() => pageTitle.current?.focus());
+    }
+  }
   const [accountId, setAccountId] = useState<string>("");
   const [deploymentMode, setDeploymentMode] = useState<
     "single_household" | "multi_household"
@@ -463,7 +475,12 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      <aside className="sidebar" data-open={menuOpen} onKeyDown={event => {
+        if (menuOpen && event.key === "Escape") {
+          setMenuOpen(false);
+          menuButton.current?.focus();
+        }
+      }}>
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
             <span />
@@ -473,41 +490,46 @@ export function App() {
             <strong>DoseHearth</strong>
             <small>Household server</small>
           </div>
+          <button className="menu-toggle" type="button" ref={menuButton}
+            aria-expanded={menuOpen} aria-controls="primary-nav session-actions"
+            onClick={() => setMenuOpen(open => !open)}>Menu</button>
         </div>
 
-        <nav aria-label="Primary navigation">
+        <nav id="primary-nav" aria-label="Primary navigation">
           <p className="nav-heading">Household</p>
           <NavItem
             icon="⌂"
             label="Overview"
             active={view === "overview"}
-            onClick={() => setView("overview")}
+            onClick={() => navigate("overview")}
           />
-          <NavItem
-            icon="◎"
-            label="Profiles"
-            count={data.profiles.length}
-            onClick={() => canManage && setDialog("profile")}
-          />
-          <NavItem
-            icon="✚"
-            label="Medications"
-            count={data.medications.length}
-            onClick={() => canManage && setDialog("medication")}
-          />
+          {canManage && <>
+            <NavItem
+              icon="◎"
+              label="Profiles"
+              count={data.profiles.length}
+              onClick={() => { setMenuOpen(false); setDialog("profile"); }}
+            />
+            <NavItem
+              icon="✚"
+              label="Medications"
+              count={data.medications.length}
+              onClick={() => { setMenuOpen(false); setDialog("medication"); }}
+            />
+          </>}
           <NavItem
             icon="◫"
             label="Inventory"
             count={data.lots.length}
             active={view === "inventory"}
-            onClick={() => setView("inventory")}
+            onClick={() => navigate("inventory")}
           />
           {canAccessRecords && (
             <NavItem
               icon="▤"
               label="Records & sharing"
               active={view === "records"}
-              onClick={() => setView("records")}
+              onClick={() => navigate("records")}
             />
           )}
           <p className="nav-heading">Administration</p>
@@ -515,19 +537,19 @@ export function App() {
             icon="⚙"
             label="People and security"
             active={view === "household"}
-            onClick={() => setView("household")}
+            onClick={() => navigate("household")}
           />
           {canManage && (
             <NavItem
               icon="✦"
               label="Settings"
               active={view === "settings"}
-              onClick={() => setView("settings")}
+              onClick={() => navigate("settings")}
             />
           )}
         </nav>
 
-        <div className="sidebar-bottom">
+        <div className="sidebar-bottom" id="session-actions">
           <div className="server-card">
             <span className="server-dot online" />
             <span>
@@ -535,7 +557,7 @@ export function App() {
               <small>Local household connection</small>
             </span>
           </div>
-          <NavItem icon="⏻" label="Sign out" onClick={() => void signOut()} />
+          <NavItem icon="⏻" label="Sign out" onClick={() => { setMenuOpen(false); void signOut(); }} />
         </div>
       </aside>
 
@@ -545,7 +567,7 @@ export function App() {
             <p className="eyebrow">
               {view === "overview" ? formatDay(new Date().toISOString()) : "Administration"}
             </p>
-            <h1>
+            <h1 ref={pageTitle} tabIndex={-1}>
               {view === "household"
                 ? "People and security"
                 : view === "inventory"

@@ -66,11 +66,19 @@ abstract interface class DoseHearthDocumentApi {
     required Uint8List bytes,
     String? locale,
   });
-  Future<void> addOnDeviceOcrProposal(
+  Future<String> addOnDeviceOcrProposal(
     String accessToken, {
     required String documentId,
     required String text,
     required String script,
+  });
+  Future<Map<String, Object?>> scanSettings(String accessToken);
+  Future<String?> scanDocument(
+    String accessToken, {
+    required String documentId,
+    required String task,
+    required String settingsUpdatedAt,
+    String? sourceFieldId,
   });
 }
 
@@ -311,7 +319,9 @@ class IoDoseHearthDataApi
       accessToken,
       rawBody: bytes,
       contentType: mediaType,
-      headers: <String, String>{'X-DoseHearth-Filename': filename},
+      headers: <String, String>{
+        'X-DoseHearth-Filename-UTF8': Uri.encodeComponent(filename),
+      },
     );
     if (decoded is! Map<Object?, Object?>) {
       throw const AuthApiNetworkException(
@@ -322,7 +332,7 @@ class IoDoseHearthDataApi
   }
 
   @override
-  Future<void> addOnDeviceOcrProposal(
+  Future<String> addOnDeviceOcrProposal(
     String accessToken, {
     required String documentId,
     required String text,
@@ -330,7 +340,7 @@ class IoDoseHearthDataApi
   }) async {
     final String boundedText =
         text.length > 200000 ? text.substring(0, 200000) : text;
-    await _request(
+    final Object? result = await _request(
       'POST',
       '/api/v1/documents/$documentId/fields',
       accessToken,
@@ -347,6 +357,46 @@ class IoDoseHearthDataApi
         ],
       },
     );
+    if (result is! Map<String, Object?> || result['id'] is! String) {
+      throw const AuthApiNetworkException('Missing OCR proposal ID.');
+    }
+    return result['id']! as String;
+  }
+
+  @override
+  Future<Map<String, Object?>> scanSettings(String accessToken) async {
+    final Object? result = await _get('/api/v1/settings/ai', accessToken);
+    if (result is! Map<String, Object?>) {
+      throw const AuthApiNetworkException('Could not load scan settings.');
+    }
+    return result;
+  }
+
+  @override
+  Future<String?> scanDocument(
+    String accessToken, {
+    required String documentId,
+    required String task,
+    required String settingsUpdatedAt,
+    String? sourceFieldId,
+  }) async {
+    final Object? result = await _request(
+      'POST',
+      '/api/v1/documents/$documentId/extract',
+      accessToken,
+      timeout: const Duration(minutes: 6),
+      body: <String, Object?>{
+        'model_task': task,
+        'settings_updated_at': settingsUpdatedAt,
+        if (sourceFieldId != null) 'source_field_id': sourceFieldId,
+      },
+    );
+    if (result is! Map<String, Object?> || result['status'] != 'succeeded') {
+      throw AuthApiNetworkException(result is Map<String, Object?>
+          ? result['error_detail']?.toString() ?? 'Scan failed.'
+          : 'Invalid scan response.');
+    }
+    return result['error_detail']?.toString();
   }
 
   Future<List<Map<String, Object?>>> _getList(String path, String accessToken) async {
@@ -375,6 +425,7 @@ class IoDoseHearthDataApi
     List<int>? rawBody,
     String? contentType,
     Map<String, String> headers = const <String, String>{},
+    Duration? timeout,
   }) async {
     if (body != null && rawBody != null) {
       throw const AuthApiNetworkException(
@@ -424,7 +475,7 @@ class IoDoseHearthDataApi
       }();
 
       return await operation.timeout(
-        _requestTimeout,
+        timeout ?? _requestTimeout,
         onTimeout: () {
           if (ownsClient) client.close(force: true);
           throw const AuthApiNetworkException('DoseHearth server request timed out.');

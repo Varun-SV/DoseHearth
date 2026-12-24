@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { approvedRule, hoursToMinutes, scheduleSummary, type PrescriptionSchedule } from "./prescription";
+import { uuid } from "./uuid";
 import {
   api,
   type Medication,
@@ -105,10 +107,6 @@ function addDays(value: string, days: number): string {
   return result.toISOString().slice(0, 10);
 }
 
-function uuid(): string {
-  return crypto.randomUUID();
-}
-
 function newPhase(index: number, medication?: Medication): Phase {
   const unit = medication?.canonical_unit ?? "tablet";
   return {
@@ -132,6 +130,7 @@ export function AddRegimenDialog({
   initialPrescribedQuantity,
   initialPrescribedUnit,
   initialInstructions,
+  approvedSchedule,
   lockSourceSelection = false,
   title = "New regimen",
   submitLabel = "Create regimen",
@@ -147,6 +146,7 @@ export function AddRegimenDialog({
   initialPrescribedQuantity?: string;
   initialPrescribedUnit?: string;
   initialInstructions?: string | null;
+  approvedSchedule?: PrescriptionSchedule;
   lockSourceSelection?: boolean;
   title?: string;
   submitLabel?: string;
@@ -157,7 +157,10 @@ export function AddRegimenDialog({
   const initialMedication = medications.find((item) => item.id === initialMedicationId) ?? medications[0];
   const [profileId, setProfileId] = useState(initialProfileId ?? profiles[0]?.id ?? "");
   const [medicationId, setMedicationId] = useState(initialMedicationId ?? initialMedication?.id ?? "");
-  const [kind, setKind] = useState<ScheduleKind>("daily");
+  const [kind, setKind] = useState<ScheduleKind>(
+    approvedSchedule?.kind === "interval" ? "elapsed_interval" :
+      approvedSchedule?.kind === "prn" ? "prn" : "daily",
+  );
   const [times, setTimes] = useState("08:00, 20:00");
   const [weekdays, setWeekdays] = useState<number[]>([0, 2, 4]);
   const [calendarInterval, setCalendarInterval] = useState("2");
@@ -178,7 +181,10 @@ export function AddRegimenDialog({
   const [prescribedUnit, setPrescribedUnit] = useState(
     initialPrescribedUnit ?? initialMedication?.canonical_unit ?? "tablet",
   );
-  const [inventoryQuantity, setInventoryQuantity] = useState("1");
+  const [inventoryQuantity, setInventoryQuantity] = useState(
+    initialPrescribedUnit === initialMedication?.canonical_unit ? initialPrescribedQuantity ?? "1" :
+      initialPrescribedUnit ? "" : "1",
+  );
   const [inventoryUnit, setInventoryUnit] = useState(
     initialMedication?.canonical_unit ?? "tablet",
   );
@@ -212,6 +218,8 @@ export function AddRegimenDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [previewing, setPreviewing] = useState(false);
+  const [previewReady, setPreviewReady] = useState(false);
+  const previewGeneration = useRef(0);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -230,6 +238,8 @@ export function AddRegimenDialog({
   // could activate a regimen whose current values were never actually shown
   // in the safety preview.
   useEffect(() => {
+    previewGeneration.current += 1;
+    setPreviewReady(false);
     setPreview([]);
     setPreviewVariantLabels({});
     setPreviewError(null);
@@ -292,6 +302,12 @@ export function AddRegimenDialog({
   }
 
   function buildSchedule(): SchedulePlanV2 {
+    if (approvedSchedule) {
+      return {
+        version: 2, inventory_consuming_actions: consumingActions, dose_variants: [baseVariant()],
+        rules: [approvedRule(approvedSchedule, startDate, ruleId, variantId)],
+      };
+    }
     const localTimes = parseCsv(times);
     const excluded = parseCsv(excludedDates);
     const common = {
@@ -376,7 +392,7 @@ export function AddRegimenDialog({
         rule_id: ruleId,
         dose_variant_id: variantId,
         anchor_utc: new Date(startAt).toISOString(),
-        every_minutes: String(Number.parseFloat(everyHours) * 60),
+        every_minutes: hoursToMinutes(everyHours),
       };
     } else if (kind === "prn") {
       rule = {
@@ -463,14 +479,11 @@ export function AddRegimenDialog({
   async function showPreview() {
     setPreviewing(true);
     setPreviewError(null);
-    // isStale stays "never stale" until a request is actually built below;
-    // a synchronous failure to build it has nothing in flight to be stale
-    // against, so the error it raises must always reach setPreviewError.
-    let isStale = () => false;
+    setPreviewReady(false);
+    setPreview([]);
+    const generation = ++previewGeneration.current;
     try {
       const request = previewRequest();
-      const requestSignature = JSON.stringify(request);
-      isStale = () => JSON.stringify(previewRequest()) !== requestSignature;
       setPreviewVariantLabels(Object.fromEntries(
         request.schedule.dose_variants.map((variant) => [variant.variant_id, variant.label]),
       ));
@@ -479,10 +492,11 @@ export function AddRegimenDialog({
       // invalidation effect above already cleared the preview for that
       // edit, so a stale response must not silently repopulate it with
       // occurrences for a schedule that is no longer the one on screen.
-      if (isStale()) return;
+      if (generation !== previewGeneration.current) return;
       setPreview(result);
+      setPreviewReady(true);
     } catch (caught) {
-      if (isStale()) return;
+      if (generation !== previewGeneration.current) return;
       setPreviewError(caught instanceof Error ? caught.message : "Could not build preview.");
     } finally {
       setPreviewing(false);
@@ -491,6 +505,7 @@ export function AddRegimenDialog({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!previewReady || previewing || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -577,7 +592,7 @@ export function AddRegimenDialog({
             <label>Label<input value={variantLabel} onChange={(event) => setVariantLabel(event.target.value)} required /></label>
             <div className="field-row two-column">
               <label>Prescribed amount
-                <span className="field-row"><input value={prescribedQuantity} onChange={(event) => setPrescribedQuantity(event.target.value)} inputMode="decimal" required /><input aria-label="Prescribed unit" value={prescribedUnit} onChange={(event) => setPrescribedUnit(event.target.value)} required /></span>
+                <span className="field-row"><input readOnly={!!approvedSchedule} value={prescribedQuantity} onChange={(event) => setPrescribedQuantity(event.target.value)} inputMode="decimal" required /><input readOnly={!!approvedSchedule} aria-label="Prescribed unit" value={prescribedUnit} onChange={(event) => setPrescribedUnit(event.target.value)} required /></span>
               </label>
               <label>Consumes from inventory
                 <span className="field-row"><input value={inventoryQuantity} onChange={(event) => setInventoryQuantity(event.target.value)} inputMode="decimal" required /><input aria-label="Inventory unit" value={inventoryUnit} onChange={(event) => setInventoryUnit(event.target.value)} required /></span>
@@ -586,6 +601,13 @@ export function AddRegimenDialog({
             <small className="field-hint">Example: prescribed 10 mg may consume 2 tablets. Inventory units must have a medication conversion.</small>
           </fieldset>
 
+          {approvedSchedule ? (
+            <div className="review-source">
+              <strong>Approved schedule</strong>
+              <span>{scheduleSummary(approvedSchedule)}</span>
+              <small>To change these details, review and approve a new prescription version.</small>
+            </div>
+          ) : <>
           <label htmlFor="schedule-kind">Schedule pattern</label>
           <select id="schedule-kind" value={kind} onChange={(event) => setKind(event.target.value as ScheduleKind)}>
             <option value="daily">Daily</option>
@@ -630,6 +652,7 @@ export function AddRegimenDialog({
           {kind === "taper" && <fieldset className="dialog-fieldset"><legend>Phases</legend>{phases.map((phase, index) => <div className="phase-card" key={phase.id}><div className="field-row two-column"><label>Phase label<input value={phase.label} onChange={(event) => updatePhase(index, { label: event.target.value })} /></label><label>Days<input type="number" min="1" step="1" required value={phase.days} onChange={(event) => updatePhase(index, { days: event.target.value })} inputMode="numeric" /></label></div><div className="field-row two-column"><label>Prescribed amount<span className="field-row"><input value={phase.prescribedQuantity} onChange={(event) => updatePhase(index, { prescribedQuantity: event.target.value })} /><input aria-label={`Phase ${index + 1} prescribed unit`} value={phase.prescribedUnit} onChange={(event) => updatePhase(index, { prescribedUnit: event.target.value })} /></span></label><label>Inventory amount<span className="field-row"><input value={phase.inventoryQuantity} onChange={(event) => updatePhase(index, { inventoryQuantity: event.target.value })} /><input aria-label={`Phase ${index + 1} inventory unit`} value={phase.inventoryUnit} onChange={(event) => updatePhase(index, { inventoryUnit: event.target.value })} /></span></label></div>{phases.length > 1 && <button type="button" onClick={() => setPhases((current) => current.filter((_, phaseIndex) => phaseIndex !== index))}>Remove phase</button>}</div>)}<button type="button" onClick={() => setPhases((current) => [...current, newPhase(current.length, selectedMedication())])}>＋ Add phase</button></fieldset>}
 
           {!(["elapsed_interval", "prn"] as ScheduleKind[]).includes(kind) && <label>Skip dates (optional, comma separated)<input value={excludedDates} onChange={(event) => setExcludedDates(event.target.value)} placeholder="2026-12-25" /></label>}
+          </>}
           <div className="field-row two-column"><label>Effective from<input type="datetime-local" value={startAt} onChange={(event) => setStartAt(event.target.value)} required /></label><label>Effective until (optional)<input type="datetime-local" value={endAt} onChange={(event) => setEndAt(event.target.value)} /></label></div>
           {kind !== "elapsed_interval" && <div className="field-row two-column"><label>Home timezone<input value={timezone} onChange={(event) => setTimezone(event.target.value)} required /></label><label>Timezone policy<select value={timezoneBehavior} onChange={(event) => setTimezoneBehavior(event.target.value as "home" | "travel_local")}><option value="home">Keep home clock</option><option value="travel_local">Follow verified travel context</option></select></label></div>}
           <fieldset className="dialog-fieldset">
@@ -648,7 +671,7 @@ export function AddRegimenDialog({
                 onChange={(event) => setConsumingActions((current) => event.target.checked ? [...current, action] : current.filter((item) => item !== action))} />{action}</label>,
             )}
           </fieldset>
-          <label>Instructions exactly as written<textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} maxLength={1000} /></label>
+          <label>Instructions exactly as written<textarea readOnly={!!approvedSchedule && initialInstructions != null} value={instructions} onChange={(event) => setInstructions(event.target.value)} maxLength={1000} /></label>
 
           <fieldset className="dialog-fieldset">
             <legend>Reminder and caregiver escalation</legend>
@@ -676,7 +699,13 @@ export function AddRegimenDialog({
 
           {error && <p className="form-error" role="alert">{error}</p>}
           {conflict && <label className="checkbox-row"><input type="checkbox" checked={acknowledgeConcurrent} onChange={(event) => setAcknowledgeConcurrent(event.target.checked)} /><span>Run this alongside the existing regimen. To replace it, stop the existing regimen explicitly.</span></label>}
-          <div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={busy}>{busy ? "Saving…" : submitLabel}</button></div>
+          <p className="field-hint" role="status">
+            {!previewReady ? "Preview the current schedule before saving." :
+              preview.length ? "Review the preview above before saving." :
+                kind === "prn" ? "As-needed regimens have no timed doses. Check the limits above." :
+                  "There are no scheduled doses in this preview window. Check the dates before saving."}
+          </p>
+          <div className="dialog-actions"><button type="button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={busy || previewing || !previewReady}>{busy ? "Saving…" : submitLabel}</button></div>
         </form>
       </div>
     </div>

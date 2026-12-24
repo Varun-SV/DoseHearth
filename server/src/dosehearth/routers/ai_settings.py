@@ -10,11 +10,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from dosehearth.ai_provider import AIProviderError, discover_models, ensure_local_base_url
+from dosehearth.ai_provider import (
+    AIProviderError,
+    discover_models,
+    ensure_local_base_url,
+    is_cloud_model,
+)
 from dosehearth.auth import RequireManager
 from dosehearth.db import get_db
+from dosehearth.document_extraction import local_ocr_media_types
 from dosehearth.models import AiSettings
 from dosehearth.services import record_audit
+from dosehearth.tenancy import deployment_mode
 
 router = APIRouter(prefix="/api/v1/settings/ai", tags=["AI settings"])
 
@@ -22,6 +29,8 @@ FALLBACK_POLICY = "local_ocr_then_queue_model_required"
 
 
 class AiSettingsResponse(BaseModel):
+    provider_allowed: bool = Field(default_factory=lambda: deployment_mode() == "single_household")
+    local_ocr_media_types: list[str] = Field(default_factory=local_ocr_media_types)
     provider: str = "openai_compatible"
     configured: bool
     base_url: str | None
@@ -58,9 +67,7 @@ class AiModelCatalogue(BaseModel):
 
 
 def _row(session: Session, household_id) -> AiSettings | None:
-    return session.scalar(
-        select(AiSettings).where(AiSettings.household_id == household_id)
-    )
+    return session.scalar(select(AiSettings).where(AiSettings.household_id == household_id))
 
 
 def _response(row: AiSettings | None) -> AiSettingsResponse:
@@ -91,6 +98,8 @@ def _clean_model(value: str | None) -> str | None:
     if value is None:
         return None
     cleaned = value.strip()
+    if is_cloud_model(cleaned):
+        raise HTTPException(422, "choose a model that runs locally, without a cloud tag")
     return cleaned or None
 
 

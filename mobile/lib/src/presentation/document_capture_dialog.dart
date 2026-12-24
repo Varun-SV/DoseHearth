@@ -11,12 +11,16 @@ class MobileDocumentCaptureDialog extends StatefulWidget {
     required this.api,
     required this.accessToken,
     required this.profiles,
+    this.canManage = false,
+    this.proposalProfileIds = const <String>{},
     this.capture,
   });
 
   final DoseHearthDocumentApi api;
   final String accessToken;
   final List<MobileProfile> profiles;
+  final bool canManage;
+  final Set<String> proposalProfileIds;
   final MobileDocumentCapture? capture;
 
   @override
@@ -32,10 +36,19 @@ class _MobileDocumentCaptureDialogState
   late String _profileId;
   String _documentType = 'prescription';
   MobileOcrScript _script = MobileOcrScript.latin;
+  MobileOcrScript? _recognizedScript;
   CapturedMobileDocument? _document;
   String? _storedDocumentId;
+  String? _storedProposalId;
+  Map<String, Object?>? _settings;
+  String _scanTask = 'none';
+  bool _scanFailed = false;
+  bool _settingsFailed = false;
   bool _working = false;
   String? _error;
+
+  bool get _canPropose =>
+      widget.canManage || widget.proposalProfileIds.contains(_profileId);
 
   @override
   void initState() {
@@ -44,7 +57,35 @@ class _MobileDocumentCaptureDialogState
     _localeController = TextEditingController();
     _ocrController = TextEditingController();
     _profileId = widget.profiles.first.id;
+    if (widget.canManage) _loadSettings();
     WidgetsBinding.instance.addPostFrameCallback((_) => _recoverInterrupted());
+  }
+
+  Future<void> _loadSettings() async {
+    try {
+      final Map<String, Object?> settings =
+          await widget.api.scanSettings(widget.accessToken);
+      if (mounted) setState(() => _settings = settings);
+    } on Object {
+      if (mounted) setState(() => _settingsFailed = true);
+    }
+  }
+
+  Map<String, String> get _scanOptions {
+    final Map<String, Object?>? settings = _settings;
+    if (settings == null || settings['provider_allowed'] != true ||
+        settings['configured'] != true || settings['updated_at'] is! String) {
+      return <String, String>{};
+    }
+    final bool image = const <String>{'image/jpeg', 'image/png'}.contains(_document?.mediaType);
+    return <String, String>{
+      if (image && settings['vision_model'] != null)
+        'vision': 'Image to fields · ${settings['vision_model']}',
+      if (image && settings['ocr_model'] != null)
+        'ocr': 'Transcribe image · ${settings['ocr_model']}',
+      if (_document?.supportsOnDeviceOcr == true && settings['text_model'] != null)
+        'text': 'Phone text to fields · ${settings['text_model']}',
+    };
   }
 
   @override
@@ -58,7 +99,7 @@ class _MobileDocumentCaptureDialogState
     try {
       final CapturedMobileDocument? recovered =
           await _capture.recoverInterruptedImageSelection();
-      if (recovered != null) await _accept(recovered);
+      if (recovered != null && !_working && _document == null) await _accept(recovered);
     } on Object catch (caught) {
       if (mounted) setState(() => _error = caught.toString());
     }
@@ -86,9 +127,13 @@ class _MobileDocumentCaptureDialogState
     setState(() {
       _document = document;
       _storedDocumentId = null;
+      _storedProposalId = null;
+      _scanTask = 'none';
+      _scanFailed = false;
+      _recognizedScript = null;
       _ocrController.clear();
     });
-    if (document.supportsOnDeviceOcr) await _recognize();
+    if (_canPropose && document.supportsOnDeviceOcr) await _recognize();
   }
 
   Future<void> _recognize() async {
@@ -101,6 +146,7 @@ class _MobileDocumentCaptureDialogState
     try {
       final String text = await _capture.recognizeText(document, _script);
       if (mounted) {
+        _recognizedScript = _script;
         _ocrController.text = text;
         setState(() {});
       }
@@ -120,6 +166,16 @@ class _MobileDocumentCaptureDialogState
   Future<void> _upload() async {
     final CapturedMobileDocument? document = _document;
     if (document == null) return;
+    final String proposal = _canPropose ? _ocrController.text.trim() : '';
+    if (proposal.length > 200000) {
+      setState(() => _error =
+          'The phone text is too long. Review the text or clear it to upload the original only.');
+      return;
+    }
+    if (_scanTask == 'text' && proposal.isEmpty) {
+      setState(() => _error = 'Enter phone text or choose another scan option.');
+      return;
+    }
     setState(() {
       _working = true;
       _error = null;
@@ -139,14 +195,31 @@ class _MobileDocumentCaptureDialogState
         documentId = stored.id;
         _storedDocumentId = stored.id;
       }
-      final String proposal = _ocrController.text.trim();
-      if (proposal.isNotEmpty) {
-        await widget.api.addOnDeviceOcrProposal(
+      if (!mounted) return;
+      if (proposal.isNotEmpty && _storedProposalId == null) {
+        _storedProposalId = await widget.api.addOnDeviceOcrProposal(
           widget.accessToken,
           documentId: documentId,
           text: proposal,
-          script: _script.label,
+          script: (_recognizedScript ?? _script).label,
         );
+      }
+      if (!mounted) return;
+      if (_scanTask != 'none') {
+        _scanFailed = true;
+        final String? warning = await widget.api.scanDocument(
+          widget.accessToken,
+          documentId: documentId,
+          task: _scanTask,
+          settingsUpdatedAt: _settings!['updated_at']! as String,
+          sourceFieldId: _scanTask == 'text' ? _storedProposalId : null,
+        );
+        if (mounted) {
+          Navigator.of(context).pop(warning == null
+            ? 'Scan ready. Review the proposed fields in web admin → Records.'
+            : 'Original and text saved for review. $warning');
+        }
+        return;
       }
       if (mounted) {
         Navigator.of(context).pop(
@@ -158,7 +231,9 @@ class _MobileDocumentCaptureDialogState
     } on Object catch (caught) {
       if (mounted) {
         setState(() {
-          _error = _storedDocumentId == null
+          _error = _scanFailed
+              ? 'The original is saved. Retry the scan or review it in web admin. $caught'
+              : _storedDocumentId == null
               ? caught.toString()
               : 'The encrypted original was uploaded, but its OCR proposal '
                   'was not. Press Retry proposal or finish the review in the '
@@ -180,11 +255,13 @@ class _MobileDocumentCaptureDialogState
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                const Text(
-                  'OCR runs on this device. The original and editable text '
-                  'proposal stay local until you press Upload. A manager must '
-                  'review every proposal before it can affect a regimen.',
-                  style: TextStyle(color: AppPalette.muted),
+                Text(
+                  _canPropose
+                      ? 'The original and editable phone text stay local until you upload. '
+                          'A manager reviews each proposal before it can affect a regimen.'
+                      : 'You can upload the original for manager review. '
+                          'Adding phone text also requires permission to view documents for this profile.',
+                  style: const TextStyle(color: AppPalette.muted),
                 ),
                 const SizedBox(height: 16),
                 DropdownButtonFormField<String>(
@@ -201,7 +278,12 @@ class _MobileDocumentCaptureDialogState
                   onChanged: _working || _storedDocumentId != null
                       ? null
                       : (String? value) {
-                          if (value != null) setState(() => _profileId = value);
+                          if (value == null) return;
+                          final bool couldPropose = _canPropose;
+                          setState(() => _profileId = value);
+                          if (!couldPropose && _canPropose && _ocrController.text.isEmpty) {
+                            _recognize();
+                          }
                         },
                 ),
                 const SizedBox(height: 12),
@@ -264,7 +346,7 @@ class _MobileDocumentCaptureDialogState
                     '${(_document!.bytes.length / (1024 * 1024)).toStringAsFixed(1)} MB',
                     style: const TextStyle(fontWeight: FontWeight.w800),
                   ),
-                  if (_document!.supportsOnDeviceOcr) ...<Widget>[
+                  if (_canPropose && _document!.supportsOnDeviceOcr) ...<Widget>[
                     const SizedBox(height: 12),
                     Row(
                       children: <Widget>[
@@ -280,7 +362,7 @@ class _MobileDocumentCaptureDialogState
                                   child: Text(script.label),
                                 ),
                             ],
-                            onChanged: _working
+                            onChanged: _working || _storedProposalId != null
                                 ? null
                                 : (MobileOcrScript? value) {
                                     if (value != null) setState(() => _script = value);
@@ -291,7 +373,7 @@ class _MobileDocumentCaptureDialogState
                         IconButton.filledTonal(
                           key: const Key('rerun-document-ocr'),
                           tooltip: 'Run OCR with selected script',
-                          onPressed: _working ? null : _recognize,
+                          onPressed: _working || _storedProposalId != null ? null : _recognize,
                           icon: const Icon(Icons.document_scanner_outlined),
                         ),
                       ],
@@ -300,7 +382,7 @@ class _MobileDocumentCaptureDialogState
                     TextField(
                       key: const Key('document-ocr-proposal'),
                       controller: _ocrController,
-                      enabled: !_working,
+                      enabled: !_working && _storedProposalId == null,
                       minLines: 4,
                       maxLines: 10,
                       decoration: const InputDecoration(
@@ -308,6 +390,42 @@ class _MobileDocumentCaptureDialogState
                         alignLabelWithHint: true,
                       ),
                     ),
+                  ],
+                  if (widget.canManage) ...<Widget>[
+                    const SizedBox(height: 16),
+                    if (_scanOptions.isNotEmpty) ...<Widget>[
+                      DropdownButtonFormField<String>(
+                        key: const Key('document-server-scan'),
+                        initialValue: _scanTask,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: 'Optional model scan'),
+                        items: <DropdownMenuItem<String>>[
+                          const DropdownMenuItem<String>(
+                            value: 'none', child: Text('Upload without a model'),
+                          ),
+                          for (final MapEntry<String, String> option in _scanOptions.entries)
+                            DropdownMenuItem<String>(
+                              value: option.key,
+                              child: Text(option.value, overflow: TextOverflow.ellipsis),
+                            ),
+                        ],
+                        onChanged: _working ? null : (String? next) {
+                          if (next != null) setState(() {
+                            _scanTask = next;
+                            _scanFailed = false;
+                          });
+                        },
+                      ),
+                      if (_scanTask != 'none')
+                        Text('After upload, the household server will send '
+                          '${_scanTask == "text" ? "the phone text" : "the original image"} '
+                          'to ${_settings!["base_url"]}. Verify the proposal in web admin.'),
+                    ] else if (_settingsFailed)
+                      const Text('Scan settings unavailable. You can still upload for review.')
+                    else if (_settings?['provider_allowed'] == false)
+                      const Text('This server uses local OCR and manual review only.')
+                    else if (_settings != null)
+                      const Text('No model assigned for this file. In web admin, open Records → Configure models.'),
                   ],
                 ],
                 if (_working) ...<Widget>[
@@ -336,7 +454,10 @@ class _MobileDocumentCaptureDialogState
             onPressed: _working || _document == null ? null : _upload,
             icon: const Icon(Icons.lock_outline_rounded),
             label: Text(
-              _storedDocumentId == null ? 'Upload for review' : 'Retry proposal',
+              _scanFailed ? 'Retry scan' : _storedDocumentId == null
+                  ? (_scanTask == 'none' ? 'Upload for review' : 'Upload and scan')
+                  : _storedProposalId == null && _ocrController.text.trim().isNotEmpty
+                      ? 'Retry proposal' : 'Continue',
             ),
           ),
         ],

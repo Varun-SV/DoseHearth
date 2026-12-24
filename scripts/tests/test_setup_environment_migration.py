@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -41,6 +42,16 @@ class SetupEnvironmentMigrationTests(unittest.TestCase):
             fake_bin = root / "bin"
             (home / "deploy").mkdir(parents=True)
             fake_bin.mkdir()
+            command = [str(LAUNCHER), "doctor"]
+            if os.name == "nt":
+                git = shutil.which("git")
+                bash = Path(git).parents[1] / "bin/bash.exe" if git else None
+                if not bash or not bash.is_file():
+                    self.skipTest("The POSIX launcher test needs Git Bash on Windows")
+                # A Windows checkout can have core.autocrlf enabled.
+                script = root / "dosehearth"
+                script.write_text(LAUNCHER.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+                command = [str(bash), script.as_posix(), "doctor"]
 
             compose = home / "compose.yaml"
             compose.write_text("services: {}\n", encoding="utf-8")
@@ -49,6 +60,7 @@ class SetupEnvironmentMigrationTests(unittest.TestCase):
             (home / "SHA256SUMS").write_text(
                 f"{digest}  compose.yaml\n",
                 encoding="utf-8",
+                newline="\n",
             )
             environment_path = home / ".env"
             marker = root / "must-not-run"
@@ -58,20 +70,21 @@ class SetupEnvironmentMigrationTests(unittest.TestCase):
                 "DOSEHEARTH_RUNTIME_DATABASE_PASSWORD=keep-runtime-secret\n"
                 f"OPERATOR_LITERAL=$(touch {marker})\n",
                 encoding="utf-8",
+                newline="\n",
             )
             docker = fake_bin / "docker"
-            docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
             docker.chmod(0o755)
             process_environment = {
                 **os.environ,
-                "DOSEHEARTH_HOME": str(home),
+                "DOSEHEARTH_HOME": home.as_posix(),
                 "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
             }
 
             first_values: dict[str, str] | None = None
             for _ in range(2):
                 completed = subprocess.run(
-                    [str(LAUNCHER), "doctor"],
+                    command,
                     check=False,
                     capture_output=True,
                     text=True,
@@ -96,7 +109,8 @@ class SetupEnvironmentMigrationTests(unittest.TestCase):
                     self.assertEqual(values, first_values)
 
             self.assertFalse(marker.exists())
-            self.assertEqual(stat.S_IMODE(environment_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(environment_path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

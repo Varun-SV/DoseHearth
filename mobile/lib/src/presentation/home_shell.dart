@@ -211,6 +211,17 @@ class _ServerDrivenHomeState extends State<ServerDrivenHome> {
       barrierDismissible: false,
       builder: (BuildContext context) => MobileDocumentCaptureDialog(
         api: documentApi,
+        canManage: widget.session.role == 'manager',
+        proposalProfileIds: <String>{
+          for (final MobileProfile profile in profiles)
+            if (widget.session.profileScope.householdWide ||
+                widget.session.profileScope.allows(
+                  profile.id,
+                  'view_documents',
+                  'documents',
+                ))
+              profile.id,
+        },
         accessToken: widget.session.accessToken,
         profiles: profiles,
       ),

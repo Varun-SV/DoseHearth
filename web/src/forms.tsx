@@ -130,12 +130,14 @@ export function AddProfileDialog({ onClose, onDone }: { onClose: () => void; onD
 export function AddMedicationDialog({
   onClose,
   onDone,
+  approvedWording,
 }: {
   onClose: () => void;
   onDone: () => void;
+  approvedWording?: string;
 }) {
-  const [wording, setWording] = useState("");
-  const [unit, setUnit] = useState("tablet");
+  const [wording, setWording] = useState(approvedWording ?? "");
+  const [unit, setUnit] = useState(approvedWording ? "" : "tablet");
   const [packUnit, setPackUnit] = useState("");
   const [packSize, setPackSize] = useState("");
   const { error, busy, run } = useSubmit(onDone);
@@ -161,16 +163,18 @@ export function AddMedicationDialog({
         <label htmlFor="med-wording">Exactly as written on the box or prescription</label>
         <input
           id="med-wording"
+          readOnly={approvedWording != null}
           value={wording}
           onChange={(event) => setWording(event.target.value)}
           placeholder="Metformin 500mg tablet"
           required
         />
         <small className="field-hint">
-          DoseHearth stores this wording verbatim and never rewrites it.
+          {approvedWording ? "This approved medication is missing from the catalogue. Enter its stock unit to continue to preview." :
+            "DoseHearth stores this wording verbatim and never rewrites it."}
         </small>
 
-        <label htmlFor="med-unit">Dose unit</label>
+        <label htmlFor="med-unit">Inventory unit</label>
         <input
           id="med-unit"
           value={unit}

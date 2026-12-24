@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -24,6 +24,8 @@ from dosehearth.auth import CurrentPrincipal, RequireCaregiver, RequireManager
 from dosehearth.db import get_db
 from dosehearth.document_extraction import (
     ExtractionError,
+    OcrResult,
+    data_url,
     run_local_ocr,
     structured_field_proposals,
 )
@@ -71,10 +73,9 @@ def _rule_shape(rule: Any) -> dict[str, Any]:
     stripped, so two independently-constructed rules with the same
     schedule can be compared for equality."""
 
-    dumped = rule.model_dump(mode="json")
-    dumped.pop("rule_id", None)
-    dumped.pop("dose_variant_id", None)
-    return dumped
+    # Compare typed Decimal values so 246 and 246.0 are equal. No rounding
+    # or tolerance may allow a different interval through approval.
+    return rule.model_dump(mode="python", exclude={"rule_id", "dose_variant_id"})
 
 
 class DocumentResponse(BaseModel):
@@ -140,6 +141,9 @@ class FieldReview(BaseModel):
 class ExtractionRequest(BaseModel):
     use_structured_model: bool = True
     locale: str | None = Field(default=None, max_length=32)
+    model_task: Literal["ocr", "vision", "text"] | None = None
+    settings_updated_at: AwareDatetime | None = None
+    source_field_id: UUID | None = None
 
 
 class PrescriptionVersionResponse(BaseModel):
@@ -250,7 +254,11 @@ async def upload_document(
         category="documents",
     )
     media_type = request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    filename = request.headers.get("X-DoseHearth-Filename", "document").strip()
+    encoded = request.headers.get("X-DoseHearth-Filename-UTF8")
+    filename = (
+        unquote(encoded) if encoded else request.headers.get("X-DoseHearth-Filename", "document")
+    ).strip()
+    filename = "".join(char for char in filename if char.isprintable())
     filename = filename.replace("\x00", "").replace("/", "_").replace("\\", "_")[:255]
     if not filename:
         filename = "document"
@@ -371,12 +379,122 @@ def download_document(
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "Cache-Control": "private, no-store",
             "Content-Digest": (
-                "sha-256=:"
-                + base64.b64encode(bytes.fromhex(item.sha256)).decode("ascii")
-                + ":"
+                "sha-256=:" + base64.b64encode(bytes.fromhex(item.sha256)).decode("ascii") + ":"
             ),
         },
     )
+
+
+def _source_text(session: Session, item: Document, field_id: UUID) -> OcrResult:
+    field = session.scalar(
+        select(ExtractedField).where(
+            ExtractedField.id == field_id,
+            ExtractedField.document_id == item.id,
+            ExtractedField.household_id == item.household_id,
+            ExtractedField.field_key == "document_text",
+            ExtractedField.review_status != "rejected",
+        )
+    )
+    if field is None:
+        raise HTTPException(422, "select an available text proposal from this document")
+    value = field.reviewed_value if field.review_status == "corrected" else field.candidate
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(422, "the selected proposal has no text")
+    return OcrResult("document_text", "1", value[:200_000], ())
+
+
+def _model_for_scan(payload: ExtractionRequest, settings: AiSettings | None) -> str | None:
+    # Legacy requests may use OCR text only. Never send image bytes implicitly.
+    if not payload.model_task:
+        if settings and settings.base_url and payload.use_structured_model:
+            return settings.text_model or settings.vision_model
+        return None
+    if not payload.use_structured_model:
+        raise HTTPException(422, "select either local OCR alone or one model")
+    if not settings or not settings.base_url or settings.updated_at != payload.settings_updated_at:
+        raise HTTPException(409, "AI settings changed. Refresh and check the destination again.")
+    model = {
+        "vision": settings.vision_model,
+        "ocr": settings.ocr_model,
+        "text": settings.text_model,
+    }[payload.model_task]
+    if not model:
+        raise HTTPException(409, "assign a model for this task in AI settings first")
+    return model
+
+
+def _extract_proposals(
+    item: Document,
+    run: OcrRun,
+    data: bytes,
+    settings: AiSettings | None,
+    task: str | None,
+    ocr: OcrResult | None,
+) -> list[dict[str, Any]]:
+    image_input = task in {"vision", "ocr"}
+    if image_input:
+        run.engine = f"local_{task}_model"
+        run.engine_version = "openai_compatible"
+    elif ocr is None:
+        ocr = run_local_ocr(data, item.media_type, run.locale)
+
+    proposals: list[dict[str, Any]] = []
+    if run.model_id and settings and settings.base_url:
+        try:
+            if ocr and not ocr.text.strip():
+                raise ExtractionError("no_text", "No text detected. Try manual entry.")
+            proposals = structured_field_proposals(
+                base_url=settings.base_url,
+                api_key=settings.api_key,
+                model_id=run.model_id,
+                source_text=ocr.text if ocr else "",
+                image=data_url(data, item.media_type) if image_input else None,
+                transcription=task == "ocr",
+                timeout_seconds=settings.request_timeout_seconds,
+            )
+            if not proposals:
+                raise ExtractionError("model_no_fields", "The model returned no usable fields.")
+        except ExtractionError as exc:
+            if ocr is None:
+                try:
+                    ocr = run_local_ocr(data, item.media_type, run.locale)
+                except ExtractionError as fallback:
+                    raise ExtractionError(
+                        exc.code, f"{exc} Local OCR also failed. {fallback}"
+                    ) from exc
+            if not ocr.text.strip():
+                raise
+            run.error_code = exc.code
+            run.error_detail = str(exc)[:1000]
+
+    if ocr:
+        run.engine = ocr.engine
+        run.engine_version = ocr.engine_version
+        run.raw_text = ocr.text
+        run.provenance["regions"] = [
+            {
+                "page_number": region.page_number,
+                "text": region.text,
+                "bounding_box": region.bounding_box,
+                "confidence": region.confidence,
+            }
+            for region in ocr.regions
+        ]
+        if not proposals:
+            if not ocr.text.strip():
+                raise ExtractionError("no_text", "No text detected. Try manual entry.")
+            warnings = ["Check the original and review each required field manually."]
+            if run.error_detail:
+                warnings.insert(0, run.error_detail)
+            proposals = [
+                {
+                    "field_key": "document_text",
+                    "raw_text": ocr.text[:20_000],
+                    "candidate": ocr.text[:200_000],
+                    "warnings": warnings,
+                }
+            ]
+    return proposals
 
 
 @router.post("/documents/{document_id}/extract", response_model=OcrRunResponse)
@@ -387,19 +505,34 @@ def extract_document(
     session: Session = Depends(get_db),
 ) -> OcrRunResponse:
     item = _get_document(session, principal, document_id)
-    now = datetime.now(UTC)
+    if payload.model_task in {"ocr", "vision"} and item.media_type not in {
+        "image/jpeg",
+        "image/png",
+    }:
+        raise HTTPException(422, "direct image models require a JPEG or PNG")
+    if payload.source_field_id and payload.model_task != "text":
+        raise HTTPException(422, "a text proposal requires the text model")
+    settings = (
+        session.get(AiSettings, principal.household_id) if payload.use_structured_model else None
+    )
+    model_id = _model_for_scan(payload, settings)
+    ocr = _source_text(session, item, payload.source_field_id) if payload.source_field_id else None
     run = OcrRun(
         household_id=principal.household_id,
         document_id=item.id,
-        engine="local_pending",
-        engine_version="pending",
+        engine="local_ocr",
+        engine_version="unknown",
         locale=payload.locale or item.locale,
         status="running",
-        started_at=now,
+        model_id=model_id,
+        started_at=datetime.now(UTC),
+        provenance={
+            "source_sha256": item.sha256,
+            "model_task": payload.model_task,
+            "source_field_id": str(payload.source_field_id) if payload.source_field_id else None,
+        },
     )
-    session.add(run)
-    item.status = "processing"
-    session.flush()
+    # Don't hold SQLite's writer lock across a potentially slow OCR or model call.
     try:
         data = read_document(
             principal.household_id,
@@ -407,50 +540,9 @@ def extract_document(
             digest=item.sha256,
             relative_key=item.storage_key,
         )
-        ocr = run_local_ocr(data, item.media_type, run.locale)
-        run.engine = ocr.engine
-        run.engine_version = ocr.engine_version
-        run.raw_text = ocr.text
-        run.provenance = {
-            "source_sha256": item.sha256,
-            "regions": [
-                {
-                    "page_number": region.page_number,
-                    "text": region.text,
-                    "bounding_box": region.bounding_box,
-                    "confidence": region.confidence,
-                }
-                for region in ocr.regions
-            ],
-        }
-        proposals: list[dict[str, Any]] = []
-        settings = session.get(AiSettings, principal.household_id)
-        model_id = None
-        if payload.use_structured_model and settings and settings.base_url:
-            model_id = settings.text_model or settings.vision_model
-            if model_id:
-                proposals = structured_field_proposals(
-                    base_url=settings.base_url,
-                    api_key=settings.api_key,
-                    model_id=model_id,
-                    source_text=ocr.text,
-                    timeout_seconds=settings.request_timeout_seconds,
-                )
-        run.model_id = model_id
-        if not proposals:
-            proposals = [
-                {
-                    "field_key": "document_text",
-                    "raw_text": ocr.text[:20_000] or "No text detected",
-                    "candidate": ocr.text[:200_000],
-                    "page_number": 1,
-                    "confidence": None,
-                    "warnings": [
-                        "No structured local model was used; create and review "
-                        "required fields manually."
-                    ],
-                }
-            ]
+        proposals = _extract_proposals(item, run, data, settings, payload.model_task, ocr)
+        session.add(run)
+        session.flush()
         for proposal in proposals:
             confidence = _confidence(proposal.get("confidence"))
             session.add(
@@ -464,7 +556,7 @@ def extract_document(
                     page_number=proposal.get("page_number", 1),
                     bounding_box=proposal.get("bounding_box"),
                     confidence=confidence,
-                    model_id=model_id,
+                    model_id=None if run.error_code else model_id,
                     model_version=None,
                     warnings=proposal.get("warnings", []),
                 )
@@ -473,6 +565,7 @@ def extract_document(
         run.completed_at = datetime.now(UTC)
         item.status = "needs_review"
     except (DocumentStorageError, ExtractionError) as exc:
+        session.add(run)
         run.status = "failed"
         run.error_code = getattr(exc, "code", "storage_error")
         run.error_detail = str(exc)[:1000]
@@ -504,7 +597,9 @@ def _confidence(value: Any) -> Decimal | None:
         candidate = Decimal(str(value))
     except (InvalidOperation, ValueError):
         return None
-    return candidate if Decimal(0) <= candidate <= Decimal(1) else None
+    if not candidate.is_finite() or not Decimal(0) <= candidate <= Decimal(1):
+        return None
+    return candidate.quantize(Decimal("0.000001"))
 
 
 @router.get("/documents/{document_id}/fields", response_model=list[ExtractedFieldResponse])
@@ -586,6 +681,42 @@ def add_manual_field(
     return _field_response(field)
 
 
+def _validate_prescription_value(key: str, value: Any) -> None:
+    if key == "schedule":
+        try:
+            rule = _APPROVED_SCHEDULE_RULE_ADAPTER.validate_python(value, extra="forbid")
+            if rule.kind == "fixed":
+                times = [time.fromisoformat(item) for item in rule.local_times]
+                if (
+                    any(t.tzinfo or t.second or t.microsecond for t in times)
+                    or len(set(times)) != len(times)
+                    or len(set(rule.weekdays)) != len(rule.weekdays)
+                ):
+                    raise ValueError
+            if rule.kind == "interval" and rule.every_hours * 60 < 1:
+                raise ValueError
+        except (ValueError, InvalidOperation) as exc:
+            raise HTTPException(
+                422, "check the written timing and enter a valid schedule before confirming"
+            ) from exc
+    elif key == "dose_quantity":
+        try:
+            amount = Decimal(str(value))
+            if not amount.is_finite() or amount <= 0:
+                raise ValueError
+        except (ValueError, InvalidOperation) as exc:
+            raise HTTPException(422, "enter a positive numeric dose quantity") from exc
+    elif key in REQUIRED_PRESCRIPTION_FIELDS or key == "instructions_as_written":
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(422, f"enter the reviewed {key.replace('_', ' ')}")
+        if key == "dose_unit" and len(value) > 32:
+            raise HTTPException(422, "dose unit must be at most 32 characters")
+        if key == "medication_exact_wording" and len(value) > 500:
+            raise HTTPException(422, "medication wording must be at most 500 characters")
+        if key == "instructions_as_written" and len(value) > 1000:
+            raise HTTPException(422, "instructions must be at most 1000 characters")
+
+
 @router.post(
     "/documents/{document_id}/fields/{field_id}/review", response_model=ExtractedFieldResponse
 )
@@ -608,14 +739,17 @@ def review_field(
         raise HTTPException(status_code=404, detail="extracted field not found")
     if payload.decision == "corrected" and payload.reviewed_value is None:
         raise HTTPException(status_code=422, detail="a corrected field requires a reviewed value")
-    field.review_status = payload.decision
-    field.reviewed_value = (
+    reviewed = (
         payload.reviewed_value
         if payload.decision == "corrected"
         else field.candidate
         if payload.decision == "confirmed"
         else None
     )
+    if item.document_type == "prescription" and payload.decision != "rejected":
+        _validate_prescription_value(field.field_key, reviewed)
+    field.review_status = payload.decision
+    field.reviewed_value = reviewed
     field.reviewed_by = principal.account_id
     field.reviewed_at = datetime.now(UTC)
     session.flush()
@@ -638,13 +772,30 @@ def _reviewed_field_projection(session: Session, document: Document) -> dict[str
             .where(
                 ExtractedField.household_id == document.household_id,
                 ExtractedField.document_id == document.id,
-                ExtractedField.review_status.in_(("confirmed", "corrected")),
+                ExtractedField.review_status != "rejected",
             )
             .order_by(ExtractedField.reviewed_at, ExtractedField.created_at)
         )
     )
     projection: dict[str, Any] = {}
     for field in rows:
+        if field.review_status == "pending":
+            # Transcripts are source material. Every actual field, including
+            # later proposals from a rescan, needs a separate decision.
+            if field.field_key == "document_text":
+                continue
+            raise HTTPException(409, "review or reject pending prescription fields first")
+        _validate_prescription_value(field.field_key, field.reviewed_value)
+        if (
+            (
+                field.field_key in REQUIRED_PRESCRIPTION_FIELDS
+                or field.field_key == "instructions_as_written"
+            )
+            and field.field_key in projection
+            and projection[field.field_key] != field.reviewed_value
+        ):
+            label = field.field_key.replace("_", " ")
+            raise HTTPException(409, f"reject the conflicting {label} before creating a draft")
         projection[field.field_key] = field.reviewed_value
     return projection
 
@@ -780,9 +931,7 @@ def approve_prescription(
     # any other status transition can overwrite the state that transition
     # just committed. The lock makes the second request observe the first's
     # write and fall into the 409 below.
-    version = _get_prescription(
-        session, principal.household_id, prescription_id, for_update=True
-    )
+    version = _get_prescription(session, principal.household_id, prescription_id, for_update=True)
     if version.status != "draft":
         raise HTTPException(status_code=409, detail="only a draft prescription can be approved")
     document = session.get(Document, version.document_id)
@@ -825,9 +974,7 @@ def activate_prescription(
     # duplicate inventory consumption. Holding the row lock across the
     # check and the status write makes the second request observe
     # "activated" and fall into the 409 below.
-    version = _get_prescription(
-        session, principal.household_id, prescription_id, for_update=True
-    )
+    version = _get_prescription(session, principal.household_id, prescription_id, for_update=True)
     if version.status != "approved":
         raise HTTPException(
             status_code=409,
@@ -925,9 +1072,10 @@ def activate_prescription(
             detail="regimen schedule does not match the approved prescription",
         )
     approved_instructions = version.reviewed_fields.get("instructions_as_written")
-    if isinstance(approved_instructions, str) and (
-        payload.regimen.instructions_as_written or ""
-    ).strip() != approved_instructions.strip():
+    if (
+        isinstance(approved_instructions, str)
+        and (payload.regimen.instructions_as_written or "").strip() != approved_instructions.strip()
+    ):
         raise HTTPException(
             status_code=409,
             detail="regimen instructions do not match the approved prescription",

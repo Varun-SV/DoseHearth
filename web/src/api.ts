@@ -6,6 +6,8 @@
  * response becomes an ApiError carrying the server's own human-readable detail.
  */
 
+import { uuid } from "./uuid";
+
 const TOKEN_KEY = "dosehearth.session";
 const DEVICE_KEY = "dosehearth.device";
 const SEQUENCE_KEY = "dosehearth.sequence";
@@ -355,6 +357,8 @@ export type Forecast = {
 };
 
 export type AiSettings = {
+  provider_allowed: boolean;
+  local_ocr_media_types: string[];
   provider: "openai_compatible";
   configured: boolean;
   base_url: string | null;
@@ -789,7 +793,7 @@ export function clearToken(): void {
 function deviceId(): string {
   let existing = localStorage.getItem(DEVICE_KEY);
   if (!existing) {
-    existing = crypto.randomUUID();
+    existing = uuid();
     localStorage.setItem(DEVICE_KEY, existing);
   }
   return existing;
@@ -878,6 +882,21 @@ function detailOf(body: unknown): string | null {
       .join("; ");
   }
   return null;
+}
+
+export type ExtractionOptions = {
+  model_task: "ocr" | "vision" | "text";
+  settings_updated_at: string | null;
+  source_field_id?: string;
+};
+
+function documentMediaType(file: File): string {
+  if (file.type && file.type !== "application/octet-stream") return file.type;
+  const types: Record<string, string> = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", pdf: "application/pdf",
+    tif: "image/tiff", tiff: "image/tiff", heic: "image/heic", heif: "image/heif", txt: "text/plain",
+  };
+  return types[file.name.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
 }
 
 export const api = {
@@ -1233,8 +1252,8 @@ export const api = {
     return request<DocumentRecord>(`/api/v1/documents?${query.toString()}`, {
       method: "POST",
       headers: {
-        "Content-Type": file.type || "application/octet-stream",
-        "X-DoseHearth-Filename": file.name,
+          "Content-Type": documentMediaType(file),
+          "X-DoseHearth-Filename-UTF8": encodeURIComponent(file.name),
       },
       body: file,
     });
@@ -1242,10 +1261,10 @@ export const api = {
 
   documentContentUrl: (documentId: string) => `/api/v1/documents/${documentId}/content`,
 
-  extractDocument: (documentId: string, useStructuredModel = true, locale?: string | null) =>
+  extractDocument: (documentId: string, options: ExtractionOptions | null) =>
     request<OcrRun>(`/api/v1/documents/${documentId}/extract`, {
       method: "POST",
-      body: JSON.stringify({ use_structured_model: useStructuredModel, locale: locale || null }),
+      body: JSON.stringify({ use_structured_model: !!options, ...options }),
     }),
 
   documentFields: (documentId: string) =>

@@ -23,12 +23,23 @@ class AIProviderError(RuntimeError):
     """A provider endpoint could not be reached or did not speak the expected API."""
 
 
+def is_cloud_model(model_id: str) -> bool:
+    """Exclude Ollama's explicitly cloud-routed model tags, even on loopback."""
+    return model_id.strip().lower().endswith((":cloud", "-cloud"))
+
+
 def normalize_base_url(value: str) -> str:
-    return normalize_http_url(
+    normalized = normalize_http_url(
         value,
         field_name="base URL",
         allow_path=True,
     )
+    # A bare Ollama origin exposes the OpenAI-compatible API under /v1.
+    # Preserve explicit paths and custom API roots on other ports.
+    parsed = urlsplit(normalized)
+    if parsed.port == 11434 and not parsed.path:
+        return f"{normalized}/v1"
+    return normalized
 
 
 def _local_endpoint(value: str) -> tuple[str, str]:
@@ -113,20 +124,21 @@ def discover_models(
     with its canonical base URL.
     """
 
-    url = f"{ensure_local_base_url(base_url)}/models"
     headers: dict[str, str] = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
+        url = f"{normalize_base_url(base_url)}/models"
         with httpx.Client(
             timeout=httpx.Timeout(timeout_seconds),
             follow_redirects=False,
             trust_env=False,
         ) as client:
             response = local_request(client, "GET", url, headers=headers)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         raise AIProviderError(
-            f"could not reach the configured AI endpoint ({exc.__class__.__name__})"
+            f"Could not reach the local AI endpoint ({type(exc).__name__}). "
+            "Check the server address and port. In Docker, localhost is the container."
         ) from exc
 
     if response.is_redirect:
@@ -135,7 +147,8 @@ def discover_models(
         )
     if response.status_code < 200 or response.status_code >= 300:
         raise AIProviderError(
-            f"the configured AI endpoint returned HTTP {response.status_code} for /models"
+            f"The AI endpoint returned HTTP {response.status_code} for /models. "
+            "Check the API root (usually ending in /v1) and the saved key."
         )
     try:
         payload = response.json()
@@ -155,7 +168,12 @@ def discover_models(
         if not isinstance(model_id, str):
             continue
         model_id = model_id.strip()
-        if model_id and model_id not in seen:
+        if (
+            model_id
+            and len(model_id) <= 512
+            and model_id not in seen
+            and not is_cloud_model(model_id)
+        ):
             seen.add(model_id)
             model_ids.append(model_id)
     return sorted(model_ids, key=str.casefold)
