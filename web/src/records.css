@@ -50,6 +50,29 @@
 .review-field textarea { display: block; padding: 10px; border: 1px solid #bec0cd; border-radius: 8px; font: inherit; }
 .document-review .dialog-form select, .document-review .dialog-form input, .review-field textarea { min-width: 0; max-width: 100%; }
 .records-workspace .review-field textarea { min-height: 3.25rem; }
+.review-field .dialog-fieldset { min-width: 0; }
+.prescription-days {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr));
+  gap: 6px;
+}
+.review-field .prescription-days label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.review-field .prescription-days input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: var(--violet);
+}
 .set-model select {
   background: white;
   width: 100%;

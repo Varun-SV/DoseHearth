@@ -57,10 +57,10 @@ export function PrescriptionTiming({ value, disabled, onReview }: {
       <label>Local times (HH:MM, comma separated)
         <input name="times" defaultValue={fixed?.local_times.join(", ")} required />
       </label>
-      {pattern === "weekly" && <fieldset className="dialog-fieldset">
+      {pattern === "weekly" && <fieldset className="dialog-fieldset" disabled={disabled}>
         <legend>Days of the week</legend>
-        <div className="weekday-grid">{DAYS.map((name, i) => (
-          <label key={i} className="weekday-toggle">
+        <div className="prescription-days">{DAYS.map((name, i) => (
+          <label key={i}>
             <input type="checkbox" name="days" value={i} defaultChecked={fixed?.weekdays?.includes(i)} />{name}
           </label>
         ))}</div>
