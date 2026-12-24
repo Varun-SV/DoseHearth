@@ -59,6 +59,19 @@ describe("activation of approved prescriptions", () => {
       .toMatchObject({ kind: "prn", max_doses: 2, rolling_window_hours: "12", minimum_interval_hours: null });
   });
 
+  it.each([
+    ["4.1", "246"],
+    ["4.100", "246"],
+    [".125", "7.5"],
+    ["41e-1", "246"],
+    ["0.0201", "1.206"],
+    ["1.0000000000000001", "60.000000000000006"],
+  ])("converts %s approved hours to exactly %s minutes", (every_hours, every_minutes) => {
+    const rule = approvedRule({ kind: "interval", every_hours, anchor_utc: "2026-10-01T00:00:00Z" },
+      "2026-10-01", "r", "v");
+    expect(rule).toMatchObject({ kind: "elapsed_interval", every_minutes });
+  });
+
   it("renders the approved rule instead of unrelated default times and gates activation on a preview", () => {
     const html = renderToStaticMarkup(<AddRegimenDialog profiles={[]} medications={[]} anchors={[]}
       approvedSchedule={fixed} lockSourceSelection onClose={() => {}} onDone={() => {}} />);

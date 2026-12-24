@@ -312,6 +312,64 @@ def test_activation_rejects_a_schedule_that_diverges_from_the_approved_one(
     assert client.get("/api/v1/regimens", headers=household["headers"]).json() == []
 
 
+def test_activation_compares_fractional_intervals_exactly(
+    client: TestClient, household: dict, monkeypatch, tmp_path: Path
+) -> None:
+    anchor = datetime.now(UTC).isoformat()
+    draft = _reviewed_prescription_draft(
+        client,
+        household,
+        tmp_path,
+        monkeypatch,
+        schedule={"kind": "interval", "every_hours": "4.1", "anchor_utc": anchor},
+    )
+    variant_id = "11111111-1111-1111-1111-111111111111"
+
+    def activate(minutes: str):
+        return client.post(
+            f"/api/v1/prescriptions/{draft['id']}/activate",
+            headers=household["headers"],
+            json={
+                "regimen": {
+                    "profile_id": household["profile"]["id"],
+                    "medication_id": household["medication"]["id"],
+                    "home_timezone": "UTC",
+                    "timezone_behavior": "elapsed",
+                    "start_at": anchor,
+                    "schedule": {
+                        "version": 2,
+                        "dose_variants": [
+                            {
+                                "variant_id": variant_id,
+                                "label": "Reviewed dose",
+                                "prescribed_quantity": "1",
+                                "prescribed_unit": "tablet",
+                                "inventory_quantity": "1",
+                                "inventory_unit": "tablet",
+                            }
+                        ],
+                        "rules": [
+                            {
+                                "kind": "elapsed_interval",
+                                "dose_variant_id": variant_id,
+                                "anchor_utc": anchor,
+                                "every_minutes": minutes,
+                            }
+                        ],
+                    },
+                }
+            },
+        )
+
+    # Decimal equality accepts 246 for 246.0 without tolerating a real change.
+    changed = activate("245.99999999999997")
+    assert changed.status_code == 409, changed.text
+    assert "schedule" in changed.json()["detail"]
+    exact = activate("246")
+    assert exact.status_code == 201, exact.text
+    assert exact.json()["prescription_version_id"] == draft["id"]
+
+
 def test_activation_rejects_an_extra_unapproved_dose_variant(
     client: TestClient,
     household: dict,

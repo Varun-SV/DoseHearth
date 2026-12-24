@@ -73,10 +73,9 @@ def _rule_shape(rule: Any) -> dict[str, Any]:
     stripped, so two independently-constructed rules with the same
     schedule can be compared for equality."""
 
-    dumped = rule.model_dump(mode="json")
-    dumped.pop("rule_id", None)
-    dumped.pop("dose_variant_id", None)
-    return dumped
+    # Compare typed Decimal values so 246 and 246.0 are equal. No rounding
+    # or tolerance may allow a different interval through approval.
+    return rule.model_dump(mode="python", exclude={"rule_id", "dose_variant_id"})
 
 
 class DocumentResponse(BaseModel):

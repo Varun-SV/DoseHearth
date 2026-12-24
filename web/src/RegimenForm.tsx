@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { approvedRule, scheduleSummary, type PrescriptionSchedule } from "./prescription";
+import { approvedRule, hoursToMinutes, scheduleSummary, type PrescriptionSchedule } from "./prescription";
 import { uuid } from "./uuid";
 import {
   api,
@@ -392,7 +392,7 @@ export function AddRegimenDialog({
         rule_id: ruleId,
         dose_variant_id: variantId,
         anchor_utc: new Date(startAt).toISOString(),
-        every_minutes: String(Number.parseFloat(everyHours) * 60),
+        every_minutes: hoursToMinutes(everyHours),
       };
     } else if (kind === "prn") {
       rule = {

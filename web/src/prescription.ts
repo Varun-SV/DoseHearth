@@ -41,10 +41,27 @@ export function scheduleSummary(rule: PrescriptionSchedule): string {
   return days + " at " + rule.local_times.join(", ") + (rule.ambiguous_time_policy === "later" ? " (later time if repeated)" : "");
 }
 
+// Multiply the decimal digits as integers. A float multiplication would
+// change 4.1 approved hours into 245.99999999999997 minutes.
+export function hoursToMinutes(hours: string): string {
+  const text = String(hours).trim();
+  const match = /^\+?(\d+(?:\.\d*)?|\.\d+)(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match || !(Number(text) > 0 && Number(text) <= 720)) {
+    throw new Error("Enter a positive interval of up to 720 hours.");
+  }
+  const [whole, fraction = ""] = match[1].split(".");
+  const scale = fraction.length - Number(match[2] ?? 0);
+  const digits = (BigInt(whole + fraction) * 60n).toString();
+  if (scale <= 0) return digits + "0".repeat(-scale);
+  const padded = digits.padStart(scale + 1, "0");
+  const rest = padded.slice(-scale).replace(/0+$/, "");
+  return padded.slice(0, -scale) + (rest ? "." + rest : "");
+}
+
 export function approvedRule(rule: PrescriptionSchedule, startDate: string, ruleId: string, variantId: string): ScheduleRuleV2 {
   const ids = { rule_id: ruleId, dose_variant_id: variantId };
   if (rule.kind === "interval") return {
-    ...ids, kind: "elapsed_interval", every_minutes: String(Number(rule.every_hours) * 60), anchor_utc: rule.anchor_utc,
+    ...ids, kind: "elapsed_interval", every_minutes: hoursToMinutes(rule.every_hours), anchor_utc: rule.anchor_utc,
   };
   if (rule.kind === "prn") return { ...ids, ...rule, minimum_interval_hours: rule.minimum_interval_hours ?? null };
   return {
